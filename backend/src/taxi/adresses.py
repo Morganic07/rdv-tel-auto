@@ -163,7 +163,11 @@ def _lire_reponse(charge: Any, requete: str, seuil: float) -> Adresse:
         score = float(proprietes["score"])
         code_postal = _texte(proprietes, "postcode")
         ville = _texte(proprietes, "city")
-    except (KeyError, IndexError, TypeError, ValueError) as erreur:
+    # AttributeError couvre le cas où « properties » n'est pas un objet : _texte
+    # y appelle .get, que ni une liste ni une chaîne ne portent. Sans elle,
+    # l'erreur s'échappe hors de la famille AdresseError et l'agent vocal, qui
+    # ne guette que celle-là, laisse remonter une trace technique au client.
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError) as erreur:
         _journal.warning("BAN : correspondance inexploitable (%s)", erreur)
         raise ServiceAdressesIndisponibleError(MESSAGE_REPONSE_ILLISIBLE) from erreur
 

@@ -328,6 +328,24 @@ async def test_une_correspondance_amputee_est_refusee() -> None:
         await rechercher_adresse(DEMANDE, settings=reglages())
 
 
+@pytest.mark.parametrize("proprietes", [[], "boum", 3])
+@respx.mock
+async def test_des_proprietes_qui_ne_sont_pas_un_objet_sont_refusees(
+    proprietes: Any,
+) -> None:
+    """Une erreur hors de la famille AdresseError n'est pas rattrapable par l'agent.
+
+    L'agent vocal ne guette que AdresseError : tout ce qui s'échappe de cette
+    famille lui fait lire une trace technique au client, ou raccrocher.
+    """
+    tordue = correspondance()
+    tordue["properties"] = proprietes
+    respx.get(RECHERCHE).mock(return_value=httpx.Response(200, json=collection(tordue)))
+
+    with pytest.raises(ServiceAdressesIndisponibleError, match="incompréhensible"):
+        await rechercher_adresse(DEMANDE, settings=reglages())
+
+
 @respx.mock
 async def test_un_client_fourni_est_bien_celui_qui_appelle() -> None:
     """C'est ce client-là qui doit servir, pas un client jetable créé en interne.
