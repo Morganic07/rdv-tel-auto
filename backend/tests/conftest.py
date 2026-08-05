@@ -1,8 +1,10 @@
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from taxi.config import Settings, get_settings
+from taxi.db import creer_engine, creer_schema, creer_sessionmaker, get_engine
 
 
 @pytest.fixture(autouse=True)
@@ -16,6 +18,26 @@ def env_isole(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         monkeypatch.delenv(nom.upper(), raising=False)
         monkeypatch.delenv(nom, raising=False)
     monkeypatch.setitem(Settings.model_config, "env_file", None)
+    # get_engine est lui aussi mis en cache : sans purge, un test hériterait du
+    # moteur d'un test précédent, construit sur une autre base.
     get_settings.cache_clear()
+    get_engine.cache_clear()
     yield
     get_settings.cache_clear()
+    get_engine.cache_clear()
+
+
+@pytest.fixture
+async def engine() -> AsyncIterator[AsyncEngine]:
+    """Base neuve en mémoire, une par test."""
+    moteur = creer_engine("sqlite+aiosqlite:///:memory:")
+    await creer_schema(moteur)
+    yield moteur
+    await moteur.dispose()
+
+
+@pytest.fixture
+async def session(engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
+    fabrique = creer_sessionmaker(engine)
+    async with fabrique() as ouverte:
+        yield ouverte
