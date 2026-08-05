@@ -1,0 +1,115 @@
+"""Réglages du backend, lus depuis l'environnement et validés au démarrage."""
+
+from datetime import timedelta
+from functools import lru_cache
+from pathlib import Path
+from typing import Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import Field, SecretStr, ValidationError, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# En dépôt, le .env vit à la racine ; une fois le paquet installé dans un
+# site-packages, ce chemin ne veut plus rien dire et le .env du répertoire
+# d'exécution prend le relais. Les deux sont lus, le second l'emporte.
+RACINE_DEPOT = Path(__file__).resolve().parents[3]
+FICHIERS_ENV = (RACINE_DEPOT / ".env", Path(".env"))
+
+
+class ConfigurationError(RuntimeError):
+    """La configuration lue depuis l'environnement est inutilisable."""
+
+
+def _nom_variable(chemin: tuple[int | str, ...]) -> str:
+    """Nom de la variable d'environnement correspondant à un champ en défaut."""
+    return str(chemin[0]).upper() if chemin else "(configuration)"
+
+
+class Settings(BaseSettings):
+    """Réglages du backend. Toute valeur vient de l'environnement ou du `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_file=FICHIERS_ENV,
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    database_url: str = "sqlite+aiosqlite:///data/taxi.db"
+    backend_host: str = "0.0.0.0"
+    backend_port: int = Field(default=8080, ge=1, le=65535)
+
+    # Aucune valeur par défaut : sans jeton, l'API serait ouverte à tous.
+    backend_token: SecretStr
+
+    compagnie_timezone: str = "Europe/Paris"
+    marge_repositionnement_min: int = Field(default=5, ge=0)
+    horizon_reservation_jours: int = Field(default=7, ge=1)
+
+    ban_base_url: str = "https://api-adresse.data.gouv.fr"
+    ban_score_minimum: float = Field(default=0.6, ge=0.0, le=1.0)
+
+    osrm_base_url: str = "https://router.project-osrm.org"
+
+    google_client_id: str = ""
+    google_client_secret: SecretStr = SecretStr("")
+    google_redirect_uri: str = "http://localhost:8080/google/callback"
+    google_token_dir: Path = Path("data/google")
+    google_sync_interval_s: int = Field(default=45, ge=1)
+
+    dograh_backend_base_url: str = "http://host.docker.internal:8080"
+
+    @field_validator("backend_token")
+    @classmethod
+    def _jeton_non_vide(cls, valeur: SecretStr) -> SecretStr:
+        if not valeur.get_secret_value().strip():
+            raise ValueError(
+                "BACKEND_TOKEN est vide ; générer un jeton avec "
+                'python -c "import secrets; print(secrets.token_urlsafe(32))"'
+            )
+        return valeur
+
+    @field_validator("compagnie_timezone")
+    @classmethod
+    def _fuseau_connu(cls, valeur: str) -> str:
+        try:
+            ZoneInfo(valeur)
+        except (ZoneInfoNotFoundError, ValueError) as erreur:
+            raise ValueError(
+                f"COMPAGNIE_TIMEZONE={valeur!r} n'est pas un fuseau connu"
+            ) from erreur
+        return valeur
+
+    @property
+    def fuseau_compagnie(self) -> ZoneInfo:
+        """Fuseau d'affichage. Les instants restent stockés en UTC."""
+        return ZoneInfo(self.compagnie_timezone)
+
+    @property
+    def marge_repositionnement(self) -> timedelta:
+        return timedelta(minutes=self.marge_repositionnement_min)
+
+    @property
+    def horizon_reservation(self) -> timedelta:
+        return timedelta(days=self.horizon_reservation_jours)
+
+    @classmethod
+    def charger(cls, **surcharges: object) -> Self:
+        """Construit les réglages en nommant les variables d'environnement fautives."""
+        try:
+            return cls(**surcharges)  # type: ignore[arg-type]
+        except ValidationError as erreur:
+            # Le rapport de pydantic cite le champ et sa valeur ; on cite la
+            # variable d'environnement, et jamais la valeur, qui peut etre un secret.
+            details = "\n".join(
+                f"  {_nom_variable(faute['loc'])} : {faute['msg']}"
+                for faute in erreur.errors()
+            )
+            raise ConfigurationError(
+                f"Configuration du backend inutilisable :\n{details}"
+            ) from erreur
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Réglages du processus, lus une seule fois."""
+    return Settings.charger()
