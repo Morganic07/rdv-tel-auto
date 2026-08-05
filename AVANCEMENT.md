@@ -1,6 +1,6 @@
 # AVANCEMENT
 
-Architecture et décisions : `PLAN.md`. Conventions et commandes : `CLAUDE.md`.
+Architecture et décisions : `PLAN.md`. Conventions et commandes : voir les instructions locales du projet.
 
 Une story se coche uniquement quand son critère d'acceptation est vérifié pour de
 vrai — test qui passe, appel qui aboutit, planning constaté. Pas sur lecture du code.
@@ -18,7 +18,7 @@ avant que le précédent soit entièrement coché.
       `uv run pytest` s'exécute sur un test vide ; `ruff` et `mypy` passent ;
       la configuration est lue depuis l'environnement et échoue au démarrage si
       `BACKEND_TOKEN` est absent.
-- [ ] **1.2 Modèle de données**
+- [x] **1.2 Modèle de données**
       Les tables chauffeur, client, course et journal existent ; SQLite est en mode
       WAL ; un jeu de trois chauffeurs se charge par une commande d'amorçage.
 - [ ] **1.3 Adresses par la BAN**

@@ -1,0 +1,203 @@
+"""Tables du planning : chauffeurs, clients, courses et journal des opérations.
+
+Toutes les relations sont en `lazy="raise_on_sql"`. En asynchrone, une relation
+chargée à la volée lève `MissingGreenlet`, une erreur qui ne dit rien de ce
+qu'il faut corriger ; ce réglage la remplace par un refus explicite et impose
+d'annoncer le chargement — `selectinload(Course.chauffeur)` — là où il est voulu.
+"""
+
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Index,
+    String,
+    Text,
+)
+from sqlalchemy.engine import Dialect
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.types import TypeDecorator
+
+
+class InstantUTC(TypeDecorator[datetime]):
+    """Colonne d'instant : refuse un datetime naïf, restitue toujours en UTC.
+
+    SQLite ne stocke aucun fuseau. Sans ce garde-fou, un instant écrit avec
+    fuseau ressortirait naïf de la base et se comparerait faussement à un
+    instant aware — la comparaison lèverait, ou pire, mentirait d'une heure au
+    changement d'horaire.
+    """
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(
+        self, value: datetime | None, dialect: Dialect
+    ) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            raise ValueError(
+                f"instant naïf refusé : {value!r} ; fournir un datetime avec fuseau"
+            )
+        # Ramené en UTC puis dépouillé de son fuseau : c'est la seule forme que
+        # SQLite sait relire sans ambiguïté.
+        return value.astimezone(UTC).replace(tzinfo=None)
+
+    def process_result_value(
+        self, value: datetime | None, dialect: Dialect
+    ) -> datetime | None:
+        if value is None:
+            return None
+        return value.replace(tzinfo=UTC)
+
+
+def maintenant() -> datetime:
+    """Instant courant, toujours en UTC."""
+    return datetime.now(UTC)
+
+
+class StatutCourse(StrEnum):
+    PREVUE = "prevue"
+    ANNULEE = "annulee"
+    TERMINEE = "terminee"
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Chauffeur(Base):
+    __tablename__ = "chauffeur"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    nom: Mapped[str] = mapped_column(String(80), unique=True)
+    telephone: Mapped[str | None] = mapped_column(String(20), default=None)
+    actif: Mapped[bool] = mapped_column(default=True)
+    # Renseigné au lot 6, quand le chauffeur autorise l'accès à son agenda.
+    calendrier_google: Mapped[str | None] = mapped_column(String(200), default=None)
+
+    # passive_deletes : sans lui, supprimer un chauffeur ferait tenter un
+    # UPDATE course SET chauffeur_id = NULL — une dissociation destructrice,
+    # qui n'échoue ici que par accident sur la contrainte NOT NULL. On laisse
+    # la clé étrangère refuser : un chauffeur qui porte des courses ne se
+    # supprime pas, il se désactive.
+    courses: Mapped[list["Course"]] = relationship(
+        back_populates="chauffeur", lazy="raise_on_sql", passive_deletes="all"
+    )
+
+    def __repr__(self) -> str:
+        return f"Chauffeur(id={self.id!r}, nom={self.nom!r})"
+
+
+class Client(Base):
+    __tablename__ = "client"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    telephone: Mapped[str] = mapped_column(String(20), unique=True, index=True)
+    prenom: Mapped[str] = mapped_column(String(80))
+    cree_le: Mapped[datetime] = mapped_column(InstantUTC, default=maintenant)
+
+    courses: Mapped[list["Course"]] = relationship(
+        back_populates="client", lazy="raise_on_sql", passive_deletes="all"
+    )
+
+    def __repr__(self) -> str:
+        return f"Client(id={self.id!r}, telephone={self.telephone!r})"
+
+
+class Course(Base):
+    __tablename__ = "course"
+    __table_args__ = (
+        CheckConstraint("duree_trajet_s >= 0", name="duree_trajet_positive"),
+        # Le planning se lit toujours « les courses de ce chauffeur, dans l'ordre ».
+        Index("ix_course_chauffeur_debut", "chauffeur_id", "debut"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("client.id"))
+    chauffeur_id: Mapped[int] = mapped_column(ForeignKey("chauffeur.id"))
+
+    depart: Mapped[str] = mapped_column(String(300))
+    depart_latitude: Mapped[float]
+    depart_longitude: Mapped[float]
+    destination: Mapped[str] = mapped_column(String(300))
+    destination_latitude: Mapped[float]
+    destination_longitude: Mapped[float]
+
+    debut: Mapped[datetime] = mapped_column(InstantUTC, index=True)
+    duree_trajet_s: Mapped[int]
+
+    statut: Mapped[StatutCourse] = mapped_column(
+        # Sans values_callable, SQLAlchemy stocke le NOM du membre (« PREVUE »)
+        # et non sa valeur : toute requête SQL écrite en minuscules rendrait zéro
+        # ligne, et une ligne posée par un outil externe lèverait à la relecture.
+        Enum(
+            StatutCourse,
+            native_enum=False,
+            length=20,
+            # Faux par défaut depuis SQLAlchemy 1.4 : sans lui la colonne est un
+            # VARCHAR libre. La base accepterait n'importe quelle chaîne, et
+            # l'erreur ne surgirait qu'à la relecture, sur une donnée déjà écrite.
+            create_constraint=True,
+            values_callable=lambda enumeration: [
+                membre.value for membre in enumeration
+            ],
+        ),
+        default=StatutCourse.PREVUE,
+    )
+
+    # Une même demande rejouée par l'agent vocal ne doit poser qu'une course (D9).
+    cle_idempotence: Mapped[str | None] = mapped_column(
+        String(80), unique=True, default=None
+    )
+    # Pont Google (lot 6) : identifiant de l'événement et empreinte de la
+    # dernière version poussée, qui permet d'ignorer l'écho de nos propres écritures.
+    evenement_google: Mapped[str | None] = mapped_column(String(200), default=None)
+    empreinte_google: Mapped[str | None] = mapped_column(String(64), default=None)
+
+    cree_le: Mapped[datetime] = mapped_column(InstantUTC, default=maintenant)
+    maj_le: Mapped[datetime] = mapped_column(
+        InstantUTC, default=maintenant, onupdate=maintenant
+    )
+
+    client: Mapped[Client] = relationship(back_populates="courses", lazy="raise_on_sql")
+    chauffeur: Mapped[Chauffeur] = relationship(
+        back_populates="courses", lazy="raise_on_sql"
+    )
+
+    @property
+    def fin(self) -> datetime:
+        """Instant d'arrivée à destination, hors repositionnement."""
+        return self.debut + timedelta(seconds=self.duree_trajet_s)
+
+    def __repr__(self) -> str:
+        return f"Course(id={self.id!r}, debut={self.debut!r}, statut={self.statut!r})"
+
+
+class EntreeJournal(Base):
+    """Trace d'une opération : ce qui a été demandé, ce qui a été répondu.
+
+    Sert à rejouer une conversation après coup et à garder l'historique des
+    arbitrages de synchronisation.
+    """
+
+    __tablename__ = "journal"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    horodatage: Mapped[datetime] = mapped_column(
+        InstantUTC, default=maintenant, index=True
+    )
+    operation: Mapped[str] = mapped_column(String(60), index=True)
+    arguments: Mapped[str] = mapped_column(Text)
+    reponse: Mapped[str | None] = mapped_column(Text, default=None)
+    duree_ms: Mapped[int | None] = mapped_column(default=None)
+    succes: Mapped[bool] = mapped_column(default=True)
+    course_id: Mapped[int | None] = mapped_column(ForeignKey("course.id"), default=None)
+
+    def __repr__(self) -> str:
+        return f"EntreeJournal(id={self.id!r}, operation={self.operation!r})"

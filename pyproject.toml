@@ -4,8 +4,10 @@ version = "0.1.0"
 description = "Standard telephonique automatique pour une compagnie de taxi"
 requires-python = "==3.12.*"
 dependencies = [
+    "aiosqlite>=0.22.1",
     "pydantic>=2.9",
     "pydantic-settings>=2.5",
+    "sqlalchemy[asyncio]>=2.0",
 ]
 
 [dependency-groups]
