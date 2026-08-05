@@ -14,7 +14,7 @@ avant que le précédent soit entièrement coché.
 
 `backend/src/taxi/{config,db,models,adresses,trajets,planning}.py`
 
-- [ ] **1.1 Squelette et configuration**
+- [x] **1.1 Squelette et configuration**
       `uv run pytest` s'exécute sur un test vide ; `ruff` et `mypy` passent ;
       la configuration est lue depuis l'environnement et échoue au démarrage si
       `BACKEND_TOKEN` est absent.
