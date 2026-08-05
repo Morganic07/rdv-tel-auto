@@ -1,0 +1,38 @@
+# Outillage local
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+.mcp.json
+CLAUDE-SECURITY-*
+Consigne.txt
+
+# Secrets
+.env
+.env.local
+*.credentials.json
+token.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Couverture
+coverage/
+htmlcov/
+coverage.json
+.coverage
+.nyc_output/
+
+# Données locales
+*.db
+*.db-shm
+*.db-wal
+data/
+
+# Système
+.DS_Store
