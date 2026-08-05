@@ -21,7 +21,7 @@ avant que le précédent soit entièrement coché.
 - [x] **1.2 Modèle de données**
       Les tables chauffeur, client, course et journal existent ; SQLite est en mode
       WAL ; un jeu de trois chauffeurs se charge par une commande d'amorçage.
-- [ ] **1.3 Adresses par la BAN**
+- [x] **1.3 Adresses par la BAN**
       « 12 rue du faubourg saint antoine paris » rend l'adresse normalisée, ses
       coordonnées et un score ; un score sous le seuil est signalé comme douteux ;
       les appels réseau sont simulés dans les tests.
