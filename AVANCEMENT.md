@@ -154,6 +154,20 @@ avant que le précédent soit entièrement coché.
 - [ ] **7.5 Recette des quatre situations**
       Un scénario écrit par situation, rejoué de bout en bout, avec le résultat
       attendu en base et dans les agendas.
+- [ ] **7.6 Lieu nommé par son usage**
+      « gare de lyon paris » rend « Rue de Lyon 75012 Paris », score 0,74, donc
+      `douteuse=False` sur une adresse fausse — « gare du nord » (0,45) et « tour
+      eiffel » (0,41) sont eux signalés. La relecture de 4.3 est inconditionnelle
+      mais ne dit pas ce qu'elle restitue : l'agent relit le libellé de la BAN —
+      voie, code postal, commune —, jamais l'adresse dictée, et lève l'ambiguïté
+      par une question. Rejoué sur les trois requêtes.
+- [ ] **7.7 Les deux gardes du lot 1 qu'aucun test ne casse**
+      Le seuil de rattachement n'est éprouvé nulle part entre 2 km et 900 km : le
+      porter à 100 km laisse la suite verte, mesuré. Ajouter un test qui refuse
+      2 500 m écrits en clair — avec la constante, la valeur glisserait avec la
+      mutation. Et `heure_parlee`, seul chemin de `planning.py` qui convertit un
+      fuseau, dit « 2 h 30 » pour 00 h 30 comme pour 01 h 30 UTC le 25 octobre
+      2026 : figer ces deux phrases par un test.
 
 ## Lot 8 — Téléphonie et mise en ligne
 
