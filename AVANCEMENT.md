@@ -47,7 +47,7 @@ avant que le précédent soit entièrement coché.
       Crée la course dans une transaction en écriture immédiate ; deux réservations
       lancées en parallèle sur le même créneau donnent une réussite et un refus,
       jamais deux réussites. Test de concurrence réel exigé.
-- [ ] **2.3 `retrouver_courses`**
+- [x] **2.3 `retrouver_courses`**
       Rend les courses à venir d'un numéro, triées ; un numéro inconnu rend une
       liste vide sans erreur.
 - [ ] **2.4 `deplacer` avec refus motivé**

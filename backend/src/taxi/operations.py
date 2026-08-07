@@ -1,9 +1,9 @@
 """Les opérations métier que l'agent vocal appelle pendant l'appel.
 
-`chercher_disponibilite` pour l'instant. `reserver`, `retrouver_courses`,
-`deplacer` et `annuler` viennent avec les stories 2.2 à 2.5 — le PLAN.md en
-annonce cinq, ce module n'en porte qu'une, et c'est une story non faite, pas une
-régression.
+`chercher_disponibilite`, `reserver` et `retrouver_courses` pour l'instant.
+`deplacer` et `annuler` viennent avec les stories 2.4 et 2.5 — le PLAN.md en
+annonce cinq, ce module n'en porte que trois, et ce sont des stories non faites,
+pas une régression.
 
 Ce module traduit une demande formulée au téléphone en décisions de planning. Il
 ne porte aucune règle de conflit : `verifier_creneau` la porte, et ce module
@@ -25,11 +25,12 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import selectinload
 
 from taxi.adresses import Adresse
 from taxi.config import Settings, get_settings
 from taxi.db import transaction_ecriture
-from taxi.models import Chauffeur, Client, Course, maintenant
+from taxi.models import Chauffeur, Client, Course, StatutCourse, maintenant
 from taxi.planning import (
     ConflitCreneauError,
     Creneau,
@@ -136,8 +137,32 @@ class CreneauPrisError(OperationError):
     """
 
 
+class _Intervalle:
+    """Ce qui a un début et une durée sait dire sa fin.
+
+    Trois résultats du module portent le même couple d'instants, et écrivaient
+    la même propriété à l'identique. La quatrième copie serait celle de
+    `deplacer` : une divergence de sémantique y passerait inaperçue. Les champs
+    restent déclarés dans chaque classe — une base sans `@dataclass` ne
+    contribue pas ses annotations, ce qui préserve l'ordre des paramètres.
+
+    `Course.fin` reste à part : elle se calcule depuis `duree_trajet_s`, un
+    entier de secondes, et n'a pas de `duree`.
+    """
+
+    __slots__ = ()
+
+    debut: datetime
+    duree: timedelta
+
+    @property
+    def fin(self) -> datetime:
+        """Instant d'arrivée à destination, repositionnement non compris."""
+        return self.debut + self.duree
+
+
 @dataclass(frozen=True, slots=True)
-class Proposition:
+class Proposition(_Intervalle):
     """Un créneau tenable, et le chauffeur qui le tiendrait.
 
     Le chauffeur est rendu par identifiant et par nom, pas par son objet ORM :
@@ -149,11 +174,6 @@ class Proposition:
     duree: timedelta
     chauffeur_id: int
     chauffeur_nom: str
-
-    @property
-    def fin(self) -> datetime:
-        """Instant d'arrivée à destination, repositionnement non compris."""
-        return self.debut + self.duree
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,7 +200,7 @@ class Disponibilites:
 
 
 @dataclass(frozen=True, slots=True)
-class Reservation:
+class Reservation(_Intervalle):
     """Une course posée : ce que l'agent confirme au client.
 
     Rendue plutôt que l'objet `Course` lui-même, qui sort de la transaction
@@ -195,10 +215,24 @@ class Reservation:
     chauffeur_id: int
     chauffeur_nom: str
 
-    @property
-    def fin(self) -> datetime:
-        """Instant d'arrivée à destination, repositionnement non compris."""
-        return self.debut + self.duree
+
+@dataclass(frozen=True, slots=True)
+class CourseTrouvee(_Intervalle):
+    """Une course encore devant le client, telle que l'agent la lui décrira.
+
+    Porte les libellés d'adresse et non des coordonnées : quand le client a
+    plusieurs courses, c'est là-dessus que l'agent lui fait désigner la bonne —
+    « celle de 14 heures vers la gare de Lyon ». Détachée de l'ORM pour la même
+    raison que `Reservation` : lire une relation hors session lèverait
+    `MissingGreenlet` chez l'appelant.
+    """
+
+    course_id: int
+    debut: datetime
+    duree: timedelta
+    depart: str
+    destination: str
+    chauffeur_nom: str
 
 
 async def chercher_disponibilite(
@@ -660,6 +694,97 @@ async def reserver(
         )
         raise TropDeDemandesError(MESSAGE_TROP_DE_DEMANDES) from erreur
     return reservation
+
+
+async def retrouver_courses(
+    session: AsyncSession,
+    telephone: str,
+    *,
+    instant_reference: datetime | None = None,
+) -> tuple[CourseTrouvee, ...]:
+    """Rend les courses encore devant ce client, de la plus proche à la plus loin.
+
+    Un numéro inconnu rend un tuple vide, sans erreur : c'est une réponse, pas un
+    incident. L'agent dira « je ne trouve aucune réservation à ce numéro », et il
+    n'y a rien à distinguer entre un client jamais venu et un client dont toutes
+    les courses sont derrière — dans les deux cas il n'a rien à déplacer.
+
+    **« À venir » se lit « pas encore terminée », et non « pas encore partie ».**
+    Un client qui rappelle à 14 h 05 au sujet de sa course de 14 h doit la
+    retrouver ; filtrer sur le départ lui répondrait qu'il n'a aucune course,
+    à l'instant précis où il en a une. C'est la même frontière que `reserver`
+    refuse de franchir en sens inverse : une course finie est finie.
+
+    Seules les courses prévues comptent. Une course annulée a rendu son créneau,
+    et une course terminée n'est plus à déplacer.
+
+    Le chauffeur est chargé d'avance : les relations du modèle sont en
+    `lazy="raise_on_sql"`, et le lire après coup lèverait au moment où l'agent
+    formule sa phrase.
+
+    **La session ressort en transaction ouverte**, comme après
+    `chercher_disponibilite` : SQLAlchemy 2 en ouvre une dès la première lecture,
+    et la refermer ici annulerait ou commiterait ce que l'appelant y aurait
+    commencé. Conséquence pour `deplacer`, qui retrouvera la course puis
+    l'écrira : la passe d'écriture ne peut pas réutiliser cette session,
+    `db.transaction_ecriture` l'exigeant vierge. Vérifié — sans session neuve,
+    l'appel lève `InvalidRequestError`.
+    """
+    numero = telephone.strip()
+    if not numero:
+        raise ValueError("téléphone vide : il n'y a personne à retrouver")
+
+    # La garde avant la conversion : `astimezone` sur un naïf suppose l'heure
+    # locale de la machine sans rien dire, et le filtre porterait deux heures à
+    # côté en été.
+    if instant_reference is not None and instant_reference.tzinfo is None:
+        raise ValueError(
+            f"instant naïf refusé : {instant_reference!r} ; "
+            "fournir un datetime avec fuseau"
+        )
+    instant = (instant_reference or maintenant()).astimezone(UTC)
+
+    requete = (
+        select(Course)
+        .join(Client)
+        .where(Client.telephone == numero, Course.statut == StatutCourse.PREVUE)
+        .options(selectinload(Course.chauffeur))
+    )
+    courses = (await session.scalars(requete)).all()
+
+    # Le filtre sur la fin se fait ici parce que `fin` est calculée et non
+    # stockée. Un client compte quelques courses, pas des milliers : les
+    # rapatrier toutes coûte moins qu'une expression SQL qui reconstruirait
+    # l'instant d'arrivée à coups de concaténation.
+    #
+    # Le tri aussi, et c'est délibéré. Il tenait dans un `ORDER BY` jusqu'à ce
+    # qu'une mutation le retire sans qu'aucun test ne bronche : mesuré, SQLite
+    # rendait les lignes triées de toute façon, par le plan qu'il avait choisi.
+    # Une garantie du contrat — « triées » est le critère de la story — ne peut
+    # pas reposer sur ce qu'un planificateur décide un jour donné.
+    return tuple(
+        sorted(
+            (
+                CourseTrouvee(
+                    course_id=course.id,
+                    debut=course.debut,
+                    duree=timedelta(seconds=course.duree_trajet_s),
+                    depart=course.depart,
+                    destination=course.destination,
+                    chauffeur_nom=course.chauffeur.nom,
+                )
+                for course in courses
+                if course.fin > instant
+            ),
+            # L'identifiant départage. Sans lui, `sorted` étant stable, deux
+            # courses du même client à la même seconde — deux taxis commandés
+            # pour deux personnes, ce que l'index unique autorise puisqu'il porte
+            # sur (chauffeur, début) — ressortiraient dans l'ordre rendu par la
+            # base. C'est-à-dire dans celui du plan de requête, dont on vient
+            # justement de sortir le tri.
+            key=lambda course: (course.debut, course.course_id),
+        )
+    )
 
 
 def _verrou_occupe(erreur: OperationalError) -> bool:
