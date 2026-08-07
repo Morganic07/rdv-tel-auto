@@ -26,7 +26,7 @@ avant que le précédent soit entièrement coché.
       coordonnées et un score ; un score sous le seuil est signalé comme douteux ;
       les appels réseau sont simulés dans les tests.
 - [ ] **1.4 Durées de trajet par OSRM**
-      Deux points rendent une durée en secondes ; le même couple de points ne
+      Deux points rendent une durée typée en `timedelta` ; le même couple ne
       déclenche qu'un seul appel réseau grâce au cache ; une panne d'OSRM lève une
       erreur explicite et non un silence.
 - [ ] **1.5 Règle de conflit** *(le cœur — story la plus importante du projet)*

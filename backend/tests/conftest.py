@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from taxi.config import Settings, get_settings
 from taxi.db import creer_engine, creer_schema, creer_sessionmaker, get_engine
+from taxi.trajets import vider_cache
 
 
 @pytest.fixture(autouse=True)
@@ -22,9 +23,13 @@ def env_isole(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # moteur d'un test précédent, construit sur une autre base.
     get_settings.cache_clear()
     get_engine.cache_clear()
+    # Le cache des durées vit dans le module : sans purge, un test hériterait
+    # d'une durée posée par un autre et passerait sans jamais appeler OSRM.
+    vider_cache()
     yield
     get_settings.cache_clear()
     get_engine.cache_clear()
+    vider_cache()
 
 
 @pytest.fixture
