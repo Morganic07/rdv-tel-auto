@@ -107,9 +107,11 @@ class ConflitCreneauError(RuntimeError):
     """Le créneau demandé n'est pas tenable pour ce chauffeur.
 
     Le message est rédigé pour être lu à voix haute au client : il nomme le
-    chauffeur, la course qui bloque et le temps qui manque. `course_id` et
-    `manque` sont là pour l'appelant — `deplacer` proposera une alternative à
-    partir du temps manquant, il ne va pas le relire dans une phrase.
+    chauffeur, la course qui bloque et le temps qui manque. `deplacer` le laisse
+    traverser tel quel — c'est lui que l'agent lit. `course_id` et `manque`
+    restent pour l'appelant qui voudrait en faire autre chose qu'une phrase :
+    proposer un décalage du temps manquant, ou désigner la course en cause. Les
+    relire dans le message serait analyser ce qu'on vient d'écrire.
 
     `manque` vaut `None` sur un chevauchement, et jamais zéro : un recouvrement
     ne se répare pas en décalant du temps manquant, puisqu'il n'en manque pas.

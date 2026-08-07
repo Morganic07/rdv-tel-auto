@@ -1,9 +1,8 @@
 """Les opérations métier que l'agent vocal appelle pendant l'appel.
 
-`chercher_disponibilite`, `reserver` et `retrouver_courses` pour l'instant.
-`deplacer` et `annuler` viennent avec les stories 2.4 et 2.5 — le PLAN.md en
-annonce cinq, ce module n'en porte que trois, et ce sont des stories non faites,
-pas une régression.
+`chercher_disponibilite`, `reserver`, `retrouver_courses` et `deplacer` pour
+l'instant. `annuler` vient avec la story 2.5 — le PLAN.md en annonce cinq, ce
+module n'en porte que quatre, et c'est une story non faite, pas une régression.
 
 Ce module traduit une demande formulée au téléphone en décisions de planning. Il
 ne porte aucune règle de conflit : `verifier_creneau` la porte, et ce module
@@ -97,6 +96,9 @@ MESSAGE_TROP_DE_DEMANDES = (
     "Je n'ai pas réussi à enregistrer votre course, trop de demandes arrivent "
     "en même temps."
 )
+MESSAGE_COURSE_INTROUVABLE = "Je ne retrouve pas cette course dans le planning."
+MESSAGE_COURSE_ANNULEE = "Cette course a été annulée, il faut en réserver une nouvelle."
+MESSAGE_COURSE_TERMINEE = "Cette course est déjà terminée, je ne peux plus la déplacer."
 
 
 class OperationError(RuntimeError):
@@ -127,6 +129,26 @@ class TropDeDemandesError(OperationError):
     """
 
 
+class CourseIntrouvableError(OperationError):
+    """Aucune course ne porte cet identifiant.
+
+    Un refus, et non une `ValueError` comme l'est un chauffeur inconnu dans
+    `reserver` : la proposition y venait de ce module, alors qu'un `course_id`
+    vient de l'extérieur — l'agent le tient de `retrouver_courses`, et l'API du
+    lot 3 le recevra d'un appelant qui n'a rien à prouver. Un identifiant faux
+    est donc une réponse à formuler, pas un bug à corriger.
+    """
+
+
+class CourseNonDeplacableError(OperationError):
+    """La course existe, mais son état interdit de la déplacer.
+
+    Annulée, elle a rendu son créneau : il n'y a plus rien à décaler, il faut
+    réserver. Terminée, elle est derrière — et « terminée » se lit sur l'heure
+    autant que sur le statut, rien ne faisant encore basculer celui-ci.
+    """
+
+
 class CreneauPrisError(OperationError):
     """Le créneau a été pris entre la vérification et l'écriture.
 
@@ -140,10 +162,11 @@ class CreneauPrisError(OperationError):
 class _Intervalle:
     """Ce qui a un début et une durée sait dire sa fin.
 
-    Trois résultats du module portent le même couple d'instants, et écrivaient
-    la même propriété à l'identique. La quatrième copie serait celle de
-    `deplacer` : une divergence de sémantique y passerait inaperçue. Les champs
-    restent déclarés dans chaque classe — une base sans `@dataclass` ne
+    Quatre résultats du module portent le même couple d'instants, et écrivaient
+    la même propriété à l'identique. La quatrième aurait été celle de
+    `deplacer` : une divergence de sémantique y serait passée inaperçue, la
+    classe portant deux instants de début dont un seul compte pour la fin. Les
+    champs restent déclarés dans chaque classe — une base sans `@dataclass` ne
     contribue pas ses annotations, ce qui préserve l'ordre des paramètres.
 
     `Course.fin` reste à part : elle se calcule depuis `duree_trajet_s`, un
@@ -210,6 +233,32 @@ class Reservation(_Intervalle):
     """
 
     course_id: int
+    debut: datetime
+    duree: timedelta
+    chauffeur_id: int
+    chauffeur_nom: str
+
+
+@dataclass(frozen=True, slots=True)
+class Deplacement(_Intervalle):
+    """Une course décalée : ce que l'agent confirme au client.
+
+    Porte l'ancien début autant que le nouveau, parce que la phrase de
+    confirmation oppose les deux — « votre course de 14 heures est bien décalée
+    à 15 heures ». L'agent ne peut pas le reprendre de sa propre mémoire de la
+    conversation : entre le moment où il a énoncé la course et celui où il
+    confirme, le pont Google du lot 6 peut l'avoir déplacée. C'est l'ancien
+    début **relu sous le verrou** qui dit d'où elle part vraiment.
+
+    `fin` porte sur le nouveau créneau : `debut` est le champ que `_Intervalle`
+    lit, et c'est le seul des deux instants dont une fin ait un sens ici.
+
+    Détachée de l'ORM pour la même raison que `Reservation` : lire une relation
+    hors session lèverait `MissingGreenlet` chez l'appelant.
+    """
+
+    course_id: int
+    ancien_debut: datetime
     debut: datetime
     duree: timedelta
     chauffeur_id: int
@@ -587,12 +636,12 @@ async def reserver(
         ),
     )
 
-    # Les deux mêmes bornes que `chercher_disponibilite`, rejouées ici parce
-    # qu'une proposition rancit : l'agent en propose une à 14 h 10, le client
-    # hésite six minutes, et la course partirait dans le passé. Vérifié — sans
-    # ces gardes, une course d'hier et une à J+30 étaient acceptées. `reserver`
-    # est aussi la frontière publique qu'appellera l'API du lot 3, et une
-    # frontière ne fait pas confiance à ce qu'on lui tend.
+    # Les bornes de `chercher_disponibilite`, rejouées ici parce qu'une
+    # proposition rancit : l'agent en propose une à 14 h 10, le client hésite six
+    # minutes, et la course partirait dans le passé. Vérifié — sans ces gardes,
+    # une course d'hier et une à J+30 étaient acceptées. `reserver` est aussi la
+    # frontière publique qu'appellera l'API du lot 3, et une frontière ne fait
+    # pas confiance à ce qu'on lui tend.
     # Même garde que dans `chercher_disponibilite`, et pour la même raison :
     # `astimezone` sur un instant naïf suppose silencieusement l'heure locale de
     # la machine, ce qui décalerait les deux bornes de deux heures en été.
@@ -602,17 +651,7 @@ async def reserver(
             "fournir un datetime avec fuseau"
         )
     instant = (instant_reference or maintenant()).astimezone(UTC)
-    if creneau.debut < instant - RETARD_TOLERE:
-        raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
-    # Le retard toléré couvre un départ un peu en retard, jamais une course
-    # entièrement derrière. Mesuré : une course de deux minutes partie il y a
-    # quatre était acceptée, et le client s'entendait confirmer un trajet achevé
-    # avant qu'il ne dise oui. Cette borne-ci ne se règle pas — une course finie
-    # est finie, quel que soit le retard qu'on accepte par ailleurs.
-    if creneau.fin <= instant:
-        raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
-    if creneau.debut > instant + reglages.horizon_reservation:
-        raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
+    _verifier_bornes(creneau, instant, reglages)
 
     # Passe 1, hors transaction : c'est celle qui parle à OSRM. Elle refuse tôt,
     # avant d'avoir pris le moindre verrou, et remplit le cache pour la seconde.
@@ -694,6 +733,164 @@ async def reserver(
         )
         raise TropDeDemandesError(MESSAGE_TROP_DE_DEMANDES) from erreur
     return reservation
+
+
+async def deplacer(
+    fabrique: async_sessionmaker[AsyncSession],
+    course_id: int,
+    nouvelle_heure: datetime,
+    *,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+    instant_reference: datetime | None = None,
+) -> Deplacement:
+    """Décale une course déjà posée, ou refuse en disant ce qui l'en empêche.
+
+    **Le chauffeur ne change pas.** Le client appelle pour décaler sa course, pas
+    pour en changer le titulaire : lui annoncer que ce sera Sonia parce que Karim
+    ne peut plus rendrait le refus invisible, alors que c'est précisément
+    l'information que la story demande d'énoncer. Si le chauffeur ne peut pas
+    tenir la nouvelle heure, c'est un refus — l'agent enchaînera sur
+    `chercher_disponibilite` s'il veut proposer autre chose.
+
+    **Le trajet ne change pas non plus, donc la durée est reprise telle quelle.**
+    Départ et destination sont ceux de la course, et OSRM ne modélise pas le
+    trafic : sa durée ne dépend pas de l'heure du départ. La recalculer coûterait
+    un appel réseau pour retrouver la même valeur, et ferait pire — la course
+    vérifiée cesserait d'être celle qui est en base le jour où la carte change.
+
+    **Le refus que la story décrit vient de `planning.py` et traverse tel quel.**
+    « Karim doit prendre en charge un autre client à 14 h 55, il lui manque
+    7 minutes » : c'est `ConflitCreneauError`, rédigée là où la règle est, et
+    reformuler ici la phrase qu'elle porte déjà ferait deux endroits à corriger
+    pour un mot.
+
+    `course_ignoree` est ce qui rend l'opération possible : sans elle, la course
+    qu'on déplace se déclare en conflit avec elle-même dès que le nouveau créneau
+    croise l'ancien — un décalage de dix minutes sur une course d'une heure
+    serait refusé au motif que le chauffeur conduit déjà, à savoir cette
+    course-là.
+
+    **Cinq refus, tous dicibles.** `CourseIntrouvableError`,
+    `CourseNonDeplacableError`, `HeurePasseeError` et `HorizonDepasseError` avant
+    toute lecture du planning ; puis `ConflitCreneauError` ou
+    `ChauffeurIndisponibleError`, `CreneauPrisError` si la collision est
+    rattrapée par l'index unique, et `TropDeDemandesError` si le verrou reste
+    inaccessible. Rien d'autre n'atteint le téléphone.
+
+    **Même séquence en deux passes que `reserver`**, et pour la même raison : la
+    vérification parle à OSRM, jusqu'à deux appels de cinq secondes, et le
+    `busy_timeout` du verrou vaut cinq secondes. Passe 1 hors transaction, qui
+    refuse tôt et remplit le cache ; passe 2 sous `transaction_ecriture`, qui
+    relit tout — la course y comprise, parce qu'elle a pu être annulée ou
+    déplacée entre les deux — et écrit sans rien relâcher.
+
+    D'où la fabrique de sessions plutôt qu'une session : `db.transaction_ecriture`
+    exige une session vierge, et la passe 1 en ouvre une transaction dès sa
+    première lecture.
+    """
+    reglages = settings or get_settings()
+
+    # Avant tout `astimezone`, qui sur un instant naïf suppose silencieusement
+    # l'heure locale de la machine — deux heures d'écart en été, sur les deux
+    # bornes comme sur le créneau écrit.
+    if nouvelle_heure.tzinfo is None:
+        raise ValueError(
+            f"instant naïf refusé : {nouvelle_heure!r} ; "
+            "fournir un datetime avec fuseau"
+        )
+    if instant_reference is not None and instant_reference.tzinfo is None:
+        raise ValueError(
+            f"instant naïf refusé : {instant_reference!r} ; "
+            "fournir un datetime avec fuseau"
+        )
+    nouvelle_heure = nouvelle_heure.astimezone(UTC)
+    instant = (instant_reference or maintenant()).astimezone(UTC)
+
+    # Passe 1, hors transaction : c'est celle qui parle à OSRM. Elle refuse tôt,
+    # avant d'avoir pris le moindre verrou, et remplit le cache pour la seconde.
+    async with fabrique() as lecture:
+        course = await _course_deplacable(lecture, course_id, instant)
+        creneau = _creneau_de(course, nouvelle_heure)
+        _verifier_bornes(creneau, instant, reglages)
+        chauffeur = await _chauffeur(lecture, course.chauffeur_id)
+        await verifier_creneau(
+            lecture,
+            chauffeur,
+            creneau,
+            settings=reglages,
+            client=client,
+            course_ignoree=course.id,
+        )
+
+    # Passe 2 : le verrou est pris dès l'ouverture, tout est rejoué dessous, et
+    # l'écriture suit sans rien relâcher. Le `try` couvre le verrou lui-même,
+    # comme dans `reserver` et pour le même cas étroit — une voisine apparue
+    # pendant l'attente oblige à un appel réseau sous le verrou, et un troisième
+    # appelant épuise alors son `busy_timeout`.
+    try:
+        async with fabrique() as ecriture, transaction_ecriture(ecriture):
+            # Relue et non transportée depuis la passe 1 : entre les deux, elle a
+            # pu être annulée, ou déplacée par le pont Google du lot 6. Un objet
+            # ORM détaché de sa session dirait l'état d'avant.
+            course = await _course_deplacable(ecriture, course_id, instant)
+            creneau = _creneau_de(course, nouvelle_heure)
+            _verifier_bornes(creneau, instant, reglages)
+            chauffeur = await _chauffeur(ecriture, course.chauffeur_id)
+            await verifier_creneau(
+                ecriture,
+                chauffeur,
+                creneau,
+                settings=reglages,
+                client=client,
+                course_ignoree=course.id,
+            )
+            # Relevés avant l'écriture, et relus nulle part après : un `flush` en
+            # échec annule la transaction et expire les objets, si bien que lire
+            # `chauffeur.nom` ou `course.debut` ensuite déclencherait un
+            # rechargement SQL sur une transaction morte. Même piège que dans
+            # `reserver`, et `ancien_debut` doit de toute façon être relevé avant
+            # d'être écrasé.
+            chauffeur_id, chauffeur_nom = chauffeur.id, chauffeur.nom
+            ancien_debut = course.debut
+            course.debut = creneau.debut
+            try:
+                await ecriture.flush()
+            except IntegrityError as erreur:
+                # `ux_course_chauffeur_debut_prevue` : deux courses du même
+                # chauffeur à la même seconde. La règle a laissé passer parce
+                # qu'un concurrent a commité entre sa lecture et ce flush.
+                _journal.warning(
+                    "Collision rattrapée par l'index unique en déplaçant la "
+                    "course %d vers %s (%s)",
+                    course_id,
+                    creneau.debut.isoformat(),
+                    erreur.orig,
+                )
+                raise CreneauPrisError(MESSAGE_CRENEAU_PRIS) from erreur
+            deplacement = Deplacement(
+                course_id=course_id,
+                ancien_debut=ancien_debut,
+                debut=creneau.debut,
+                duree=creneau.duree,
+                chauffeur_id=chauffeur_id,
+                chauffeur_nom=chauffeur_nom,
+            )
+    except OperationalError as erreur:
+        # Seulement le verrou : une table absente ou un disque plein portent la
+        # même classe, et les dire « trop de demandes » priverait l'exploitant de
+        # la seule trace qui les désigne.
+        if not _verrou_occupe(erreur):
+            raise
+        _journal.warning(
+            "Verrou d'écriture inaccessible pour le déplacement de la course "
+            "%d vers %s (%s)",
+            course_id,
+            nouvelle_heure.isoformat(),
+            erreur.orig,
+        )
+        raise TropDeDemandesError(MESSAGE_TROP_DE_DEMANDES) from erreur
+    return deplacement
 
 
 async def retrouver_courses(
@@ -808,6 +1005,72 @@ async def _chauffeur(session: AsyncSession, chauffeur_id: int) -> Chauffeur:
     if chauffeur is None:
         raise ValueError(f"chauffeur {chauffeur_id} introuvable")
     return chauffeur
+
+
+async def _course_deplacable(
+    session: AsyncSession, course_id: int, instant: datetime
+) -> Course:
+    """Charge la course à déplacer, ou dit au client pourquoi elle ne l'est pas.
+
+    « Déplaçable » se lit ici comme « à venir » dans `retrouver_courses`, et il
+    faut que les deux s'accordent : ce que la première rend, la seconde doit
+    l'accepter. Une course commencée mais pas finie se déplace donc encore —
+    c'est le client qui rappelle parce qu'il est en retard —, une course dont la
+    dernière seconde est derrière ne se déplace plus.
+
+    Le statut ne suffit pas : rien ne fait encore basculer une course en
+    `TERMINEE`, et s'y fier laisserait déplacer une course d'avant-hier restée
+    `PREVUE`. C'est l'heure qui tranche, le statut qui distingue le motif.
+    """
+    course = await session.get(Course, course_id)
+    if course is None:
+        raise CourseIntrouvableError(MESSAGE_COURSE_INTROUVABLE)
+    if course.statut is StatutCourse.ANNULEE:
+        raise CourseNonDeplacableError(MESSAGE_COURSE_ANNULEE)
+    if course.statut is StatutCourse.TERMINEE or course.fin <= instant:
+        raise CourseNonDeplacableError(MESSAGE_COURSE_TERMINEE)
+    return course
+
+
+def _creneau_de(course: Course, debut: datetime) -> Creneau:
+    """Le créneau qu'occuperait cette course si elle partait à `debut`.
+
+    Trajet et durée sont ceux de la course : déplacer ne change ni l'un ni
+    l'autre. Voir `deplacer` pour ce qui a été écarté — recalculer la durée.
+    """
+    return Creneau(
+        debut=debut,
+        duree=timedelta(seconds=course.duree_trajet_s),
+        depart=Point(
+            latitude=course.depart_latitude, longitude=course.depart_longitude
+        ),
+        destination=Point(
+            latitude=course.destination_latitude,
+            longitude=course.destination_longitude,
+        ),
+    )
+
+
+def _verifier_bornes(creneau: Creneau, instant: datetime, reglages: Settings) -> None:
+    """Les bornes commerciales d'un créneau qu'on s'apprête à écrire.
+
+    Communes à `reserver` et à `deplacer`, et tenues à un seul endroit : ce sont
+    trois décisions de la compagnie, et les écrire deux fois ferait deux endroits
+    à changer le jour où l'une d'elles bouge.
+
+    Le retard toléré couvre un départ un peu en retard — le temps que le client
+    dise oui —, jamais une course entièrement derrière. Mesuré : une course de
+    deux minutes partie il y a quatre était acceptée, et le client s'entendait
+    confirmer un trajet achevé avant qu'il ne l'ait demandé. La borne de fin ne
+    se règle donc pas : une course finie est finie, quel que soit le retard qu'on
+    accepte par ailleurs.
+    """
+    if creneau.debut < instant - RETARD_TOLERE:
+        raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
+    if creneau.fin <= instant:
+        raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
+    if creneau.debut > instant + reglages.horizon_reservation:
+        raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
 
 
 async def _client(session: AsyncSession, telephone: str, prenom: str) -> Client:
