@@ -35,6 +35,7 @@ from taxi.operations import (
     TropDeDemandesError,
     chercher_disponibilite,
     reserver,
+    retrouver_courses,
 )
 from taxi.planning import ChauffeurIndisponibleError, ConflitCreneauError
 from taxi.trajets import Point, ServiceTrajetsIndisponibleError
@@ -1549,3 +1550,314 @@ async def test_une_course_finissant_a_la_seconde_presente_est_refusee(
         )
 
     assert await compter(sessions_independantes, Course) == 0
+
+
+# --- Story 2.3 : retrouver_courses --------------------------------------------
+
+
+async def poser_course(
+    fabrique: async_sessionmaker[AsyncSession],
+    telephone: str,
+    chauffeur_id: int,
+    debut: datetime,
+    duree_min: int = 10,
+    *,
+    statut: StatutCourse = StatutCourse.PREVUE,
+    destination: str = "Place de la Nation 75012 Paris",
+) -> int:
+    """Pose une course directement en base et rend son identifiant."""
+    async with fabrique() as session:
+        client = await session.scalar(
+            select(Client).where(Client.telephone == telephone)
+        )
+        if client is None:
+            client = Client(telephone=telephone, prenom="Léa")
+            session.add(client)
+            await session.flush()
+        course = Course(
+            client_id=client.id,
+            chauffeur_id=chauffeur_id,
+            depart="12 Rue du Faubourg Saint-Antoine 75012 Paris",
+            depart_latitude=NATION.latitude,
+            depart_longitude=NATION.longitude,
+            destination=destination,
+            destination_latitude=REPUBLIQUE.latitude,
+            destination_longitude=REPUBLIQUE.longitude,
+            debut=debut,
+            duree_trajet_s=duree_min * 60,
+            statut=statut,
+        )
+        session.add(course)
+        await session.commit()
+        return course.id
+
+
+async def test_un_numero_inconnu_rend_une_liste_vide(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Une réponse, pas un incident : l'agent dit « aucune réservation »."""
+    await poser_la_flotte(sessions_independantes)
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, "+33699999999", instant_reference=MAINTENANT
+        )
+
+    assert trouvees == ()
+
+
+async def test_les_courses_sont_rendues_triees(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Posées dans le désordre, rendues de la plus proche à la plus lointaine.
+
+    Les durées diffèrent, et pas par coquetterie : celle de 23 heures part avant
+    la course de J+1 mais finit après elle. Trier sur la fin donnerait donc un
+    autre ordre — avec des durées égales, les deux tris coïncident et le test ne
+    prouverait pas lequel des deux a été écrit.
+    """
+    karim, sonia = (await poser_la_flotte(sessions_independantes))[:2]
+    # La course de 23 h va sur Sonia : sur Karim, elle recouvrirait celle de J+1
+    # et le planning décrirait un état que `verifier_creneau` tient pour
+    # impossible. La discrimination des deux tris ne dépend que des instants.
+    posees = (
+        (timedelta(days=2), 10, karim),
+        (timedelta(hours=3), 23 * 60, sonia),
+        (timedelta(days=1), 10, karim),
+    )
+    for decalage, duree_min, chauffeur in posees:
+        await poser_course(
+            sessions_independantes,
+            "+33600000001",
+            chauffeur,
+            MAINTENANT + decalage,
+            duree_min=duree_min,
+        )
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, "+33600000001", instant_reference=MAINTENANT
+        )
+
+    debuts = [course.debut for course in trouvees]
+    assert debuts == [
+        MAINTENANT + timedelta(hours=3),
+        MAINTENANT + timedelta(days=1),
+        MAINTENANT + timedelta(days=2),
+    ]
+    # Le montage doit bien discriminer les deux tris, sinon l'assertion
+    # ci-dessus est vraie par accident.
+    fins = [course.fin for course in trouvees]
+    assert fins != sorted(fins), "durées mal choisies : les deux tris coïncident"
+
+
+async def test_une_course_en_cours_est_encore_retrouvee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """« À venir » se lit « pas encore terminée », et non « pas encore partie ».
+
+    Un client qui rappelle à 14 h 05 au sujet de sa course de 14 h doit la
+    retrouver. Filtrer sur le départ lui répondrait qu'il n'a aucune course, à
+    l'instant précis où il en a une.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await poser_course(
+        sessions_independantes,
+        "+33600000001",
+        karim,
+        MAINTENANT - timedelta(minutes=5),
+        duree_min=20,
+    )
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, "+33600000001", instant_reference=MAINTENANT
+        )
+
+    assert len(trouvees) == 1
+    assert trouvees[0].debut == MAINTENANT - timedelta(minutes=5)
+    assert trouvees[0].fin > MAINTENANT
+
+
+async def test_une_course_terminee_n_est_plus_rendue(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'autre bout de la même frontière : finie, elle n'est plus à déplacer."""
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await poser_course(
+        sessions_independantes,
+        "+33600000001",
+        karim,
+        MAINTENANT - timedelta(minutes=30),
+        duree_min=10,
+    )
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, "+33600000001", instant_reference=MAINTENANT
+        )
+
+    assert trouvees == ()
+
+
+async def test_une_course_finissant_a_la_seconde_presente_n_est_plus_rendue(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La borne est exclusive : une course qui s'achève maintenant est derrière.
+
+    Sans ce test, remplacer `>` par `>=` ne casserait rien.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await poser_course(
+        sessions_independantes,
+        "+33600000001",
+        karim,
+        MAINTENANT - timedelta(minutes=10),
+        duree_min=10,
+    )
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, "+33600000001", instant_reference=MAINTENANT
+        )
+
+    assert trouvees == ()
+
+
+@pytest.mark.parametrize("statut", [StatutCourse.ANNULEE, StatutCourse.TERMINEE])
+async def test_seules_les_courses_prevues_sont_rendues(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    statut: StatutCourse,
+) -> None:
+    """Une course annulée a rendu son créneau ; une terminée n'est plus à déplacer."""
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await poser_course(
+        sessions_independantes,
+        "+33600000001",
+        karim,
+        MAINTENANT + timedelta(hours=3),
+        statut=statut,
+    )
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, "+33600000001", instant_reference=MAINTENANT
+        )
+
+    assert trouvees == ()
+
+
+async def test_les_courses_d_un_autre_numero_ne_remontent_pas(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le filtre porte sur le numéro, pas sur le chauffeur ni sur l'heure."""
+    karim, sonia = (await poser_la_flotte(sessions_independantes))[:2]
+    await poser_course(
+        sessions_independantes, "+33600000001", karim, MAINTENANT + timedelta(hours=3)
+    )
+    await poser_course(
+        sessions_independantes, "+33600000002", sonia, MAINTENANT + timedelta(hours=4)
+    )
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, "+33600000001", instant_reference=MAINTENANT
+        )
+
+    assert len(trouvees) == 1
+    assert trouvees[0].debut == MAINTENANT + timedelta(hours=3)
+
+
+async def test_la_course_trouvee_porte_de_quoi_la_faire_designer(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Libellés d'adresse et nom du chauffeur : ce que l'agent lit au client.
+
+    Le chauffeur est chargé d'avance — les relations sont en `raise_on_sql`, et
+    le lire hors session lèverait au moment où l'agent formule sa phrase.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes,
+        "+33600000001",
+        karim,
+        MAINTENANT + timedelta(hours=3),
+        duree_min=25,
+        destination="Gare de Lyon 75012 Paris",
+    )
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, "+33600000001", instant_reference=MAINTENANT
+        )
+
+    course = trouvees[0]
+    assert course.course_id == course_id
+    assert course.depart == "12 Rue du Faubourg Saint-Antoine 75012 Paris"
+    assert course.destination == "Gare de Lyon 75012 Paris"
+    assert course.chauffeur_nom == "Karim"
+    assert course.duree == timedelta(minutes=25)
+    assert course.fin == MAINTENANT + timedelta(hours=3, minutes=25)
+
+
+@pytest.mark.parametrize("numero", ["", "   "])
+async def test_un_numero_vide_est_une_faute_de_programmation(
+    sessions_independantes: async_sessionmaker[AsyncSession], numero: str
+) -> None:
+    """Vide n'est pas inconnu : l'agent tient toujours le numéro de l'appelant.
+
+    Rendre une liste vide ferait dire « vous n'avez aucune course » sur un bug
+    de l'appelant, ce qui est un mensonge.
+    """
+    async with sessions_independantes() as session:
+        with pytest.raises(ValueError, match="téléphone"):
+            await retrouver_courses(session, numero, instant_reference=MAINTENANT)
+
+
+async def test_un_instant_de_reference_naif_est_refuse_par_retrouver(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    async with sessions_independantes() as session:
+        with pytest.raises(ValueError, match="naïf"):
+            await retrouver_courses(
+                session, "+33600000001", instant_reference=datetime(2026, 6, 2, 12, 0)
+            )
+
+
+async def test_deux_courses_a_la_meme_seconde_sortent_dans_un_ordre_stable(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Un client peut commander deux taxis pour la même heure, deux personnes.
+
+    L'index unique porte sur (chauffeur, début) : rien n'interdit deux courses
+    du même client au même instant sur deux chauffeurs. `sorted` étant stable,
+    sans départage leur ordre serait celui rendu par la base — le plan de
+    requête dont on vient justement de sortir le tri. Deux appels identiques
+    énonceraient les courses dans un ordre différent.
+    """
+    karim, sonia = (await poser_la_flotte(sessions_independantes))[:2]
+    meme_heure = MAINTENANT + timedelta(hours=3)
+    # Posées à l'envers de l'ordre des identifiants de course.
+    second = await poser_course(
+        sessions_independantes,
+        "+33600000001",
+        sonia,
+        meme_heure,
+        destination="Place de la Nation 75012 Paris",
+    )
+    premier = await poser_course(
+        sessions_independantes,
+        "+33600000001",
+        karim,
+        meme_heure,
+        destination="Gare de Lyon 75012 Paris",
+    )
+    assert second < premier, "le montage doit poser l'identifiant le plus bas en second"
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, "+33600000001", instant_reference=MAINTENANT
+        )
+
+    assert [course.debut for course in trouvees] == [meme_heure, meme_heure]
+    assert [course.course_id for course in trouvees] == [second, premier]
