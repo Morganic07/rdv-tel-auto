@@ -17,6 +17,7 @@ from sqlalchemy import (
     Index,
     String,
     Text,
+    text,
 )
 from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -113,26 +114,79 @@ class Client(Base):
 # Aucune course de la compagnie ne dure une journée — Paris-Nice tient en dix
 # heures. La borne est ici, et pas seulement dans `trajets.py` qui l'applique aux
 # réponses d'OSRM, parce que la règle de conflit s'en sert : elle ne relit le
-# planning que sur une fenêtre d'une journée autour du créneau, ce qui n'est sûr
-# que si aucune course ne peut déborder au-delà. Sans cette contrainte, une
-# course anormalement longue passerait sous le radar et le conflit serait manqué
-# en silence — vérifié : une course de 30 h laissait accepter un créneau qu'elle
-# recouvrait. Cette borne doit rester au moins aussi haute que celle de
-# `trajets.py` : une durée qu'OSRM peut rendre doit pouvoir être stockée, sinon
-# la réservation échouerait sur une contrainte d'intégrité au lieu de répondre
-# une phrase au client. Un test tient l'inégalité, dans ce sens-là seulement.
+# planning que sur une portée bornée — `PORTEE_LECTURE`, dont la formule vit dans
+# `planning.py` et n'a pas à être répétée ici —, ce qui n'est sûr que si aucune
+# course ne peut déborder au-delà. Sans cette contrainte, une course anormalement
+# longue passerait sous le radar et le conflit serait manqué en silence —
+# vérifié : une course de 30 h laissait accepter un créneau qu'elle recouvrait.
+# Cette borne doit rester au moins aussi haute que celle de `trajets.py` : une
+# durée qu'OSRM peut rendre doit pouvoir être stockée, sinon la réservation
+# échouerait sur une contrainte d'intégrité au lieu de répondre une phrase au
+# client. Un test tient l'inégalité, dans ce sens-là seulement.
 DUREE_COURSE_MAX_S = 24 * 3600
 
 
 class Course(Base):
     __tablename__ = "course"
     __table_args__ = (
-        CheckConstraint("duree_trajet_s >= 0", name="duree_trajet_positive"),
+        # Strictement positive : une course de durée nulle a une fin égale à son
+        # début, donc plus rien ne la chevauche et la règle de conflit la laisse
+        # recouvrir n'importe quoi. `Creneau` refuse déjà ce cas ; la table est la
+        # dernière défense pour les écritures qui ne passent pas par lui — le pont
+        # Google du lot 6, un import, une correction à la main.
+        #
+        # Réserve valable pour toutes les contraintes de ce bloc : le projet n'a
+        # pas de migrations, et `creer_schema` appelle `create_all`, qui ne touche
+        # pas une table existante. Elles ne s'appliquent donc qu'aux bases créées
+        # après leur ajout. Sans effet aujourd'hui — aucune base n'existe — mais
+        # chaque contrainte ajoutée d'ici là creusera le même écart.
+        CheckConstraint("duree_trajet_s > 0", name="duree_trajet_positive"),
         CheckConstraint(
             f"duree_trajet_s <= {DUREE_COURSE_MAX_S}", name="duree_trajet_bornee"
         ),
+        # Les coordonnées sont bornées par `Point` à la construction, mais rien
+        # n'oblige une écriture à passer par lui. Sans ces contraintes, la table
+        # acceptait une latitude de 999 — vérifié — et la règle de conflit
+        # reconstruisait ensuite un `Point` depuis ces colonnes, qui levait au
+        # moment le moins opportun : sur la jambe de repositionnement d'un autre
+        # client.
+        CheckConstraint(
+            "depart_latitude BETWEEN -90 AND 90", name="depart_latitude_bornee"
+        ),
+        CheckConstraint(
+            "depart_longitude BETWEEN -180 AND 180", name="depart_longitude_bornee"
+        ),
+        CheckConstraint(
+            "destination_latitude BETWEEN -90 AND 90",
+            name="destination_latitude_bornee",
+        ),
+        CheckConstraint(
+            "destination_longitude BETWEEN -180 AND 180",
+            name="destination_longitude_bornee",
+        ),
         # Le planning se lit toujours « les courses de ce chauffeur, dans l'ordre ».
         Index("ix_course_chauffeur_debut", "chauffeur_id", "debut"),
+        # Filet de dernier recours contre la double réservation. `verifier_creneau`
+        # vérifie, l'appelant écrit : entre les deux, un second appel peut vérifier
+        # le même créneau et le trouver libre. La parade est de tenir les deux dans
+        # une même transaction en écriture immédiate ; cet index rattrape ce qui
+        # passerait quand même.
+        #
+        # Il ne couvre que l'identité stricte du couple (chauffeur, début) — deux
+        # courses qui se chevauchent sans commencer à la même seconde lui
+        # échappent. C'est pourtant le cas qui arrive : deux appels acceptent le
+        # même créneau proposé, à la même heure ronde. SQLite n'ayant pas de
+        # contrainte d'exclusion sur intervalles, il n'y a pas mieux à ce niveau.
+        #
+        # Partiel sur `prevue` : une course annulée rend son créneau, et deux
+        # annulées au même instant ne sont pas une anomalie.
+        Index(
+            "ux_course_chauffeur_debut_prevue",
+            "chauffeur_id",
+            "debut",
+            unique=True,
+            sqlite_where=text("statut = 'prevue'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

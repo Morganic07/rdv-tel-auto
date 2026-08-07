@@ -1,13 +1,15 @@
 """Moteur SQLite, sessions et réglages de connexion."""
 
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import event, make_url
+from sqlalchemy import event, make_url, text
 from sqlalchemy.engine.interfaces import DBAPIConnection
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -114,6 +116,49 @@ async def creer_schema(engine: AsyncEngine) -> None:
     """Crée les tables manquantes."""
     async with engine.begin() as connexion:
         await connexion.run_sync(Base.metadata.create_all)
+
+
+@asynccontextmanager
+async def transaction_ecriture(session: AsyncSession) -> AsyncIterator[AsyncSession]:
+    """Ouvre une transaction qui prend le verrou d'écriture dès son début.
+
+    SQLite démarre ses transactions en mode différé : le verrou n'est pris qu'à
+    la première écriture. Une opération qui lit le planning, décide, puis écrit,
+    laisse donc entre les deux une fenêtre où un concurrent lit le même état et
+    décide la même chose — deux réservations acceptées sur un seul créneau, sans
+    qu'aucune des deux lignes ne mente prise isolément.
+
+    `BEGIN IMMEDIATE` prend le verrou tout de suite : le second écrivain attend
+    son tour, jusqu'au `busy_timeout` posé à l'ouverture de la connexion. C'est
+    ce que le PLAN.md appelle « transaction en écriture immédiate ».
+
+    **Rien de lent ne doit se trouver dans ce bloc.** Le verrou est exclusif et
+    `busy_timeout` vaut 5 secondes : un appel réseau tenu à l'intérieur fait
+    expirer le concurrent sur un `OperationalError: database is locked`, qui
+    n'est pas une erreur métier et remonterait une trace au client. Mesuré : six
+    secondes d'attente dans le bloc, et le second appelant abandonne au bout de
+    cinq. Les durées de trajet se calculent donc **avant** d'entrer ici ; la
+    vérification rejouée à l'intérieur les retrouve dans le cache de
+    `trajets.py` et ne fait plus que des lectures SQL.
+
+    **La session doit être vierge de toute transaction.** SQLAlchemy 2 en ouvre
+    une dès la première lecture — `get`, `scalars`, `execute` — et `BEGIN
+    IMMEDIATE` ne peut plus rien y changer : le verrou serait pris trop tard, ou
+    pas du tout. Le refus est explicite plutôt que de laisser sortir le
+    « transaction is already begun » de SQLAlchemy, qui ne dit pas quoi faire.
+
+    Le commit et le rollback sont ceux de la session : sortir du bloc sans
+    exception commite, une exception annule tout.
+    """
+    if session.in_transaction():
+        raise InvalidRequestError(
+            "transaction_ecriture exige une session sans transaction ouverte : "
+            "toute lecture préalable en ouvre une. Entrer dans le bloc d'abord "
+            "et lire ensuite, ou réserver une session à l'écriture."
+        )
+    async with session.begin():
+        await session.execute(text("BEGIN IMMEDIATE"))
+        yield session
 
 
 @lru_cache(maxsize=1)

@@ -1,3 +1,4 @@
+import logging
 from typing import Any
 from unittest import mock
 
@@ -33,6 +34,7 @@ def correspondance(
     latitude: float = 48.8517,
     postcode: str = "75012",
     city: str = "Paris",
+    granularite: str = "housenumber",
 ) -> dict[str, Any]:
     return {
         "type": "Feature",
@@ -43,6 +45,9 @@ def correspondance(
             "score": score,
             "postcode": postcode,
             "city": city,
+            # Granularité de la réponse : « housenumber » est une adresse
+            # précise, la valeur nominale du service.
+            "type": granularite,
         },
     }
 
@@ -383,3 +388,138 @@ async def test_l_url_de_base_vient_de_la_configuration() -> None:
     )
 
     assert adresse.ville == "Paris"
+
+
+# --- Ce que le score ne dit pas ----------------------------------------------
+
+
+@pytest.mark.parametrize("granularite", ["municipality", "locality"])
+@respx.mock
+async def test_une_commune_rendue_pour_une_adresse_est_douteuse(
+    granularite: str,
+) -> None:
+    """La BAN dégrade la granularité sans baisser le score.
+
+    Voie non reconnue, elle répond par le centre de la commune avec un score de
+    0,96 — le score mesure la ressemblance à ce qu'elle a trouvé, pas la
+    précision de ce qu'elle rend. Vérifié avant correction : l'agent relisait
+    « Toulouse » au client, qui confirmait, et le taxi partait au centre-ville.
+    """
+    respx.get(RECHERCHE).mock(
+        return_value=httpx.Response(
+            200,
+            json=collection(
+                correspondance(label="Toulouse", score=0.96, granularite=granularite)
+            ),
+        )
+    )
+
+    adresse = await rechercher_adresse(DEMANDE, settings=reglages())
+
+    assert adresse.douteuse
+
+
+@pytest.mark.parametrize("granularite", ["housenumber", "street"])
+@respx.mock
+async def test_une_adresse_precise_ne_devient_pas_douteuse(granularite: str) -> None:
+    """Une rue sans numéro reste une adresse : le client peut n'avoir dit que ça."""
+    respx.get(RECHERCHE).mock(
+        return_value=httpx.Response(
+            200, json=collection(correspondance(granularite=granularite))
+        )
+    )
+
+    adresse = await rechercher_adresse(DEMANDE, settings=reglages())
+
+    assert not adresse.douteuse
+
+
+@respx.mock
+async def test_un_type_absent_ne_fait_pas_douter_mais_se_journalise(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """La BAN le rend toujours ; refuser sur son absence casserait pour rien.
+
+    C'est le seul contrôle du module qu'on renonce à faire, et il ne l'est pas
+    en silence.
+    """
+    feature = correspondance()
+    del feature["properties"]["type"]
+    respx.get(RECHERCHE).mock(
+        return_value=httpx.Response(200, json=collection(feature))
+    )
+
+    with caplog.at_level(logging.WARNING):
+        adresse = await rechercher_adresse(DEMANDE, settings=reglages())
+
+    assert not adresse.douteuse
+    assert "sans type" in caplog.text
+
+
+def reponse_brute(corps: str) -> httpx.Response:
+    """Réponse dont le corps est écrit à la main, non sérialisé par `json.dumps`.
+
+    `json.dumps` refuse NaN et Infinity, mais `json.loads` les accepte sans
+    broncher : c'est précisément par là qu'ils entrent, et un test qui passe par
+    `json=` ne peut donc pas les reproduire.
+    """
+    return httpx.Response(
+        200, content=corps.encode(), headers={"content-type": "application/json"}
+    )
+
+
+def collection_brute(proprietes: str, coordonnees: str = "[2.3757, 48.8517]") -> str:
+    return (
+        '{"type": "FeatureCollection", "features": [{"type": "Feature",'
+        f'"geometry": {{"type": "Point", "coordinates": {coordonnees}}},'
+        f'"properties": {{{proprietes}}}}}]}}'
+    )
+
+
+@pytest.mark.parametrize("litteral", ["NaN", "42.0", "-5.0", "true"])
+@respx.mock
+async def test_un_score_qui_n_en_est_pas_un_est_refuse(litteral: str) -> None:
+    """Comparer NaN au seuil rend False : l'adresse passait pour sûre.
+
+    `float(true)` vaut 1.0, donc un « score: true » passait pour parfait — le
+    même piège que `duration` dans trajets.py, traité là-bas et pas ici.
+    """
+    respx.get(RECHERCHE).mock(
+        return_value=reponse_brute(
+            collection_brute(f'"label": "12 Rue X", "score": {litteral}')
+        )
+    )
+
+    with pytest.raises(ServiceAdressesIndisponibleError, match="incompréhensible"):
+        await rechercher_adresse(DEMANDE, settings=reglages())
+
+
+@pytest.mark.parametrize(
+    "coordonnees",
+    [
+        "[1234.5, -999.0]",
+        "[NaN, 48.85]",
+        "[2.37, Infinity]",
+        # Une seule des deux hors bornes : avec les deux fausses à la fois,
+        # relâcher une borne laissait l'autre refuser et la mutation passait.
+        "[2.37, 95.0]",  # latitude seule
+        "[200.0, 48.85]",  # longitude seule
+    ],
+)
+@respx.mock
+async def test_une_coordonnee_aberrante_est_refusee_ici(coordonnees: str) -> None:
+    """Le diagnostic doit tomber là où la donnée entre.
+
+    `trajets.py` refuserait ces coordonnées, mais sous la forme d'une erreur de
+    *trajet*, sur une jambe de repositionnement qui peut appartenir à la course
+    d'un autre client — et sur un planning vide, personne n'appelle OSRM : la
+    coordonnée n'aurait jamais été regardée.
+    """
+    respx.get(RECHERCHE).mock(
+        return_value=reponse_brute(
+            collection_brute('"label": "12 Rue X", "score": 0.96', coordonnees)
+        )
+    )
+
+    with pytest.raises(ServiceAdressesIndisponibleError, match="incompréhensible"):
+        await rechercher_adresse(DEMANDE, settings=reglages())

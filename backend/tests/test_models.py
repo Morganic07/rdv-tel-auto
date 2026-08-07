@@ -119,7 +119,11 @@ async def test_un_telephone_client_est_unique(session: AsyncSession) -> None:
     session.add(Client(telephone="+33611111111", prenom="Ali"))
     await session.flush()
     session.add(Client(telephone="+33611111111", prenom="Alice"))
-    with pytest.raises(IntegrityError):
+    # Sans `match`, ce test passerait sur n'importe quelle violation — NOT NULL,
+    # CHECK — et cesserait de prouver l'unicité qu'il annonce.
+    with pytest.raises(
+        IntegrityError, match=r"UNIQUE constraint failed: client\.telephone"
+    ):
         await session.flush()
 
 
@@ -138,7 +142,7 @@ async def test_la_base_refuse_un_statut_inconnu(session: AsyncSession) -> None:
     outil externe — passerait, et n'exploserait qu'à la relecture.
     """
     course = await poser_course(session)
-    with pytest.raises(IntegrityError):
+    with pytest.raises(IntegrityError, match="CHECK constraint failed"):
         await session.execute(
             text("UPDATE course SET statut = 'nimportequoi' WHERE id = :id"),
             {"id": course.id},
@@ -206,3 +210,38 @@ async def test_le_journal_horodate_en_utc(session: AsyncSession) -> None:
     assert entree.horodatage.tzinfo is not None
     assert entree.horodatage.utcoffset() == timedelta(0)
     assert entree.succes is True
+
+
+@pytest.mark.parametrize(
+    ("colonne", "valeur", "contrainte"),
+    [
+        ("depart_latitude", 999.0, "depart_latitude_bornee"),
+        ("depart_longitude", -4000.0, "depart_longitude_bornee"),
+        ("destination_latitude", -91.0, "destination_latitude_bornee"),
+        ("destination_longitude", 200.0, "destination_longitude_bornee"),
+    ],
+)
+async def test_la_table_refuse_une_coordonnee_hors_bornes(
+    session: AsyncSession, colonne: str, valeur: float, contrainte: str
+) -> None:
+    """`Point` borne à la construction, mais rien n'oblige à passer par lui.
+
+    Vérifié avant : une course de latitude 999 s'insérait sans broncher, et la
+    règle de conflit reconstruisait ensuite un `Point` depuis ces colonnes — qui
+    levait sur la jambe de repositionnement d'un autre client.
+    """
+    with pytest.raises(IntegrityError, match=contrainte):
+        await poser_course(session, **{colonne: valeur})
+
+
+async def test_la_table_refuse_une_course_de_duree_nulle(
+    session: AsyncSession,
+) -> None:
+    """Fin égale au début : plus rien ne la chevauche, elle recouvre n'importe quoi.
+
+    `Creneau` refuse déjà ce cas ; la table est la dernière défense pour les
+    écritures qui ne passent pas par lui — le pont Google, un import, une
+    correction à la main.
+    """
+    with pytest.raises(IntegrityError, match="duree_trajet_positive"):
+        await poser_course(session, duree_trajet_s=0)

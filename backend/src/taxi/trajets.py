@@ -3,9 +3,11 @@
 Sans durée réelle, la marge entre deux courses est un chiffre arbitraire : c'est
 cette durée qui donne son sens à la règle de conflit. Elle est donc rendue en
 `timedelta` et non en secondes nues — `planning.py` l'ajoutera à des instants, et
-une durée typée ne peut pas se confondre avec des minutes. La conversion vers
-l'entier de secondes de `Course.duree_trajet_s` se fait à la frontière de la
-persistance, comme la conversion de fuseau se fait à la frontière de l'affichage.
+une durée typée ne peut pas se confondre avec des minutes. Personne ne convertit
+encore ce `timedelta` en l'entier de secondes de `Course.duree_trajet_s` :
+`operations.py` n'existe pas. Quand il viendra, la conversion se fera chez lui,
+à la frontière de la persistance — comme celle de fuseau se fait à la frontière
+de l'affichage.
 
 Le cache tient parce que les durées d'OSRM ne dépendent pas de l'heure : le
 serveur calcule sur un graphe routier statique, sans trafic temps réel. Deux
@@ -40,6 +42,13 @@ CACHE_MAX_ENTREES = 512
 # la même requête partagent forcément la même entrée.
 DECIMALES_COORDONNEE = 6
 
+# Bornes d'une coordonnée terrestre. Elles vivent ici, avec `Point`, et tout
+# module qui construit une position passe par lui : les réécrire ailleurs
+# donnerait deux définitions du même invariant, qui divergeraient au premier
+# resserrement.
+LATITUDE_MAX = 90.0
+LONGITUDE_MAX = 180.0
+
 # Aucune course de la compagnie ne dure un jour — Paris-Nice tient en dix heures.
 # Au-delà, la réponse est aberrante. La borne protège aussi `timedelta`, qui
 # déborde en OverflowError : une ArithmeticError, donc ni une ValueError ni une
@@ -47,12 +56,18 @@ DECIMALES_COORDONNEE = 6
 DUREE_MAX_S = 24 * 3600
 
 # OSRM ne refuse jamais un point : il le rattache au nœud routier le plus proche
-# et répond « Ok », si loin soit-il. Mesuré sur le service public : deux adresses
-# parisiennes valables se rattachent à 36 et 89 mètres, un point en plein
-# Atlantique à 1 674 km, New York à 5 535 km — et ce dernier rend 18 h 38 de
-# route, sous la borne des 24 h, donc accepté sans un mot. C'est le rattachement
-# qui trahit l'adresse aberrante, pas la durée. Deux kilomètres laissent passer
-# un lieu-dit desservi par une voie mal cartographiée et refusent tout le reste.
+# et répond « Ok », si loin soit-il. Mesuré sur le service public, dont le graphe
+# couvre la France : deux adresses parisiennes valables se rattachent à 36 et
+# 89 mètres, un point en plein Atlantique à 1 674 km, New York à 5 535 km — et ce
+# dernier rend 18 h 38 de route, sous la borne des 24 h, donc accepté sans un
+# mot. C'est le rattachement qui trahit l'adresse aberrante, pas la durée. Deux
+# kilomètres laissent passer un lieu-dit desservi par une voie mal cartographiée
+# et refusent tout le reste.
+#
+# Ces chiffres supposent un extrait limité à la zone desservie. Sur un graphe
+# planétaire, New York se rattacherait à quelques mètres, passerait le garde, et
+# la protection disparaîtrait sans bruit — `osrm_base_url` étant configurable,
+# c'est une propriété du déploiement, pas du code.
 DISTANCE_RATTACHEMENT_MAX_M = 2000.0
 
 # Ces phrases sont lues à voix haute au client.
@@ -89,14 +104,46 @@ class ServiceTrajetsIndisponibleError(TrajetError):
 
 @dataclass(frozen=True, slots=True)
 class Point:
-    """Position géographique, dans l'ordre courant : latitude puis longitude."""
+    """Position géographique, dans l'ordre courant : latitude puis longitude.
+
+    Les bornes sont vérifiées ici et nulle part ailleurs. Elles l'étaient
+    auparavant au moment de formater l'URL d'OSRM, c'est-à-dire trop tard et au
+    mauvais endroit : un point aberrant lu depuis la base ne se révélait qu'au
+    calcul d'un repositionnement, et le message désignait « le départ » — celui
+    de la course d'un autre client. Un point qui existe est désormais un point
+    valable, et les deux autres modules qui en construisent n'ont plus à s'en
+    assurer chacun de leur côté.
+    """
 
     latitude: float
     longitude: float
 
+    def __post_init__(self) -> None:
+        for nom, valeur, borne in (
+            ("latitude", self.latitude, LATITUDE_MAX),
+            ("longitude", self.longitude, LONGITUDE_MAX),
+        ):
+            # isfinite avant la comparaison : NaN est faux des deux côtés d'un
+            # encadrement et passerait un simple test de bornes sans être vu.
+            # Le booléen d'abord : `float(True)` vaut 1.0, une coordonnée
+            # parfaitement plausible au large du golfe de Guinée.
+            if (
+                isinstance(valeur, bool)
+                or not math.isfinite(valeur)
+                or abs(valeur) > borne
+            ):
+                raise DemandeTrajetInvalideError(
+                    f"La {nom} ({valeur!r}) n'est pas une coordonnée valable."
+                )
+
 
 class CacheDurees:
-    """Cache borné des durées déjà calculées, la plus ancienne évincée d'abord.
+    """Cache borné des durées déjà calculées, la moins récemment lue évincée.
+
+    C'est bien la moins récemment *utilisée*, et non la plus ancienne : `lire`
+    remet l'entrée en tête. Sans cette promotion, le cache dégénère en file et
+    évince le couple le plus demandé dès qu'il est aussi le plus ancien — un
+    test le tient, et la ligne qui le fait n'est donc pas morte.
 
     La déduplication vaut pour les appels séquentiels : deux coroutines lancées
     ensemble sur le même couple manquent le cache toutes les deux et partent
@@ -152,17 +199,33 @@ async def duree_trajet(
 ) -> timedelta:
     """Rend le temps de route entre deux points, mesuré par OSRM.
 
-    Lève `DemandeTrajetInvalideError` si un point n'est pas une coordonnée
-    terrestre, `ItineraireIntrouvableError` si aucune route ne relie les deux,
-    et `ServiceTrajetsIndisponibleError` si OSRM ne répond pas ou répond de
-    travers. Aucune de ces situations ne rend de durée approximative : une durée
-    inventée décalerait tout le planning sans que personne le voie.
+    Deux exceptions seulement, et aucune ne rend de durée approximative : une
+    durée inventée décalerait tout le planning sans que personne le voie.
+
+    `ItineraireIntrouvableError` couvre deux situations que l'appelant ne peut
+    pas deviner : OSRM déclare n'avoir aucune route entre les points, ou l'un
+    d'eux est rattaché à plus de `DISTANCE_RATTACHEMENT_MAX_M` de toute voie —
+    un couple parfaitement routable est alors refusé, parce que l'adresse n'est
+    pas là où on la croit. Les messages diffèrent, la classe non.
+
+    `ServiceTrajetsIndisponibleError` si OSRM ne répond pas, ou répond quelque
+    chose d'inexploitable.
+
+    Rien dans le corps de cette fonction ne lève `DemandeTrajetInvalideError` :
+    les bornes d'une coordonnée sont garanties par `Point`, qui les vérifie à la
+    construction. Ce cas se rattrape donc là où le point est construit — ce qui
+    peut être la liste d'arguments de cet appel, comme le fait `planning.py` en
+    reconstruisant un point depuis une course en base. Un `try` posé autour de
+    l'appel le couvre alors, et seulement alors.
+
+    `cache` permet d'isoler les entrées d'un appelant ; à défaut, le cache du
+    module sert, et il vit aussi longtemps que le processus.
     """
     reglages = settings or get_settings()
     memoire = _cache_module if cache is None else cache
 
     base = reglages.osrm_base_url.rstrip("/")
-    segment = f"{_coordonnees(depart, ROLES[0])};{_coordonnees(destination, ROLES[1])}"
+    segment = f"{_coordonnees(depart)};{_coordonnees(destination)}"
     # L'URL de base fait partie de la clé : deux instances OSRM peuvent rendre
     # des durées différentes pour le même couple de points, et un cache qui les
     # confondrait servirait la réponse du serveur de démonstration à la place de
@@ -190,22 +253,11 @@ async def duree_trajet(
     return duree
 
 
-def _coordonnees(point: Point, role: str) -> str:
+def _coordonnees(point: Point) -> str:
     """Rend « longitude,latitude » — l'ordre attendu par OSRM, l'inverse du nôtre.
 
-    `role` porte son article — « du départ », « de la destination » : le message
-    est lu à voix haute, et « du destination » s'entend.
+    Ne valide rien : `Point` garantit ses bornes à la construction.
     """
-    for nom, valeur, borne in (
-        ("latitude", point.latitude, 90.0),
-        ("longitude", point.longitude, 180.0),
-    ):
-        # isfinite avant la comparaison : NaN est faux des deux côtés d'un
-        # encadrement et passerait un simple test de bornes sans être vu.
-        if not math.isfinite(valeur) or abs(valeur) > borne:
-            raise DemandeTrajetInvalideError(
-                f"La {nom} {role} ({valeur}) n'est pas une coordonnée valable."
-            )
     return (
         f"{point.longitude:.{DECIMALES_COORDONNEE}f}"
         f",{point.latitude:.{DECIMALES_COORDONNEE}f}"
@@ -259,23 +311,46 @@ def _code_osrm(reponse: httpx.Response) -> str | None:
     return code if isinstance(code, str) else None
 
 
-def _verifier_rattachement(waypoints: Any, roles: tuple[str, str]) -> None:
+def _verifier_rattachement(charge: dict[str, Any], roles: tuple[str, str]) -> None:
     """Refuse un point rattaché trop loin de toute route.
 
-    Le champ manquant n'est pas une panne : `waypoints` est standard, mais une
-    instance peut le retirer, et refuser toute course sur cette base serait pire
-    que le mal. On journalise et on laisse passer — c'est le seul endroit du
-    module où un contrôle est sauté, il ne l'est pas en silence.
+    Le repli ne vaut que pour la clé **absente** : `waypoints` est standard, mais
+    une instance peut le retirer, et refuser toute course sur cette base serait
+    pire que le mal. On journalise alors et on laisse passer — c'est le seul
+    contrôle du module qu'on renonce à faire, et il ne l'est pas en silence.
+
+    Présent mais inexploitable, c'est autre chose : une réponse corrompue, pas
+    une variante d'instance. Laisser le repli couvrir ce cas désarmait le garde
+    au moment précis où il sert — vérifié, une liste tronquée à un élément
+    laissait passer New York et ses 5 535 km de rattachement.
     """
-    if not isinstance(waypoints, list) or len(waypoints) != len(roles):
-        _journal.warning("OSRM : rattachement invérifiable (waypoints %r)", waypoints)
+    if "waypoints" not in charge:
+        _journal.warning("OSRM : réponse sans waypoints, rattachement non vérifié")
         return
 
+    waypoints = charge["waypoints"]
+    if not isinstance(waypoints, list) or len(waypoints) != len(roles):
+        _journal.warning("OSRM : waypoints inexploitables (%r)", waypoints)
+        raise ServiceTrajetsIndisponibleError(MESSAGE_REPONSE_ILLISIBLE)
+
     for point, role in zip(waypoints, roles, strict=True):
-        distance = point.get("distance") if isinstance(point, dict) else None
+        if not isinstance(point, dict):
+            _journal.warning("OSRM : waypoint qui n'est pas un objet (%r)", point)
+            raise ServiceTrajetsIndisponibleError(MESSAGE_REPONSE_ILLISIBLE)
+
+        # Un waypoint bien formé mais sans `distance` relève du même repli que la
+        # clé absente : c'est une instance qui n'expose pas ce champ, pas une
+        # réponse corrompue. Refuser ici rendrait toute course impossible sur une
+        # telle instance — « pire que le mal », précisément ce que le repli évite.
+        if "distance" not in point:
+            _journal.warning("OSRM : waypoint sans distance pour %s", role)
+            continue
+
+        distance = point["distance"]
+        # Présente mais d'un type impossible : là, c'est bien une corruption.
         if isinstance(distance, bool) or not isinstance(distance, (int, float)):
             _journal.warning("OSRM : distance de rattachement %r pour %s", point, role)
-            continue
+            raise ServiceTrajetsIndisponibleError(MESSAGE_REPONSE_ILLISIBLE)
         if not math.isfinite(distance) or distance > DISTANCE_RATTACHEMENT_MAX_M:
             _journal.warning(
                 "OSRM : %s rattaché à %.0f m de la route la plus proche", role, distance
@@ -298,7 +373,7 @@ def _lire_duree(charge: Any, roles: tuple[str, str]) -> timedelta:
             raise ItineraireIntrouvableError(MESSAGE_SANS_ITINERAIRE)
         raise ServiceTrajetsIndisponibleError(MESSAGE_REPONSE_ILLISIBLE)
 
-    _verifier_rattachement(charge.get("waypoints"), roles)
+    _verifier_rattachement(charge, roles)
 
     routes = charge.get("routes")
     if not isinstance(routes, list) or not routes:
@@ -328,4 +403,15 @@ def _lire_duree(charge: Any, roles: tuple[str, str]) -> timedelta:
         _journal.warning("OSRM : durée hors de tout sens (%r)", secondes)
         raise ServiceTrajetsIndisponibleError(MESSAGE_REPONSE_ILLISIBLE)
 
+    # Zéro est rendu tel quel : c'est une durée juste, et ce module ne sait pas
+    # ce qu'on en fera. Ses seuls appelants sont des jambes de repositionnement,
+    # où zéro est le cas NOMINAL de l'aller-retour — le chauffeur dépose un
+    # client et le reprend au même endroit. Refuser ici a été essayé : le client
+    # qui rappelait pour son retour s'entendait dire « le départ et la
+    # destination sont au même endroit », à propos d'une course dont les deux
+    # bouts sont distants de 900 mètres.
+    #
+    # Une COURSE de durée nulle, elle, n'existe pas — mais c'est une règle de
+    # planning, pas de transport : `Creneau.__post_init__` la porte, et la
+    # contrainte `duree_trajet_positive` la tient en base.
     return timedelta(seconds=secondes)
