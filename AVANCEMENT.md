@@ -57,7 +57,7 @@ avant que le précédent soit entièrement coché.
 - [x] **2.5 `annuler`**
       La course passe en annulée et son créneau redevient immédiatement disponible,
       vérifié par une recherche de disponibilité qui le propose à nouveau.
-- [ ] **2.6 Idempotence**
+- [x] **2.6 Idempotence**
       Deux appels d'écriture portant la même clé d'idempotence rendent le même
       résultat sans créer de doublon.
 
