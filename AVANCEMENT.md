@@ -54,7 +54,7 @@ avant que le précédent soit entièrement coché.
       Un décalage compatible passe ; un décalage qui mord sur la course suivante est
       refusé avec le nom du chauffeur, l'heure de la course suivante et les minutes
       manquantes. C'est ce message que l'agent lira au client.
-- [ ] **2.5 `annuler`**
+- [x] **2.5 `annuler`**
       La course passe en annulée et son créneau redevient immédiatement disponible,
       vérifié par une recherche de disponibilité qui le propose à nouveau.
 - [ ] **2.6 Idempotence**

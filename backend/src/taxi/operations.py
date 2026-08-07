@@ -13,10 +13,13 @@ peuvent pas trancher parce qu'elles relèvent du commerce : jusqu'à quand on
 accepte une réservation, et ce qu'on répond quand on n'a rien à proposer.
 """
 
+import hashlib
+import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
+from typing import Any, get_type_hints
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -28,7 +31,14 @@ from sqlalchemy.orm import selectinload
 from taxi.adresses import Adresse
 from taxi.config import Settings, get_settings
 from taxi.db import transaction_ecriture
-from taxi.models import Chauffeur, Client, Course, StatutCourse, maintenant
+from taxi.models import (
+    Chauffeur,
+    Client,
+    Course,
+    OperationIdempotente,
+    StatutCourse,
+    maintenant,
+)
 from taxi.planning import (
     ConflitCreneauError,
     Creneau,
@@ -617,6 +627,7 @@ async def reserver(
     settings: Settings | None = None,
     client: httpx.AsyncClient | None = None,
     instant_reference: datetime | None = None,
+    cle_idempotence: str | None = None,
 ) -> Reservation:
     """Pose la course d'une proposition, ou refuse si le créneau vient d'être pris.
 
@@ -658,6 +669,17 @@ async def reserver(
     n'atteint le téléphone. Cela borne la conséquence, pas la cause : supprimer
     l'appel réseau sous le verrou demanderait à `trajets.py` un mode « cache
     seul », et une reprise hors transaction quand le cache manque. Non fait ici.
+
+    **`cle_idempotence` rend le rejeu inoffensif (D9).** Un second appel portant
+    la même clé rend la réservation d'origine sans rien réécrire. Sans elle, le
+    rejeu ne créait pas seulement un doublon : il se voyait refuser le créneau
+    que le premier appel venait de lui accorder, et l'agent lisait « ce créneau
+    vient d'être pris » à propos de la course du client lui-même.
+
+    La clé est consultée **avant la passe 1**, donc avant tout appel à OSRM :
+    reconnaître un rejeu ne doit pas coûter le réseau qu'on cherchait à ne pas
+    repayer. Elle est relue sous le verrou, où l'unicité de la table tranche
+    entre deux rejeux simultanés.
     """
     reglages = settings or get_settings()
 
@@ -692,6 +714,43 @@ async def reserver(
             "fournir un datetime avec fuseau"
         )
     instant = (instant_reference or maintenant()).astimezone(UTC)
+
+    # Avant les bornes, et pas seulement avant OSRM. Les bornes jugent une demande
+    # qu'on s'apprête à écrire ; sur un rejeu il n'y a rien à écrire, la course
+    # est posée depuis le premier appel. Les appliquer quand même refuserait
+    # `HeurePasseeError` dès que le créneau est passé entre les deux appels — un
+    # refus portant sur une course qui existe au nom du client, c'est-à-dire
+    # exactement la réponse trompeuse que la clé existe pour supprimer.
+    #
+    # Les `ValueError` au-dessus restent en amont : téléphone vide, prénom vide,
+    # instant naïf sont des fautes de l'appelant, et un rejeu ne doit pas les
+    # masquer.
+    #
+    # C'est aussi ce qui évite les deux appels à OSRM de la passe 1 — mais ce
+    # n'est que le bénéfice secondaire, pas la raison de l'ordre.
+    empreinte = ""
+    if cle_idempotence is not None:
+        # Calculée sous la garde : deux `asdict` et un sha256 pour rien à chaque
+        # réservation sans clé, c'est-à-dire sur tout le chemin nominal du lot 2.
+        # La chaîne vide n'est jamais lue — les trois usages sont gardés par la
+        # même condition que celle-ci.
+        empreinte = _empreinte(
+            {
+                "telephone": numero,
+                "prenom": nom,
+                "depart": depart.libelle,
+                "destination": destination.libelle,
+                "debut": creneau.debut,
+                "chauffeur_id": proposition.chauffeur_id,
+            }
+        )
+        async with fabrique() as relecture:
+            connu = await _resultat_memorise(
+                relecture, cle_idempotence, "reserver", empreinte, Reservation
+            )
+        if connu is not None:
+            return connu
+
     _verifier_bornes(creneau, instant, reglages)
 
     # Passe 1, hors transaction : c'est celle qui parle à OSRM. Elle refuse tôt,
@@ -715,6 +774,15 @@ async def reserver(
     # un refus métier, une trace technique lue au client. Traduite ici.
     try:
         async with fabrique() as ecriture, transaction_ecriture(ecriture):
+            # Relue sous le verrou : entre la lecture d'avant-passe et ici, un
+            # rejeu concurrent a pu poser la course. Le second appel doit rendre
+            # la première réservation, pas se heurter au créneau qu'elle occupe.
+            if cle_idempotence is not None:
+                connu = await _resultat_memorise(
+                    ecriture, cle_idempotence, "reserver", empreinte, Reservation
+                )
+                if connu is not None:
+                    return connu
             chauffeur = await _chauffeur(ecriture, proposition.chauffeur_id)
             await verifier_creneau(
                 ecriture, chauffeur, creneau, settings=reglages, client=client
@@ -760,6 +828,10 @@ async def reserver(
                 chauffeur_id=chauffeur_id,
                 chauffeur_nom=chauffeur_nom,
             )
+            if cle_idempotence is not None:
+                await _memoriser(
+                    ecriture, cle_idempotence, "reserver", empreinte, reservation
+                )
     except OperationalError as erreur:
         # Seulement le verrou. `OperationalError` couvre aussi une table absente
         # ou un disque plein : les traduire tous en « trop de demandes » dirait
@@ -784,6 +856,7 @@ async def deplacer(
     settings: Settings | None = None,
     client: httpx.AsyncClient | None = None,
     instant_reference: datetime | None = None,
+    cle_idempotence: str | None = None,
 ) -> Deplacement:
     """Décale une course déjà posée, ou refuse en disant ce qui l'en empêche.
 
@@ -829,6 +902,12 @@ async def deplacer(
     D'où la fabrique de sessions plutôt qu'une session : `db.transaction_ecriture`
     exige une session vierge, et la passe 1 en ouvre une transaction dès sa
     première lecture.
+
+    **`cle_idempotence` rend le rejeu inoffensif (D9).** Un déplacement rejoué
+    est déjà accepté sans elle — la course est à l'heure demandée, donc le
+    créneau tient —, mais `ancien_debut` vaudrait alors la nouvelle heure, et
+    l'agent lirait « votre course de 15 heures est décalée à 15 heures ». La clé
+    rend le résultat d'origine, celui qui oppose les deux horaires.
     """
     reglages = settings or get_settings()
 
@@ -847,6 +926,19 @@ async def deplacer(
         )
     nouvelle_heure = nouvelle_heure.astimezone(UTC)
     instant = (instant_reference or maintenant()).astimezone(UTC)
+
+    # Avant la passe 1, donc avant OSRM : reconnaître un rejeu ne doit pas coûter
+    # les appels réseau que la clé sert justement à ne pas repayer. Et avant
+    # `_verifier_bornes`, qui vit dans la passe 1 : sur un rejeu il n'y a rien à
+    # écrire, donc rien à borner — voir `reserver` pour le détail.
+    empreinte = _empreinte({"course_id": course_id, "nouvelle_heure": nouvelle_heure})
+    if cle_idempotence is not None:
+        async with fabrique() as relecture:
+            connu = await _resultat_memorise(
+                relecture, cle_idempotence, "deplacer", empreinte, Deplacement
+            )
+        if connu is not None:
+            return connu
 
     # Passe 1, hors transaction : c'est celle qui parle à OSRM. Elle refuse tôt,
     # avant d'avoir pris le moindre verrou, et remplit le cache pour la seconde.
@@ -871,6 +963,14 @@ async def deplacer(
     # appelant épuise alors son `busy_timeout`.
     try:
         async with fabrique() as ecriture, transaction_ecriture(ecriture):
+            # Relue sous le verrou, comme dans `reserver` : un rejeu concurrent a
+            # pu déplacer la course entre la lecture d'avant-passe et ici.
+            if cle_idempotence is not None:
+                connu = await _resultat_memorise(
+                    ecriture, cle_idempotence, "deplacer", empreinte, Deplacement
+                )
+                if connu is not None:
+                    return connu
             # Relue et non transportée depuis la passe 1 : entre les deux, elle a
             # pu être annulée, ou déplacée par le pont Google du lot 6. Un objet
             # ORM détaché de sa session dirait l'état d'avant.
@@ -917,6 +1017,10 @@ async def deplacer(
                 chauffeur_id=chauffeur_id,
                 chauffeur_nom=chauffeur_nom,
             )
+            if cle_idempotence is not None:
+                await _memoriser(
+                    ecriture, cle_idempotence, "deplacer", empreinte, deplacement
+                )
     except OperationalError as erreur:
         # Seulement le verrou : une table absente ou un disque plein portent la
         # même classe, et les dire « trop de demandes » priverait l'exploitant de
@@ -939,6 +1043,7 @@ async def annuler(
     course_id: int,
     *,
     instant_reference: datetime | None = None,
+    cle_idempotence: str | None = None,
 ) -> Annulation:
     """Retire une course du planning et libère son créneau sur-le-champ.
 
@@ -980,6 +1085,16 @@ async def annuler(
     courses annulées à la même seconde ne sont pas une anomalie — c'est ce que
     dit le commentaire de l'index dans `models.py`.
 
+    **`cle_idempotence` distingue le rejeu du second appel (D9).** Sans elle,
+    rejouer une annulation rend `deja_annulee` à vrai, et l'agent répond « c'était
+    déjà annulé » à un appelant qui n'a jamais reçu la première réponse — il
+    croira que quelqu'un d'autre s'en est chargé. Avec la clé, le rejeu rend le
+    résultat d'origine, `deja_annulee` à faux compris.
+
+    La distinction reste utile : `deja_annulee` sans clé décrit une **seconde
+    demande**, celle du client qui rappelle ; avec clé, c'est le **même appel**
+    qui revient. Les deux méritent des phrases différentes.
+
     Pas de `settings` ni de `client` dans la signature : cette opération ne lit
     aucun réglage et n'ouvre aucune connexion sortante. Les porter pour aligner
     les cinq signatures ferait deux paramètres morts, que le lot 3 croirait
@@ -993,9 +1108,20 @@ async def annuler(
             "fournir un datetime avec fuseau"
         )
     instant = (instant_reference or maintenant()).astimezone(UTC)
+    empreinte = _empreinte({"course_id": course_id})
 
     try:
         async with fabrique() as ecriture, transaction_ecriture(ecriture):
+            # Sous le verrou, et pas avant : annuler ne parle à personne, il n'y a
+            # pas d'appel réseau à épargner en reconnaissant le rejeu plus tôt.
+            # Une lecture de plus hors transaction ne ferait qu'ouvrir une fenêtre
+            # entre elle et l'écriture.
+            if cle_idempotence is not None:
+                connu = await _resultat_memorise(
+                    ecriture, cle_idempotence, "annuler", empreinte, Annulation
+                )
+                if connu is not None:
+                    return connu
             course = await _course(ecriture, course_id)
             # Avant la garde sur l'heure, et non après : une course annulée le
             # reste quoi qu'il arrive, et le client qui rappelle le lendemain
@@ -1016,6 +1142,10 @@ async def annuler(
                 chauffeur_nom=chauffeur.nom,
                 deja_annulee=deja_annulee,
             )
+            if cle_idempotence is not None:
+                await _memoriser(
+                    ecriture, cle_idempotence, "annuler", empreinte, annulation
+                )
     except OperationalError as erreur:
         # Seulement le verrou : une table absente ou un disque plein portent la
         # même classe, et les dire « trop de demandes » priverait l'exploitant de
@@ -1198,6 +1328,159 @@ def _creneau_de(course: Course, debut: datetime) -> Creneau:
             longitude=course.destination_longitude,
         ),
     )
+
+
+class CleReutiliseeError(ValueError):
+    """La même clé a déjà servi à une autre demande.
+
+    Une `ValueError`, donc jamais lue au client : c'est l'appelant qui a un bug,
+    et le refus doit remonter jusqu'à lui. Rendre malgré tout le résultat
+    mémorisé serait le pire des choix — l'agent confirmerait une réservation à
+    quelqu'un qui demandait une annulation, ou la première destination à un
+    client qui vient d'en donner une autre.
+
+    Deux réemplois sont refusés : d'une opération à l'autre, et de la même
+    opération avec des arguments différents. Le second est le plus insidieux, car
+    la réponse rendue reste plausible — voir `OperationIdempotente.empreinte`.
+    """
+
+
+async def _resultat_memorise[Resultat](
+    session: AsyncSession,
+    cle: str,
+    operation: str,
+    empreinte: str,
+    classe: type[Resultat],
+) -> Resultat | None:
+    """Ce que cette clé a déjà rendu, ou None si elle est neuve."""
+    trace = await session.get(OperationIdempotente, cle)
+    if trace is None:
+        return None
+    if trace.operation != operation:
+        raise CleReutiliseeError(
+            f"clé d'idempotence {cle!r} déjà employée par {trace.operation!r}, "
+            f"réemployée par {operation!r}"
+        )
+    if trace.empreinte != empreinte:
+        raise CleReutiliseeError(
+            f"clé d'idempotence {cle!r} déjà employée par {operation!r} avec "
+            "d'autres arguments : une clé vaut par demande, pas par appel"
+        )
+    return _decoder(classe, trace.resultat)
+
+
+async def _memoriser(
+    session: AsyncSession, cle: str, operation: str, empreinte: str, resultat: Any
+) -> None:
+    """Retient le résultat rendu, pour que le rejeu n'écrive rien de plus.
+
+    Dans la même transaction que l'écriture qu'elle protège, faute de quoi la
+    trace pourrait manquer là où la course existe : le rejeu créerait alors le
+    doublon que tout ceci empêche.
+    """
+    session.add(
+        OperationIdempotente(
+            cle=cle,
+            operation=operation,
+            empreinte=empreinte,
+            resultat=_encoder(resultat),
+        )
+    )
+
+
+def _empreinte(charge: dict[str, Any]) -> str:
+    """Résume les arguments d'une demande, pour reconnaître qu'elle a changé.
+
+    Les clés sont triées : deux appels identiques doivent produire la même
+    empreinte quel que soit l'ordre de construction du dictionnaire. Les instants
+    sont ramenés en UTC avant d'être écrits, sans quoi la même heure exprimée
+    dans deux fuseaux donnerait deux empreintes et ferait passer un rejeu
+    légitime pour un réemploi.
+
+    **Ce qui entre dans une charge : ce que le client a demandé. Rien de ce que
+    les services externes en ont dérivé.** La règle n'est pas cosmétique, c'est
+    elle qui décide si un rejeu est reconnu.
+
+    Une adresse y entre par son libellé — celui qu'on relit au client — et non
+    par `asdict`, qui embarquait aussi `score`, `douteuse`, `code_postal` et
+    `ville`. Mesuré en conditions réelles : le score n'est pas « 0,98 » mais
+    `0.9806390909090908`, un flottant à seize décimales que rien n'oblige à
+    rester le même d'une version du service public à l'autre. Les coordonnées
+    sont écartées pour la même raison — la BAN peut affiner un géocodage de
+    quelques mètres —, et la durée du créneau aussi, puisqu'elle vient d'OSRM.
+
+    Le jour où l'une de ces valeurs bouge entre l'appel et son rejeu, une
+    empreinte trop large diverge, et le client s'entend refuser sa propre demande
+    par un message qui accuse l'appelant d'avoir réemployé sa clé. Ce qui reste —
+    numéro, prénom, libellés, heure de départ, chauffeur — suffit à distinguer
+    deux demandes : deux courses différentes diffèrent forcément par l'un d'eux.
+
+    **`instant_reference` n'entre jamais dans une charge, et ce n'est pas un
+    oubli.** C'est l'heure qu'il est au moment de l'appel, pas un argument de la
+    demande : elle diffère forcément entre l'appel d'origine et son rejeu. L'y
+    mettre par souci d'exhaustivité ferait échouer tout rejeu tardif — le défaut
+    même que la lecture de clé avant `_verifier_bornes` vient corriger.
+    """
+    return hashlib.sha256(
+        json.dumps(charge, sort_keys=True, default=_texte_stable).encode()
+    ).hexdigest()
+
+
+def _texte_stable(valeur: Any) -> str:
+    """Encodage des types que JSON ignore, pour l'empreinte seulement.
+
+    Voisin de ce que fait `_encoder`, et délibérément séparé : celui-ci sert à
+    relire un résultat, celui-là à comparer deux demandes. D'où la remise en UTC,
+    qui n'a de sens que pour l'empreinte — la fusionner avec `_encoder` la ferait
+    disparaître, et deux écritures du même instant dans deux fuseaux cesseraient
+    de se reconnaître.
+    """
+    if isinstance(valeur, datetime):
+        return valeur.astimezone(UTC).isoformat()
+    if isinstance(valeur, timedelta):
+        return f"{valeur.total_seconds()}s"
+    raise TypeError(f"valeur non sérialisable dans une empreinte : {valeur!r}")
+
+
+def _encoder(resultat: Any) -> str:
+    """Sérialise un résultat d'opération en JSON.
+
+    `datetime` en ISO 8601 avec son décalage, `timedelta` en secondes : JSON ne
+    connaît ni l'un ni l'autre, et les laisser passer léverait à l'écriture
+    plutôt qu'à la relecture — trop tard pour comprendre pourquoi.
+    """
+    charge: dict[str, Any] = {}
+    for champ in fields(resultat):
+        valeur = getattr(resultat, champ.name)
+        if isinstance(valeur, datetime):
+            charge[champ.name] = valeur.isoformat()
+        elif isinstance(valeur, timedelta):
+            charge[champ.name] = valeur.total_seconds()
+        else:
+            charge[champ.name] = valeur
+    return json.dumps(charge)
+
+
+def _decoder[Resultat](classe: type[Resultat], brut: str) -> Resultat:
+    """Reconstruit le résultat mémorisé, avec ses types d'origine.
+
+    Les annotations sont résolues par `get_type_hints` et non lues sur
+    `field.type` : celui-ci rend la chaîne « datetime » dès qu'un module active
+    les annotations différées, et la comparaison de types échouerait en silence —
+    l'appelant recevrait des chaînes là où il attend des instants.
+    """
+    types = get_type_hints(classe)
+    charge = json.loads(brut)
+    arguments: dict[str, Any] = {}
+    for nom, valeur in charge.items():
+        attendu = types[nom]
+        if attendu is datetime:
+            arguments[nom] = datetime.fromisoformat(valeur)
+        elif attendu is timedelta:
+            arguments[nom] = timedelta(seconds=valeur)
+        else:
+            arguments[nom] = valeur
+    return classe(**arguments)
 
 
 def _verifier_bornes(creneau: Creneau, instant: datetime, reglages: Settings) -> None:

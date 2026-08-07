@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from typing import Any
@@ -724,6 +725,17 @@ REPUBLIQUE_ADRESSE = Adresse(
     longitude=REPUBLIQUE.longitude,
     score=0.95,
     code_postal="75003",
+    ville="Paris",
+    douteuse=False,
+)
+
+
+GARE_DE_LYON_ADRESSE = Adresse(
+    libelle="Gare de Lyon 75012 Paris",
+    latitude=GARE_DE_LYON.latitude,
+    longitude=GARE_DE_LYON.longitude,
+    score=0.94,
+    code_postal="75012",
     ville="Paris",
     douteuse=False,
 )
@@ -3244,3 +3256,728 @@ def test_la_fin_d_une_annulation_est_son_debut_plus_sa_duree() -> None:
     )
     assert annulation.fin == a(14, 25)
     assert annulation.deja_annulee is False
+
+
+# --- Story 2.6 : idempotence --------------------------------------------------
+
+# Le rejeu n'est pas une hypothèse d'école : l'agent vocal perd le fil, la ligne
+# coupe entre l'écriture et la réponse, le client répète. Ce que ces tests
+# éprouvent est ce que l'agent lira au second appel.
+
+
+@respx.mock
+async def test_reserver_rejoue_avec_la_meme_cle_ne_cree_pas_de_doublon(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le critère de la story, sur l'opération où le rejeu fait le plus de dégâts.
+
+    Sans clé, le second appel ne crée pas seulement une deuxième course : il se
+    heurte au créneau que le premier vient d'occuper et s'entend refuser « ce
+    créneau vient d'être pris » — à propos de la course du client lui-même.
+    C'est ce que le test suivant établit, pour que celui-ci ne prouve pas une
+    évidence.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    premier = await reserver(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+        cle_idempotence="appel-42",
+    )
+    rejeu = await reserver(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+        cle_idempotence="appel-42",
+    )
+
+    assert rejeu == premier, "le rejeu doit rendre la réservation d'origine"
+    assert await compter(sessions_independantes, Course) == 1
+
+
+@respx.mock
+async def test_sans_cle_le_rejeu_se_voit_refuser_sa_propre_course(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Ce que la clé évite, constaté plutôt qu'affirmé.
+
+    Sans ce test, la story se réduirait à « deux appels rendent le même
+    résultat » — vrai, mais qui ne dit pas ce qu'on a gagné. Le rejeu sans clé ne
+    crée pas de doublon ici : il échoue, sur le créneau que le premier appel a
+    posé. L'agent lirait au client un refus portant sur sa propre réservation.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await reserver(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    with pytest.raises(ConflitCreneauError):
+        await reserver(
+            sessions_independantes,
+            DEPLACEMENT_TELEPHONE,
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+
+@respx.mock
+async def test_le_rejeu_d_une_reservation_ne_paie_pas_osrm(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La clé est lue avant la passe 1, et ça s'observe.
+
+    Reconnaître un rejeu ne doit pas coûter les appels réseau qu'on cherchait
+    justement à ne pas repayer — c'est le client qui patiente au téléphone
+    pendant ce temps. Sans cette lecture anticipée, le compteur monterait.
+    """
+    route = osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    async def poser() -> Any:
+        return await reserver(
+            sessions_independantes,
+            DEPLACEMENT_TELEPHONE,
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+            cle_idempotence="appel-42",
+        )
+
+    await poser()
+    appels_apres_le_premier = route.call_count
+    await poser()
+
+    assert route.call_count == appels_apres_le_premier, (
+        "le rejeu a interrogé OSRM alors que la clé était déjà connue"
+    )
+
+
+@respx.mock
+async def test_deplacer_rejoue_rend_le_meme_ancien_debut(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le déplacement est déjà idempotent en base, et faux dans sa réponse.
+
+    Rejoué sans clé, le second appel est accepté — la course est à l'heure
+    demandée, donc le créneau tient — mais `ancien_debut` vaut alors la nouvelle
+    heure, et l'agent lit « votre course de 16 heures est décalée à 16 heures ».
+    L'état final est bon, la phrase est absurde. C'est cela que la clé répare, et
+    c'est pour cela que l'assertion porte sur `ancien_debut` et non sur la base.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+
+    premier = await deplacer_vers(
+        sessions_independantes, course_id, a(14), cle_idempotence="appel-7"
+    )
+    rejeu = await deplacer_vers(
+        sessions_independantes, course_id, a(14), cle_idempotence="appel-7"
+    )
+
+    assert premier.ancien_debut == a(10)
+    assert rejeu == premier
+    # Sans la clé, le rejeu passerait aussi — et mentirait sur l'ancienne heure.
+    sans_cle = await deplacer_vers(sessions_independantes, course_id, a(14))
+    assert sans_cle.ancien_debut == a(14), (
+        "le montage doit montrer ce que la clé évite ; s'il refuse, ce test ne "
+        "prouve plus rien"
+    )
+
+
+@respx.mock
+async def test_annuler_rejoue_ne_se_dit_pas_deja_annulee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La clé distingue le rejeu de la seconde demande.
+
+    Sans elle, le second appel rend `deja_annulee` à vrai, et l'agent répond
+    « c'était déjà annulé » à un appelant qui n'a jamais reçu la première
+    réponse : il en conclura que quelqu'un d'autre s'en est chargé. Avec la clé,
+    c'est le même appel qui revient, donc la même réponse.
+
+    Les deux comportements coexistent, et c'est voulu : `deja_annulee` sans clé
+    décrit le client qui rappelle, avec clé il décrirait le réseau qui bafouille.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+
+    premier = await annuler(
+        sessions_independantes,
+        course_id,
+        instant_reference=MAINTENANT,
+        cle_idempotence="appel-9",
+    )
+    rejeu = await annuler(
+        sessions_independantes,
+        course_id,
+        instant_reference=MAINTENANT,
+        cle_idempotence="appel-9",
+    )
+
+    assert premier.deja_annulee is False
+    assert rejeu == premier
+    # Sans clé, le même second appel décrit une seconde demande, pas un rejeu.
+    seconde_demande = await annuler(
+        sessions_independantes, course_id, instant_reference=MAINTENANT
+    )
+    assert seconde_demande.deja_annulee is True
+
+
+@respx.mock
+async def test_une_cle_reemployee_pour_une_autre_operation_est_un_bug(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """`ValueError`, donc jamais lue au client : c'est l'appelant qui se trompe.
+
+    Rendre malgré tout le résultat mémorisé serait le pire des choix — l'agent
+    confirmerait une réservation à quelqu'un qui demandait une annulation.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    reservation = await reserver(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+        cle_idempotence="appel-42",
+    )
+
+    with pytest.raises(ValueError, match="idempotence"):
+        await annuler(
+            sessions_independantes,
+            reservation.course_id,
+            instant_reference=MAINTENANT,
+            cle_idempotence="appel-42",
+        )
+
+    # Rien n'a bougé : le refus a précédé toute écriture.
+    assert (
+        await relire(sessions_independantes, reservation.course_id)
+    ).statut is StatutCourse.PREVUE
+
+
+async def _rejeu_tardif(
+    fabrique: async_sessionmaker[AsyncSession],
+    proposition: Proposition,
+    plus_tard: datetime,
+) -> None:
+    """Pose la course tôt, vérifie qu'un appel neuf est refusé plus tard, rejoue.
+
+    Le refus intermédiaire n'est pas décoratif : sans lui, le rejeu réussirait
+    peut-être parce qu'aucune borne n'est franchie, et le test ne prouverait rien.
+    """
+    premier = await reserver(
+        fabrique,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition,
+        settings=reglages(),
+        instant_reference=a(13, 50),
+        cle_idempotence="appel-42",
+    )
+    with pytest.raises(HeurePasseeError):
+        await reserver(
+            fabrique,
+            DEPLACEMENT_TELEPHONE,
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition,
+            settings=reglages(),
+            instant_reference=plus_tard,
+        )
+
+    rejeu = await reserver(
+        fabrique,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition,
+        settings=reglages(),
+        instant_reference=plus_tard,
+        cle_idempotence="appel-42",
+    )
+
+    assert rejeu == premier
+    assert await compter(fabrique, Course) == 1
+
+
+@respx.mock
+async def test_un_rejeu_apres_le_depart_rend_encore_la_reservation(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Les bornes jugent une demande neuve, pas un fait accompli.
+
+    La course est posée à 14 h, la ligne coupe avant la confirmation, l'agent
+    rejoue à 14 h 16 — mais le départ est passé depuis plus que le retard toléré.
+    Si les bornes s'appliquaient au rejeu, il s'entendrait répondre « cette heure
+    est déjà passée » à propos d'une course qui existe au nom du client, soit
+    exactement la réponse trompeuse que la clé existe pour supprimer.
+
+    Ce cas-ci franchit la **première** borne. Le test suivant vise la seconde, et
+    il faut deux montages distincts : la première borne court-circuite l'autre
+    dès que le départ est passé de plus de cinq minutes.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    plus_tard = a(14, 16)
+    assert a(14) < plus_tard - RETARD_TOLERE, "le montage doit franchir la borne 1"
+
+    await _rejeu_tardif(sessions_independantes, proposition_a(a(14), karim), plus_tard)
+
+
+@respx.mock
+async def test_un_rejeu_sur_une_course_finie_rend_encore_la_reservation(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'autre borne, et elle n'est atteignable qu'avec une course brève.
+
+    Pour l'évaluer, il faut passer la première : le départ doit tenir dans les
+    cinq minutes tolérées, et la course être finie malgré tout. Avec les dix
+    minutes de `proposition_a`, c'est impossible — les deux conditions exigent
+    une durée inférieure au retard toléré. D'où cette course de deux minutes,
+    rejouée quatre minutes après son départ.
+    """
+    osrm(120.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    brève = Proposition(
+        debut=a(14),
+        duree=timedelta(minutes=2),
+        chauffeur_id=karim,
+        chauffeur_nom="Karim",
+    )
+    plus_tard = a(14, 4)
+    assert a(14) >= plus_tard - RETARD_TOLERE, (
+        "le départ doit tenir dans le retard toléré, sinon c'est la borne 1 qui "
+        "refuse et ce test double le précédent"
+    )
+    assert brève.fin <= plus_tard, "la course doit être finie : c'est la borne 2"
+
+    await _rejeu_tardif(sessions_independantes, brève, plus_tard)
+
+
+@respx.mock
+async def test_une_cle_reemployee_avec_d_autres_arguments_est_un_bug(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Une clé vaut par demande, jamais par appel téléphonique.
+
+    L'appelant du lot 3 dérivera naturellement la clé de l'identifiant d'appel —
+    et un client qui se ravise en cours de conversation déclenche alors deux
+    `reserver` de même clé et de destinations différentes. Sans contrôle, le
+    second rendrait silencieusement la première réservation : aucune course vers
+    la nouvelle destination, et une confirmation qui ne porte ni départ ni
+    arrivée pour trahir l'écart. L'agent lirait au client un créneau exact pour
+    une destination qu'il vient d'abandonner.
+
+    Le même raisonnement que pour `operation`, et il vaut mot pour mot ici : le
+    refus doit remonter à l'appelant, pas s'arranger en silence.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await reserver(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+        cle_idempotence="appel-42",
+    )
+
+    with pytest.raises(ValueError, match="idempotence"):
+        await reserver(
+            sessions_independantes,
+            DEPLACEMENT_TELEPHONE,
+            "Léa",
+            FAUBOURG,
+            # Le client s'est ravisé : même appel, autre destination.
+            GARE_DE_LYON_ADRESSE,
+            proposition_a(a(16), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+            cle_idempotence="appel-42",
+        )
+
+    assert await compter(sessions_independantes, Course) == 1
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "champ", ["telephone", "prenom", "depart", "destination", "debut", "chauffeur"]
+)
+async def test_chaque_argument_de_reserver_entre_dans_l_empreinte(
+    sessions_independantes: async_sessionmaker[AsyncSession], champ: str
+) -> None:
+    """Un seul champ change à la fois, sinon le test ne dit pas lequel compte.
+
+    Mesuré : avec un test qui changeait la destination **et** le créneau, retirer
+    la destination de l'empreinte ne cassait rien — l'autre champ discriminait à
+    sa place. Le contrôle paraissait couvert et ne l'était pas.
+
+    Chaque cas ci-dessous laisse tout identique sauf un argument, et vérifie que
+    la clé est refusée. Il faut donc que chaque champ entre dans l'empreinte pour
+    que la paramétrisation entière passe.
+    """
+    osrm(600.0)
+    karim, sonia = (await poser_la_flotte(sessions_independantes))[:2]
+    origine: dict[str, Any] = {
+        "telephone": DEPLACEMENT_TELEPHONE,
+        "prenom": "Léa",
+        "depart": FAUBOURG,
+        "destination": REPUBLIQUE_ADRESSE,
+        "debut": a(14),
+        "chauffeur": (karim, "Karim"),
+    }
+    # Les deux adresses ne changent que par leur libellé, coordonnées comprises
+    # identiques. Sans cela, retirer le libellé de l'empreinte passerait au vert :
+    # la géométrie discriminerait à sa place, et le test croirait couvrir ce
+    # qu'il ne couvre pas. Mesuré — la mutation survivait.
+    autre: dict[str, Any] = {
+        "telephone": "+33600000002",
+        "prenom": "Paul",
+        "depart": replace(FAUBOURG, libelle="14 Rue du Faubourg Saint-Antoine"),
+        "destination": replace(REPUBLIQUE_ADRESSE, libelle="Place de la Bastille"),
+        "debut": a(16),
+        "chauffeur": (sonia, "Sonia"),
+    }
+    for cle in ("depart", "destination"):
+        assert (autre[cle].latitude, autre[cle].longitude) == (
+            origine[cle].latitude,
+            origine[cle].longitude,
+        ), "seul le libellé doit distinguer les deux adresses"
+
+    async def poser(arguments: dict[str, Any]) -> Reservation:
+        identifiant, nom = arguments["chauffeur"]
+        return await reserver(
+            sessions_independantes,
+            arguments["telephone"],
+            arguments["prenom"],
+            arguments["depart"],
+            arguments["destination"],
+            proposition_a(arguments["debut"], identifiant, nom),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+            cle_idempotence="appel-42",
+        )
+
+    await poser(origine)
+    modifie = {**origine, champ: autre[champ]}
+    assert modifie != origine, "le montage doit bien changer quelque chose"
+
+    with pytest.raises(ValueError, match="idempotence"):
+        await poser(modifie)
+
+
+@respx.mock
+async def test_l_heure_visee_par_deplacer_entre_dans_l_empreinte(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Rejouer « décale à 15 h » puis demander 16 h n'est pas le même rejeu.
+
+    Sans `nouvelle_heure` dans l'empreinte, le second appel rendrait le
+    déplacement vers 15 h : l'agent confirmerait 15 h à un client qui vient de
+    demander 16 h, et la course ne bougerait pas. Mesuré — la mutation survivait
+    à toute la suite.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    await deplacer_vers(
+        sessions_independantes, course_id, a(14), cle_idempotence="appel-7"
+    )
+
+    with pytest.raises(ValueError, match="idempotence"):
+        await deplacer_vers(
+            sessions_independantes, course_id, a(16), cle_idempotence="appel-7"
+        )
+
+    assert (await relire(sessions_independantes, course_id)).debut == a(14)
+
+
+@respx.mock
+async def test_la_course_visee_par_annuler_entre_dans_l_empreinte(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La même clé sur deux courses différentes n'est pas un rejeu.
+
+    Sans `course_id` dans l'empreinte, le second appel rendrait l'annulation de
+    la première course — et la seconde resterait au planning pendant que l'agent
+    confirme au client qu'elle est annulée. Mesuré : la mutation survivait.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    premiere = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+    seconde = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(18)
+    )
+    await annuler(
+        sessions_independantes,
+        premiere,
+        instant_reference=MAINTENANT,
+        cle_idempotence="appel-9",
+    )
+
+    with pytest.raises(ValueError, match="idempotence"):
+        await annuler(
+            sessions_independantes,
+            seconde,
+            instant_reference=MAINTENANT,
+            cle_idempotence="appel-9",
+        )
+
+    assert (await relire(sessions_independantes, seconde)).statut is StatutCourse.PREVUE
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("champ", "valeur"),
+    [
+        ("score", 0.9806390909090907),
+        ("douteuse", True),
+        ("code_postal", "75011"),
+        ("ville", "PARIS"),
+        ("latitude", REPUBLIQUE.latitude + 0.00002),
+        ("longitude", REPUBLIQUE.longitude + 0.00002),
+    ],
+)
+async def test_le_jugement_de_la_ban_n_entre_pas_dans_l_empreinte(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    champ: str,
+    valeur: object,
+) -> None:
+    """La BAN peut réviser son avis sans que la demande change d'un mot.
+
+    Constaté en conditions réelles : le score n'est pas « 0,98 » mais
+    `0.9806390909090908`, un flottant à seize décimales que rien n'oblige à
+    rester le même d'une version du service public à l'autre. `code_postal` et
+    `ville` sont dérivés de la même résolution.
+
+    Les coordonnées sont là pour la même raison : deux centièmes de milliseconde
+    d'arc, soit quelques mètres, c'est l'ordre de grandeur d'un géocodage affiné.
+    La course n'en est pas une autre.
+
+    Si ces valeurs entraient dans l'empreinte, un rejeu suivant une simple
+    re-résolution se verrait refuser — avec un message accusant l'appelant
+    d'avoir réemployé sa clé, alors qu'il redemande exactement la même course.
+    Le libellé, lui, compte : c'est ce qu'on relit au client, et
+    `test_chaque_argument_de_reserver_entre_dans_l_empreinte` l'éprouve à
+    coordonnées identiques.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    async def poser(destination: Adresse) -> Reservation:
+        return await reserver(
+            sessions_independantes,
+            DEPLACEMENT_TELEPHONE,
+            "Léa",
+            FAUBOURG,
+            destination,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+            cle_idempotence="appel-42",
+        )
+
+    premier = await poser(REPUBLIQUE_ADRESSE)
+    revisee = replace(REPUBLIQUE_ADRESSE, **{champ: valeur})
+    assert revisee != REPUBLIQUE_ADRESSE, "le montage doit bien réviser quelque chose"
+    # Le libellé est le seul champ que la révision ne touche jamais : c'est lui
+    # qui identifie l'adresse, et son cas est éprouvé ailleurs.
+    assert revisee.libelle == REPUBLIQUE_ADRESSE.libelle
+
+    rejeu = await poser(revisee)
+
+    assert rejeu == premier, "une révision de la BAN ne fait pas une autre demande"
+    assert await compter(sessions_independantes, Course) == 1
+
+
+@respx.mock
+async def test_la_meme_demande_dans_un_autre_fuseau_reste_un_rejeu(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'empreinte porte sur l'instant, pas sur son écriture.
+
+    14 h UTC et 16 h à Paris sont le même instant. Sans la remise en UTC dans
+    `_empreinte`, deux écritures du même horaire donneraient deux empreintes, et
+    un rejeu parfaitement légitime serait refusé comme un réemploi — le contraire
+    de ce que la story demande.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    paris = ZoneInfo("Europe/Paris")
+
+    premier = await reserver(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+        cle_idempotence="appel-42",
+    )
+    rejeu = await reserver(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14).astimezone(paris), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+        cle_idempotence="appel-42",
+    )
+
+    assert rejeu == premier
+    assert await compter(sessions_independantes, Course) == 1
+
+
+@respx.mock
+async def test_deux_cles_distinctes_posent_deux_courses(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'autre bord : la clé ne doit pas confondre deux demandes différentes.
+
+    Sans ce test, mémoriser le premier résultat quelle que soit la clé passerait
+    au vert — et le client qui commande deux taxis n'en obtiendrait qu'un.
+    """
+    osrm(600.0)
+    karim, sonia = (await poser_la_flotte(sessions_independantes))[:2]
+
+    premier = await reserver(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+        cle_idempotence="appel-1",
+    )
+    second = await reserver(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), sonia, "Sonia"),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+        cle_idempotence="appel-2",
+    )
+
+    assert second.course_id != premier.course_id
+    assert await compter(sessions_independantes, Course) == 2
+
+
+@respx.mock
+async def test_deux_rejeux_simultanes_ne_posent_qu_une_course(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le rejeu arrive aussi en parallèle : l'agent réessaie avant d'abandonner.
+
+    Base sur fichier et sessions indépendantes — obligatoire. Les deux tâches
+    passent la lecture d'avant-passe sans rien trouver, puis se présentent
+    ensemble au verrou. C'est la relecture sous transaction, et la clé primaire
+    de `idempotence`, qui tranchent : une seule course, un seul résultat, rendu
+    deux fois.
+
+    Sans la relecture sous verrou, la seconde tâche irait jusqu'à l'écriture et
+    récolterait `ConflitCreneauError` — un refus portant sur la course que sa
+    jumelle vient de poser pour le même client.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    barriere = asyncio.Barrier(2)
+    rangs: dict[Any, int] = {}
+
+    def fabrique_synchronisee() -> Any:
+        tache = asyncio.current_task()
+        rangs[tache] = rangs.get(tache, 0) + 1
+        session = sessions_independantes()
+        if rangs[tache] < 3:
+            return session
+
+        @asynccontextmanager
+        async def au_signal() -> AsyncIterator[AsyncSession]:
+            await barriere.wait()
+            async with session as ouverte:
+                yield ouverte
+
+        return au_signal()
+
+    async def tenter() -> Any:
+        return await reserver(
+            fabrique_synchronisee,
+            DEPLACEMENT_TELEPHONE,
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+            cle_idempotence="appel-42",
+        )
+
+    async with asyncio.timeout(15):
+        issues = await asyncio.gather(tenter(), tenter(), return_exceptions=True)
+
+    reussites = [i for i in issues if isinstance(i, Reservation)]
+    assert len(reussites) == 2, f"les deux rejeux devaient aboutir : {issues}"
+    assert reussites[0] == reussites[1], (
+        "les deux appels doivent décrire la même course"
+    )
+    assert await compter(sessions_independantes, Course) == 1
+    # La propriété structurelle : trois sessions par tâche — la relecture de clé,
+    # la passe 1, puis l'écriture. Sans la première, `rangs` resterait à 2 et la
+    # barrière ne s'ouvrirait jamais au bon moment.
+    assert sorted(rangs.values()) == [3, 3], f"sessions ouvertes : {rangs.values()}"
