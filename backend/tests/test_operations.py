@@ -21,14 +21,17 @@ from taxi.operations import (
     MESSAGE_AUCUN_CHAUFFEUR,
     MESSAGE_COURSE_ANNULEE,
     MESSAGE_COURSE_INTROUVABLE,
-    MESSAGE_COURSE_TERMINEE,
+    MESSAGE_COURSE_TERMINEE_ANNULATION,
+    MESSAGE_COURSE_TERMINEE_DEPLACEMENT,
     MESSAGE_CRENEAU_PRIS,
     MESSAGE_MEME_ENDROIT,
     MESSAGE_TROP_DE_DEMANDES,
     PAS_PROPOSITION,
     PROPOSITIONS_MAX,
     RETARD_TOLERE,
+    Annulation,
     CourseIntrouvableError,
+    CourseNonAnnulableError,
     CourseNonDeplacableError,
     CreneauPrisError,
     Deplacement,
@@ -39,6 +42,7 @@ from taxi.operations import (
     Proposition,
     Reservation,
     TropDeDemandesError,
+    annuler,
     chercher_disponibilite,
     deplacer,
     reserver,
@@ -2041,7 +2045,7 @@ async def test_deplacer_une_course_inconnue_se_dit_au_client(
     ("statut", "message"),
     [
         (StatutCourse.ANNULEE, MESSAGE_COURSE_ANNULEE),
-        (StatutCourse.TERMINEE, MESSAGE_COURSE_TERMINEE),
+        (StatutCourse.TERMINEE, MESSAGE_COURSE_TERMINEE_DEPLACEMENT),
     ],
 )
 async def test_une_course_qui_n_est_plus_prevue_ne_se_deplace_pas(
@@ -2093,7 +2097,7 @@ async def test_une_course_dont_l_heure_est_passee_ne_se_deplace_plus(
     with pytest.raises(CourseNonDeplacableError) as refus:
         await deplacer_vers(sessions_independantes, course_id, a(14))
 
-    assert str(refus.value) == MESSAGE_COURSE_TERMINEE
+    assert str(refus.value) == MESSAGE_COURSE_TERMINEE_DEPLACEMENT
 
 
 @respx.mock
@@ -2631,3 +2635,612 @@ async def test_deplacer_vers_l_heure_qu_elle_a_deja_est_accepte(
     assert deplacement.debut == a(14)
     assert deplacement.ancien_debut == a(14)
     assert (await relire(sessions_independantes, course_id)).debut == a(14)
+
+
+# --- Story 2.5 : annuler ------------------------------------------------------
+
+# `@respx.mock` sans `osrm(...)` n'est pas un oubli : c'est l'assertion. `annuler`
+# ne parle à personne — pas de créneau à juger tenable, seulement un statut à
+# faire basculer —, et c'est ce qui l'autorise à tenir dans une seule transaction
+# verrouillée. Déclarer une route ferait répondre poliment un `annuler` qui se
+# mettrait à appeler OSRM, et le jour où ça arrive le bloc verrouillé devient
+# lent : on retombe sur le `database is locked` que tout le projet évite. Sans
+# route, respx fait échouer toute requête sortante, et la régression se voit.
+#
+# Les seuls tests de cette section qui en déclarent une sont ceux qui passent
+# aussi par `reserver`, `chercher_disponibilite` ou `deplacer`.
+
+
+async def poser_karim_seul(fabrique: async_sessionmaker[AsyncSession]) -> int:
+    """Un seul chauffeur actif, ce qu'exige le critère de la story.
+
+    Avec la flotte de trois, une recherche sur un créneau pris par Karim est
+    servie par Sonia : la disponibilité ne bouge pas, et l'annulation n'aurait
+    rien à démontrer. Seul, Karim rend l'observation concluante — le créneau est
+    indisponible avant, disponible après, et rien d'autre n'a changé.
+    """
+    async with fabrique() as session:
+        chauffeur = Chauffeur(nom="Karim")
+        session.add(chauffeur)
+        await session.commit()
+        return chauffeur.id
+
+
+@respx.mock
+async def test_annuler_libere_le_creneau_pour_la_recherche_suivante(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le critère de la story, constaté par où il demande à l'être.
+
+    Pas sur le statut en base — ce serait relire ce qu'on vient d'écrire —, mais
+    par une recherche de disponibilité qui repropose l'horaire. C'est la seule
+    observation qui prouve que la règle de conflit a bien cessé de compter cette
+    course, et non qu'une colonne a changé de valeur.
+
+    Avant l'annulation, la recherche à 14 h repousse à 14 h 30 : la course de
+    14 h à 14 h 10 occupe Karim, et il lui faut dix minutes de repositionnement
+    plus cinq de marge. Après, elle rend 14 h.
+    """
+    osrm(600.0)
+    karim = await poser_karim_seul(sessions_independantes)
+    reservation = await reserver(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    async with sessions_independantes() as session:
+        occupe = await chercher_disponibilite(
+            session,
+            NATION,
+            REPUBLIQUE,
+            a(14),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+    # Le montage doit bien rendre le créneau indisponible, sinon l'assertion
+    # d'après est vraie avant même qu'on ait annulé quoi que ce soit.
+    assert occupe.propositions, occupe.motif
+    assert occupe.propositions[0].debut == a(14, 30), (
+        "le créneau demandé devait être pris avant l'annulation"
+    )
+
+    annulation = await annuler(
+        sessions_independantes,
+        reservation.course_id,
+        instant_reference=MAINTENANT,
+    )
+
+    assert isinstance(annulation, Annulation)
+    assert annulation.deja_annulee is False
+    async with sessions_independantes() as session:
+        libre = await chercher_disponibilite(
+            session,
+            NATION,
+            REPUBLIQUE,
+            a(14),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+    assert libre.propositions[0].debut == a(14), (
+        "le créneau annulé devait redevenir disponible immédiatement"
+    )
+    assert libre.propositions[0].chauffeur_id == karim
+
+
+@respx.mock
+async def test_l_annulation_decrit_la_course_retiree(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Ce que l'agent redit au client pour qu'il sache laquelle a disparu."""
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14), duree_min=25
+    )
+
+    annulation = await annuler(
+        sessions_independantes, course_id, instant_reference=MAINTENANT
+    )
+
+    assert annulation.course_id == course_id
+    assert annulation.debut == a(14)
+    assert annulation.duree == timedelta(minutes=25)
+    assert annulation.fin == a(14, 25)
+    assert annulation.chauffeur_id == karim
+    assert annulation.chauffeur_nom == "Karim"
+    course = await relire(sessions_independantes, course_id)
+    assert course.statut is StatutCourse.ANNULEE
+    # Annuler ne déplace ni n'efface : le créneau reste lisible dans l'historique.
+    assert course.debut == a(14)
+    assert course.duree_trajet_s == 25 * 60
+
+
+@respx.mock
+async def test_annuler_deux_fois_reussit_deux_fois(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La ligne a coupé, le client rappelle et redemande la même chose.
+
+    Répondre par une erreur ferait traiter à l'agent un faux échec là où le monde
+    est déjà dans l'état voulu. Les deux appels rendent le même créneau ;
+    `deja_annulee` est ce qui distingue les deux phrases à prononcer.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+
+    premiere = await annuler(
+        sessions_independantes, course_id, instant_reference=MAINTENANT
+    )
+    seconde = await annuler(
+        sessions_independantes, course_id, instant_reference=MAINTENANT
+    )
+
+    assert premiere.deja_annulee is False
+    assert seconde.deja_annulee is True
+    # Le reste doit être identique : c'est bien la même course qu'on décrit.
+    assert seconde.course_id == premiere.course_id
+    assert seconde.debut == premiere.debut
+    assert seconde.duree == premiere.duree
+    assert seconde.chauffeur_nom == premiere.chauffeur_nom
+
+
+@respx.mock
+async def test_une_course_annulee_d_hier_se_confirme_encore(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'ordre des gardes, et il n'est pas indifférent.
+
+    Le client rappelle le lendemain au sujet d'une course qu'il avait annulée.
+    Contrôler l'heure avant le statut lui répondrait « cette course est déjà
+    terminée » — faux d'un trajet qui n'a jamais eu lieu. Une course annulée le
+    reste, quelle que soit l'heure qu'il est.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        karim,
+        MAINTENANT - timedelta(days=1),
+        statut=StatutCourse.ANNULEE,
+    )
+
+    annulation = await annuler(
+        sessions_independantes, course_id, instant_reference=MAINTENANT
+    )
+
+    assert annulation.deja_annulee is True
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("intitule", "debut", "statut"),
+    [
+        ("passée à l'heure", MAINTENANT - timedelta(minutes=30), StatutCourse.PREVUE),
+        ("marquée terminée", a(14), StatutCourse.TERMINEE),
+    ],
+)
+async def test_une_course_terminee_ne_s_annule_pas(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    intitule: str,
+    debut: datetime,
+    statut: StatutCourse,
+) -> None:
+    """L'annuler ne rendrait aucun créneau : le trajet a eu lieu.
+
+    Les deux cas sont posés séparément parce qu'ils contrôlent deux choses : rien
+    ne fait encore basculer une course en `TERMINEE`, donc l'heure doit trancher
+    seule ; et une course marquée terminée dans le futur ne doit pas passer
+    pour autant.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, debut, statut=statut
+    )
+
+    with pytest.raises(CourseNonAnnulableError) as refus:
+        await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+
+    assert str(refus.value) == MESSAGE_COURSE_TERMINEE_ANNULATION
+    assert (await relire(sessions_independantes, course_id)).statut is statut
+
+
+@respx.mock
+async def test_une_course_en_cours_s_annule_encore(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'autre bout de la frontière : le taxi n'est pas encore arrivé.
+
+    Même lecture de « à venir » que `retrouver_courses` et `deplacer` : partie
+    mais pas finie, elle s'annule.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        karim,
+        MAINTENANT - timedelta(minutes=5),
+        duree_min=20,
+    )
+
+    annulation = await annuler(
+        sessions_independantes, course_id, instant_reference=MAINTENANT
+    )
+
+    assert annulation.deja_annulee is False
+    assert (
+        await relire(sessions_independantes, course_id)
+    ).statut is StatutCourse.ANNULEE
+
+
+@respx.mock
+async def test_annuler_une_course_inconnue_se_dit_au_client(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'identifiant vient de l'extérieur : un refus rédigé, pas une `ValueError`."""
+    await poser_la_flotte(sessions_independantes)
+
+    with pytest.raises(CourseIntrouvableError) as refus:
+        await annuler(sessions_independantes, 9999, instant_reference=MAINTENANT)
+
+    assert str(refus.value) == MESSAGE_COURSE_INTROUVABLE
+
+
+@respx.mock
+async def test_un_instant_de_reference_naif_est_refuse_par_annuler(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """`astimezone` sur un naïf suppose l'heure locale : deux heures d'écart."""
+    with pytest.raises(ValueError, match="naïf"):
+        await annuler(
+            sessions_independantes, 1, instant_reference=datetime(2026, 6, 2, 12, 0)
+        )
+
+
+@respx.mock
+async def test_annuler_ne_depend_pas_de_la_disponibilite_du_chauffeur(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Karim a quitté le service ; ses clients doivent pouvoir annuler.
+
+    `reserver` et `deplacer` refusent tous deux un chauffeur inactif, et pour de
+    bonnes raisons : ils lui confient une course. Annuler fait l'inverse — la lui
+    retire —, et par symétrie mal placée on pourrait ajouter ici le même contrôle.
+    Ce serait enfermer le client : sa course resterait au planning d'un chauffeur
+    qui ne roule plus, et il n'aurait aucun moyen de s'en défaire.
+
+    Rien dans `annuler` ne lit `actif` aujourd'hui. Ce test est là pour que ça se
+    voie le jour où quelqu'un l'ajoute.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+    async with sessions_independantes() as session:
+        chauffeur = await session.get(Chauffeur, karim)
+        assert chauffeur is not None
+        chauffeur.actif = False
+        await session.commit()
+
+    annulation = await annuler(
+        sessions_independantes, course_id, instant_reference=MAINTENANT
+    )
+
+    assert annulation.deja_annulee is False
+    assert annulation.chauffeur_nom == "Karim"
+    assert (
+        await relire(sessions_independantes, course_id)
+    ).statut is StatutCourse.ANNULEE
+
+
+@respx.mock
+async def test_une_course_annulee_ne_se_deplace_plus(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Les deux opérations s'accordent : annulée, elle sort du planning.
+
+    `deplacer` la refuse en disant qu'il faut réserver, et non en la décalant
+    dans un planning où elle ne compte plus.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+    await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+
+    with pytest.raises(CourseNonDeplacableError) as refus:
+        await deplacer_vers(sessions_independantes, course_id, a(16))
+
+    assert str(refus.value) == MESSAGE_COURSE_ANNULEE
+
+
+@respx.mock
+async def test_une_course_annulee_ne_remonte_plus_pour_le_client(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'agent ne doit pas la relire au client comme une course à venir."""
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+    await poser_course(sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(18))
+
+    await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+
+    async with sessions_independantes() as session:
+        restantes = await retrouver_courses(
+            session, DEPLACEMENT_TELEPHONE, instant_reference=MAINTENANT
+        )
+
+    assert [course.debut for course in restantes] == [a(18)]
+
+
+class SessionQuiSAttarde:
+    """Session qui s'attarde après sa première lecture, verrou en main.
+
+    Artifice de test, et l'inverse de ce que la production s'autorise : c'est
+    justement parce que `db.transaction_ecriture` interdit tout ce qui est lent
+    dans son bloc qu'une fenêtre de lecture concurrente ne s'ouvre jamais d'elle
+    même. Pour éprouver le verrou, il faut la forcer.
+
+    Tout est délégué à la vraie session ; seule la première lecture est suivie
+    d'une pause, pendant laquelle l'autre tâche a tout le temps d'aller lire le
+    même statut — si le verrou le lui permet.
+
+    `lue` est signalé **depuis l'intérieur**, entre la lecture et la pause. C'est
+    ce qui rend l'observation déterministe : signaler depuis la tâche appelante,
+    avant l'appel, ne dit rien de l'endroit où elle en est, et l'autre tâche peut
+    prendre le verrou la première. Le test décrirait alors une situation qu'il ne
+    provoque qu'une fois sur deux.
+
+    `lue` est obligatoire : sans lui la classe n'a pas d'usage, et un paramètre
+    optionnel aurait laissé une branche que rien n'exécute.
+    """
+
+    def __init__(self, vraie: AsyncSession, delai: float, lue: asyncio.Event) -> None:
+        self._vraie = vraie
+        self._delai = delai
+        self._lue = lue
+        self._premiere_lecture = True
+
+    def __getattr__(self, nom: str) -> Any:
+        return getattr(self._vraie, nom)
+
+    async def get(self, *args: Any, **kwargs: Any) -> Any:
+        resultat = await self._vraie.get(*args, **kwargs)
+        # `annuler` lit deux fois — la course puis le chauffeur. Seule la
+        # première nous intéresse : c'est celle dont dépend la décision.
+        if self._premiere_lecture:
+            self._premiere_lecture = False
+            self._lue.set()
+            await asyncio.sleep(self._delai)
+        return resultat
+
+
+@respx.mock
+async def test_deux_annulations_concurrentes_ne_lisent_pas_le_meme_statut(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le verrou d'écriture est pris à l'entrée, et c'est vérifiable.
+
+    Base sur fichier et sessions indépendantes — obligatoire. La fixture
+    `session` partage une connexion, donc une transaction : les deux tâches y
+    seraient sérialisées d'office et le test passerait sur un code faux.
+
+    **Ce que la première version de ce test ne prouvait pas.** Deux appels
+    lâchés en parallèle derrière une barrière rendaient bien une seule annulation
+    fraîche — mais aussi quand on remplaçait `BEGIN IMMEDIATE` par une
+    transaction ordinaire. Mesuré : la mutation survivait. L'ordonnanceur
+    asyncio suffisait à sérialiser les deux blocs, et le test constatait sa
+    politesse, pas le verrou.
+
+    Il faut donc ouvrir la fenêtre de force. La première tâche s'attarde après
+    sa lecture, verrou en main. Avec `BEGIN IMMEDIATE`, la seconde ne peut pas
+    même lire : elle attend son tour, et voit une course déjà annulée. Sans lui,
+    elle lit `PREVUE` pendant l'attente et répond à son tour « c'est fait à
+    l'instant » — deux fois la même nouvelle, à deux appelants qui n'en
+    attendaient qu'une.
+
+    La pause est très inférieure au `busy_timeout` de cinq secondes : la seconde
+    tâche attend, elle n'expire pas.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+
+    lue = asyncio.Event()
+
+    @asynccontextmanager
+    async def session_lente() -> AsyncIterator[Any]:
+        async with sessions_independantes() as ouverte:
+            yield SessionQuiSAttarde(ouverte, delai=0.4, lue=lue)
+
+    async def qui_s_attarde() -> Any:
+        return await annuler(session_lente, course_id, instant_reference=MAINTENANT)
+
+    async def qui_suit() -> Any:
+        # Ne démarre qu'une fois la première dans sa transaction et sa lecture
+        # faite : c'est la seconde qu'on observe, et l'ordre inverse ne dirait
+        # rien. Attendre un signal posé avant l'appel ne suffirait pas — il ne
+        # dit pas où en est l'autre tâche, qui peut n'avoir pas encore ouvert sa
+        # session.
+        await lue.wait()
+        return await annuler(
+            sessions_independantes, course_id, instant_reference=MAINTENANT
+        )
+
+    async with asyncio.timeout(15):
+        issues = await asyncio.gather(
+            qui_s_attarde(), qui_suit(), return_exceptions=True
+        )
+
+    annulations = [i for i in issues if isinstance(i, Annulation)]
+    assert len(annulations) == 2, f"les deux appels devaient aboutir : {issues}"
+    fraiches = [issue for issue in annulations if not issue.deja_annulee]
+    assert len(fraiches) == 1, (
+        f"une seule tâche devait changer le monde, {len(fraiches)} l'ont fait ; "
+        "à deux, elles ont lu « prévue » en même temps et le verrou n'était pas "
+        "exclusif"
+    )
+    assert (
+        await relire(sessions_independantes, course_id)
+    ).statut is StatutCourse.ANNULEE
+
+
+@respx.mock
+async def test_un_verrou_inaccessible_se_dit_aussi_a_l_annulation(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`database is locked` ne doit jamais atteindre le téléphone.
+
+    Annuler ne tient rien de lent sous le verrou, mais un `reserver` concurrent,
+    lui, le peut : c'est le cas étroit que sa docstring décrit. La saturation
+    vient d'ailleurs et se dit quand même.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+
+    @asynccontextmanager
+    async def verrou_inaccessible(_session: AsyncSession) -> AsyncIterator[None]:
+        raise OperationalError("BEGIN IMMEDIATE", {}, Exception("database is locked"))
+        yield  # pragma: no cover — jamais atteint, exigé par le décorateur
+
+    monkeypatch.setattr("taxi.operations.transaction_ecriture", verrou_inaccessible)
+
+    with (
+        caplog.at_level("WARNING", logger="taxi.operations"),
+        pytest.raises(TropDeDemandesError) as refus,
+    ):
+        await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+
+    assert str(refus.value) == MESSAGE_TROP_DE_DEMANDES
+    assert "Verrou d'écriture inaccessible" in caplog.text
+    assert (
+        await relire(sessions_independantes, course_id)
+    ).statut is StatutCourse.PREVUE
+
+
+@respx.mock
+async def test_une_base_mal_en_point_ne_se_dit_pas_saturee_a_l_annulation(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Une table absente porte la même classe d'erreur que le verrou."""
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+
+    @asynccontextmanager
+    async def base_absente(_session: AsyncSession) -> AsyncIterator[None]:
+        raise OperationalError("SELECT", {}, Exception("no such table: course"))
+        yield  # pragma: no cover — jamais atteint, exigé par le décorateur
+
+    monkeypatch.setattr("taxi.operations.transaction_ecriture", base_absente)
+
+    with pytest.raises(OperationalError, match="no such table"):
+        await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+
+
+@respx.mock
+async def test_une_course_finissant_a_la_seconde_presente_ne_s_annule_plus(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La borne de fin est inclusive : achevée à l'instant, elle est derrière.
+
+    Sans ce test, remplacer `<=` par `<` ne casserait rien — et `fin == instant`
+    est un cas qu'un appelant atteint exactement. Même borne que celle que
+    `reserver` et `deplacer` tiennent déjà.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        karim,
+        MAINTENANT - timedelta(minutes=10),
+        duree_min=10,
+    )
+    course = await relire(sessions_independantes, course_id)
+    assert course.fin == MAINTENANT, "le montage doit poser une fin à l'instant pile"
+
+    with pytest.raises(CourseNonAnnulableError):
+        await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+
+    assert (
+        await relire(sessions_independantes, course_id)
+    ).statut is StatutCourse.PREVUE
+
+
+@respx.mock
+async def test_le_creneau_libere_est_reellement_reservable(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Proposé ne suffit pas : il faut que la réservation aboutisse.
+
+    `ux_course_chauffeur_debut_prevue` porte sur (chauffeur, début). S'il n'était
+    pas partiel sur `prevue`, la course annulée continuerait d'occuper la place
+    dans l'index : la recherche proposerait le créneau — elle ne lit que le
+    statut — et `reserver` échouerait ensuite sur `CreneauPrisError`, après que
+    l'agent a annoncé l'horaire au client. Le pire enchaînement possible.
+
+    C'est le seul chemin qui éprouve la clause `sqlite_where` du modèle, et il
+    passe par l'annulation.
+    """
+    osrm(600.0)
+    karim = await poser_karim_seul(sessions_independantes)
+    premiere = await reserver(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+    await annuler(
+        sessions_independantes, premiere.course_id, instant_reference=MAINTENANT
+    )
+
+    seconde = await reserver(
+        sessions_independantes,
+        "+33600000002",
+        "Paul",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    assert seconde.debut == a(14)
+    assert seconde.chauffeur_id == karim
+    assert seconde.course_id != premiere.course_id
+    # Les deux lignes coexistent, l'une annulée et l'autre prévue, au même
+    # instant et sur le même chauffeur : c'est précisément ce que l'index partiel
+    # autorise et que l'index plein aurait refusé.
+    assert await compter(sessions_independantes, Course) == 2
+
+
+def test_la_fin_d_une_annulation_est_son_debut_plus_sa_duree() -> None:
+    annulation = Annulation(
+        course_id=1,
+        debut=a(14),
+        duree=timedelta(minutes=25),
+        chauffeur_id=1,
+        chauffeur_nom="Karim",
+    )
+    assert annulation.fin == a(14, 25)
+    assert annulation.deja_annulee is False

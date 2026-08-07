@@ -1,8 +1,7 @@
 """Les opérations métier que l'agent vocal appelle pendant l'appel.
 
-`chercher_disponibilite`, `reserver`, `retrouver_courses` et `deplacer` pour
-l'instant. `annuler` vient avec la story 2.5 — le PLAN.md en annonce cinq, ce
-module n'en porte que quatre, et c'est une story non faite, pas une régression.
+Les cinq opérations que le PLAN.md annonce sont là : `chercher_disponibilite`,
+`reserver`, `retrouver_courses`, `deplacer` et `annuler`.
 
 Ce module traduit une demande formulée au téléphone en décisions de planning. Il
 ne porte aucune règle de conflit : `verifier_creneau` la porte, et ce module
@@ -98,7 +97,15 @@ MESSAGE_TROP_DE_DEMANDES = (
 )
 MESSAGE_COURSE_INTROUVABLE = "Je ne retrouve pas cette course dans le planning."
 MESSAGE_COURSE_ANNULEE = "Cette course a été annulée, il faut en réserver une nouvelle."
-MESSAGE_COURSE_TERMINEE = "Cette course est déjà terminée, je ne peux plus la déplacer."
+# Le même état, deux phrases : le client entend ce qu'il ne peut plus faire, pas
+# une constatation générale sur sa course. Une formule commune coûterait le seul
+# mot qui rend la réponse utile.
+MESSAGE_COURSE_TERMINEE_DEPLACEMENT = (
+    "Cette course est déjà terminée, je ne peux plus la déplacer."
+)
+MESSAGE_COURSE_TERMINEE_ANNULATION = (
+    "Cette course est déjà terminée, je ne peux plus l'annuler."
+)
 
 
 class OperationError(RuntimeError):
@@ -146,6 +153,17 @@ class CourseNonDeplacableError(OperationError):
     Annulée, elle a rendu son créneau : il n'y a plus rien à décaler, il faut
     réserver. Terminée, elle est derrière — et « terminée » se lit sur l'heure
     autant que sur le statut, rien ne faisant encore basculer celui-ci.
+    """
+
+
+class CourseNonAnnulableError(OperationError):
+    """La course existe, mais son état interdit de l'annuler.
+
+    Sœur de `CourseNonDeplacableError` plutôt que confondue avec elle : les deux
+    refus n'ont pas les mêmes causes. Une course annulée n'est pas déplaçable
+    mais reste annulable — c'est même le cas nominal de la seconde demande, et
+    `annuler` le traite en réussite, pas en refus. Il ne reste donc ici que la
+    course terminée.
     """
 
 
@@ -263,6 +281,29 @@ class Deplacement(_Intervalle):
     duree: timedelta
     chauffeur_id: int
     chauffeur_nom: str
+
+
+@dataclass(frozen=True, slots=True)
+class Annulation(_Intervalle):
+    """Une course retirée du planning : ce que l'agent confirme au client.
+
+    `deja_annulee` distingue la première demande de la seconde. Les deux
+    réussissent — voir `annuler` —, mais l'agent ne doit pas répondre « c'est
+    fait » sur le même ton dans les deux cas : le client qui rappelle après une
+    ligne coupée a besoin d'entendre que son annulation d'il y a cinq minutes
+    avait bien abouti, pas qu'on vient de l'enregistrer.
+
+    Porte le créneau qu'elle libère, et non la seule confirmation : c'est ce que
+    l'agent redit pour que le client sache laquelle de ses courses vient de
+    disparaître.
+    """
+
+    course_id: int
+    debut: datetime
+    duree: timedelta
+    chauffeur_id: int
+    chauffeur_nom: str
+    deja_annulee: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -893,6 +934,103 @@ async def deplacer(
     return deplacement
 
 
+async def annuler(
+    fabrique: async_sessionmaker[AsyncSession],
+    course_id: int,
+    *,
+    instant_reference: datetime | None = None,
+) -> Annulation:
+    """Retire une course du planning et libère son créneau sur-le-champ.
+
+    **Une seule passe, et c'est la différence avec `reserver` et `deplacer`.**
+    Ces deux-là séparent vérification et écriture parce que la vérification parle
+    à OSRM, et qu'un appel réseau sous le verrou fait expirer le concurrent sur
+    un `database is locked`. Annuler ne demande rien à personne : il n'y a pas de
+    créneau à juger tenable, seulement un statut à faire basculer. Le bloc ne
+    contient que du SQL, ce que `db.transaction_ecriture` exige, et une passe
+    préalable ne ferait que relire deux fois la même ligne — en offrant à un
+    concurrent la fenêtre entre les deux lectures que la transaction existe pour
+    fermer.
+
+    **Le créneau se libère sans qu'on l'écrive nulle part.** La règle de conflit
+    ne lit que les courses `PREVUE` : basculer le statut suffit à ce que
+    `chercher_disponibilite` propose de nouveau l'horaire, à l'appel suivant. Il
+    n'y a pas de cache de planning à invalider, et c'est délibéré — un créneau
+    libéré qui resterait pris cinq minutes est exactement le genre de mensonge
+    que l'agent répéterait au client.
+
+    **Annuler deux fois réussit deux fois.** Le second appel rend le même
+    créneau, avec `deja_annulee` à vrai. Le cas est celui d'une ligne coupée : le
+    client rappelle et redemande la même chose, et lui répondre par une erreur
+    ferait traiter à l'agent un faux échec là où le monde est déjà dans l'état
+    voulu. C'est l'idempotence naturelle de l'opération, distincte de celle de la
+    story 2.6, qui portera sur des clés fournies par l'appelant et couvrira les
+    écritures qui, elles, créeraient un doublon.
+
+    **Deux refus, tous deux dicibles.** `CourseIntrouvableError` sur un
+    identifiant inconnu, `CourseNonAnnulableError` sur une course déjà terminée —
+    l'annuler ne rendrait aucun créneau, le trajet ayant eu lieu. Et
+    `TropDeDemandesError` si le verrou reste inaccessible, ce qui peut arriver
+    même ici : c'est un `reserver` concurrent, et non cette fonction, qui tient le
+    verrou trop longtemps.
+
+    **Aucun `IntegrityError` à rattraper**, contrairement à `reserver` et
+    `deplacer` : `ux_course_chauffeur_debut_prevue` est partiel sur `prevue`, et
+    cette écriture fait sortir la ligne de l'index au lieu de l'y déplacer. Deux
+    courses annulées à la même seconde ne sont pas une anomalie — c'est ce que
+    dit le commentaire de l'index dans `models.py`.
+
+    Pas de `settings` ni de `client` dans la signature : cette opération ne lit
+    aucun réglage et n'ouvre aucune connexion sortante. Les porter pour aligner
+    les cinq signatures ferait deux paramètres morts, que le lot 3 croirait
+    utiles.
+    """
+    # Avant tout `astimezone`, qui sur un naïf suppose l'heure locale de la
+    # machine : la garde « déjà terminée » porterait deux heures à côté en été.
+    if instant_reference is not None and instant_reference.tzinfo is None:
+        raise ValueError(
+            f"instant naïf refusé : {instant_reference!r} ; "
+            "fournir un datetime avec fuseau"
+        )
+    instant = (instant_reference or maintenant()).astimezone(UTC)
+
+    try:
+        async with fabrique() as ecriture, transaction_ecriture(ecriture):
+            course = await _course(ecriture, course_id)
+            # Avant la garde sur l'heure, et non après : une course annulée le
+            # reste quoi qu'il arrive, et le client qui rappelle le lendemain
+            # doit s'entendre confirmer son annulation — pas « cette course est
+            # déjà terminée », qui serait faux d'un trajet n'ayant jamais eu lieu.
+            deja_annulee = course.statut is StatutCourse.ANNULEE
+            if not deja_annulee and (
+                course.statut is StatutCourse.TERMINEE or course.fin <= instant
+            ):
+                raise CourseNonAnnulableError(MESSAGE_COURSE_TERMINEE_ANNULATION)
+            chauffeur = await _chauffeur(ecriture, course.chauffeur_id)
+            course.statut = StatutCourse.ANNULEE
+            annulation = Annulation(
+                course_id=course.id,
+                debut=course.debut,
+                duree=timedelta(seconds=course.duree_trajet_s),
+                chauffeur_id=chauffeur.id,
+                chauffeur_nom=chauffeur.nom,
+                deja_annulee=deja_annulee,
+            )
+    except OperationalError as erreur:
+        # Seulement le verrou : une table absente ou un disque plein portent la
+        # même classe, et les dire « trop de demandes » priverait l'exploitant de
+        # la seule trace qui les désigne.
+        if not _verrou_occupe(erreur):
+            raise
+        _journal.warning(
+            "Verrou d'écriture inaccessible pour l'annulation de la course %d (%s)",
+            course_id,
+            erreur.orig,
+        )
+        raise TropDeDemandesError(MESSAGE_TROP_DE_DEMANDES) from erreur
+    return annulation
+
+
 async def retrouver_courses(
     session: AsyncSession,
     telephone: str,
@@ -1022,13 +1160,24 @@ async def _course_deplacable(
     `TERMINEE`, et s'y fier laisserait déplacer une course d'avant-hier restée
     `PREVUE`. C'est l'heure qui tranche, le statut qui distingue le motif.
     """
-    course = await session.get(Course, course_id)
-    if course is None:
-        raise CourseIntrouvableError(MESSAGE_COURSE_INTROUVABLE)
+    course = await _course(session, course_id)
     if course.statut is StatutCourse.ANNULEE:
         raise CourseNonDeplacableError(MESSAGE_COURSE_ANNULEE)
     if course.statut is StatutCourse.TERMINEE or course.fin <= instant:
-        raise CourseNonDeplacableError(MESSAGE_COURSE_TERMINEE)
+        raise CourseNonDeplacableError(MESSAGE_COURSE_TERMINEE_DEPLACEMENT)
+    return course
+
+
+async def _course(session: AsyncSession, course_id: int) -> Course:
+    """Charge une course, ou dit au client qu'elle n'existe pas.
+
+    Séparé de `_course_deplacable` parce qu'`annuler` a besoin du chargement et
+    de ce refus-là, mais pas des deux gardes qui suivent : une course annulée lui
+    est un succès, pas une impasse.
+    """
+    course = await session.get(Course, course_id)
+    if course is None:
+        raise CourseIntrouvableError(MESSAGE_COURSE_INTROUVABLE)
     return course
 
 
