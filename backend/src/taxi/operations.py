@@ -23,10 +23,13 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from taxi.adresses import Adresse
 from taxi.config import Settings, get_settings
-from taxi.models import Chauffeur, maintenant
+from taxi.db import transaction_ecriture
+from taxi.models import Chauffeur, Client, Course, maintenant
 from taxi.planning import (
     ConflitCreneauError,
     Creneau,
@@ -70,11 +73,28 @@ PROPOSITIONS_MAX = 3
 # refuse une course disponible.
 BUDGET_RECHERCHE = timedelta(seconds=8)
 
+# Retard toléré sur une heure demandée avant de la déclarer passée.
+#
+# Sans lui, « je voudrais un taxi tout de suite » était refusé : l'agent passe
+# `maintenant()`, quelques microsecondes s'écoulent avant que la garde ne relise
+# l'horloge, et l'heure demandée est déjà derrière. Mesuré — la recherche levait
+# `HeurePasseeError` sur le cas d'usage le plus courant d'une compagnie de taxi.
+#
+# Le même retard vaut pour `reserver`, où il couvre autre chose : le temps que
+# l'agent lise la proposition et que le client dise oui. Cinq minutes laissent
+# tenir une confirmation téléphonique et restent très loin d'une course d'hier.
+RETARD_TOLERE = timedelta(minutes=5)
+
 # Ces phrases sont lues à voix haute au client.
 MESSAGE_MEME_ENDROIT = "Le départ et la destination sont au même endroit."
 MESSAGE_AUCUN_CHAUFFEUR = "Aucun chauffeur n'est en service en ce moment."
 MESSAGE_HEURE_PASSEE = (
     "Cette heure est déjà passée, je ne peux pas y placer une course."
+)
+MESSAGE_CRENEAU_PRIS = "Ce créneau vient d'être pris à l'instant."
+MESSAGE_TROP_DE_DEMANDES = (
+    "Je n'ai pas réussi à enregistrer votre course, trop de demandes arrivent "
+    "en même temps."
 )
 
 
@@ -92,6 +112,28 @@ class HorizonDepasseError(OperationError):
 
 class HeurePasseeError(OperationError):
     """L'heure demandée est derrière nous."""
+
+
+class TropDeDemandesError(OperationError):
+    """Le verrou d'écriture n'a pas pu être obtenu dans le délai imparti.
+
+    Rien n'a été écrit, et la course n'est pas posée. C'est une saturation, pas
+    un refus métier : rappeler dans la minute a toutes les chances d'aboutir.
+
+    Elle existe parce que la seconde passe peut, dans un cas étroit, appeler OSRM
+    sous le verrou — voir `reserver`. Sans elle, `OperationalError: database is
+    locked` remonterait telle quelle jusqu'à l'agent, qui la lirait au client.
+    """
+
+
+class CreneauPrisError(OperationError):
+    """Le créneau a été pris entre la vérification et l'écriture.
+
+    Distincte de `ConflitCreneauError`, qui nomme la course en cause : ici la
+    collision est détectée par l'index unique, au moment de l'insertion, et
+    l'appelant n'a pas de quoi désigner la course gagnante sans relire. Le
+    message reste dicible, et c'est ce qui compte au téléphone.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +177,28 @@ class Disponibilites:
             )
         if not self.propositions and not self.motif:
             raise ValueError("aucune proposition et aucun motif à dire au client")
+
+
+@dataclass(frozen=True, slots=True)
+class Reservation:
+    """Une course posée : ce que l'agent confirme au client.
+
+    Rendue plutôt que l'objet `Course` lui-même, qui sort de la transaction
+    détaché de sa session : lire une de ses relations lèverait `MissingGreenlet`
+    dans le dos de l'appelant, et `reserver` n'a aucune raison de faire porter ce
+    piège à son résultat.
+    """
+
+    course_id: int
+    debut: datetime
+    duree: timedelta
+    chauffeur_id: int
+    chauffeur_nom: str
+
+    @property
+    def fin(self) -> datetime:
+        """Instant d'arrivée à destination, repositionnement non compris."""
+        return self.debut + self.duree
 
 
 async def chercher_disponibilite(
@@ -235,7 +299,7 @@ async def chercher_disponibilite(
     fuseau = reglages.fuseau_compagnie
     instant = (instant_reference or maintenant()).astimezone(UTC)
 
-    if heure_souhaitee < instant:
+    if heure_souhaitee < instant - RETARD_TOLERE:
         raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
 
     limite = instant + reglages.horizon_reservation
@@ -271,7 +335,22 @@ async def chercher_disponibilite(
     # silencieusement sur les huit secondes par défaut.
     plafond = BUDGET_RECHERCHE if budget is None else budget
 
-    candidats = _candidats(heure_souhaitee, limite)
+    # Le retard toléré laisse entrer une heure demandée légèrement passée ; il ne
+    # doit pas faire proposer un créneau déjà terminé, que `reserver` refuserait
+    # ensuite. Les candidats étant croissants, écarter ceux dont la fin est
+    # derrière revient à démarrer le balayage au premier encore tenable.
+    candidats = [
+        debut
+        for debut in _candidats(heure_souhaitee, limite)
+        if debut + duree > instant
+    ]
+    # Le filtre ci-dessus ne peut pas tout emporter — le dernier candidat est à
+    # deux heures de l'heure demandée, elle-même à cinq minutes du présent au
+    # plus. La garde est là quand même : `_message_plage_pleine` lit `explores[0]`
+    # et un `IndexError` ne se dit pas au téléphone.
+    if not candidats:
+        raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
+
     # Ceux réellement essayés, et non ceux prévus : c'est cette liste que le motif
     # nomme, sans quoi il annoncerait une plage balayée qui ne l'a pas été.
     explores: list[datetime] = []
@@ -401,6 +480,226 @@ async def _premier_disponible(
             continue
         return chauffeur
     return None
+
+
+async def reserver(
+    fabrique: async_sessionmaker[AsyncSession],
+    telephone: str,
+    prenom: str,
+    depart: Adresse,
+    destination: Adresse,
+    proposition: Proposition,
+    *,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+    instant_reference: datetime | None = None,
+) -> Reservation:
+    """Pose la course d'une proposition, ou refuse si le créneau vient d'être pris.
+
+    **Une fabrique de sessions, et non une session.** C'est la seule signature qui
+    permette de tenir la séquence en deux passes : la vérification ouvre une
+    transaction en lecture dès sa première requête, et `db.transaction_ecriture`
+    exige une session vierge. Réutiliser la session de l'appelant obligerait à la
+    rembobiner, ce qui annulerait ce qu'il y aurait commencé.
+
+    **Les adresses, et non des points.** La course stocke un libellé, celui que
+    l'agent relira au client — « votre course du 8 août, 12 rue du Faubourg
+    Saint-Antoine ». `chercher_disponibilite` n'a besoin que de la géométrie et
+    prend des `Point` ; ici il faut aussi ce qui sera dit.
+
+    **La durée est tronquée à la seconde avant tout.** `duree_trajet_s` est un
+    entier : garder les microsecondes rendues par OSRM ferait vérifier une durée
+    et en écrire une autre. La troncature raccourcit la course, donc elle ne peut
+    pas créer un conflit que la vérification aurait manqué.
+
+    **Quatre refus, tous dicibles.** `ConflitCreneauError` si le créneau n'est
+    plus tenable — c'est le cas nominal quand un autre appel a gagné la course —,
+    `ChauffeurIndisponibleError` si le chauffeur a été retiré du service entre la
+    recherche et l'accord du client, `CreneauPrisError` quand la collision est
+    rattrapée par l'index unique plutôt que par la règle, et
+    `TropDeDemandesError` quand le verrou d'écriture reste inaccessible.
+
+    **Ce qui reste dans le verrou.** La vérification rejouée retrouve d'ordinaire
+    ses durées dans le cache de `trajets.py`, posées par la première passe, et ne
+    fait plus que du SQL. Une exception : la course qu'un concurrent vient
+    d'insérer est une voisine que la première passe n'a jamais vue, et calculer le
+    repositionnement vers elle demande un appel réseau à l'intérieur du verrou.
+    Le cas qui compte — deux appels sur le même créneau — n'y tombe pas : le
+    chevauchement est testé avant toute marge et refuse sans rien demander à
+    OSRM. Un créneau seulement adjacent, lui, paiera cet appel.
+
+    Et un troisième appelant, pendant ce temps, épuise son `busy_timeout` : c'est
+    le `database is locked` que `db.transaction_ecriture` dit avoir mesuré. Il est
+    traduit en `TropDeDemandesError`, ce qui garantit qu'aucune erreur SQLAlchemy
+    n'atteint le téléphone. Cela borne la conséquence, pas la cause : supprimer
+    l'appel réseau sous le verrou demanderait à `trajets.py` un mode « cache
+    seul », et une reprise hors transaction quand le cache manque. Non fait ici.
+    """
+    reglages = settings or get_settings()
+
+    numero = telephone.strip()
+    nom = prenom.strip()
+    if not numero:
+        raise ValueError("téléphone vide : la course serait irretrouvable")
+    if not nom:
+        raise ValueError("prénom vide : l'agent n'aurait personne à nommer")
+
+    creneau = Creneau(
+        debut=proposition.debut,
+        duree=timedelta(seconds=int(proposition.duree.total_seconds())),
+        depart=Point(latitude=depart.latitude, longitude=depart.longitude),
+        destination=Point(
+            latitude=destination.latitude, longitude=destination.longitude
+        ),
+    )
+
+    # Les deux mêmes bornes que `chercher_disponibilite`, rejouées ici parce
+    # qu'une proposition rancit : l'agent en propose une à 14 h 10, le client
+    # hésite six minutes, et la course partirait dans le passé. Vérifié — sans
+    # ces gardes, une course d'hier et une à J+30 étaient acceptées. `reserver`
+    # est aussi la frontière publique qu'appellera l'API du lot 3, et une
+    # frontière ne fait pas confiance à ce qu'on lui tend.
+    # Même garde que dans `chercher_disponibilite`, et pour la même raison :
+    # `astimezone` sur un instant naïf suppose silencieusement l'heure locale de
+    # la machine, ce qui décalerait les deux bornes de deux heures en été.
+    if instant_reference is not None and instant_reference.tzinfo is None:
+        raise ValueError(
+            f"instant naïf refusé : {instant_reference!r} ; "
+            "fournir un datetime avec fuseau"
+        )
+    instant = (instant_reference or maintenant()).astimezone(UTC)
+    if creneau.debut < instant - RETARD_TOLERE:
+        raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
+    # Le retard toléré couvre un départ un peu en retard, jamais une course
+    # entièrement derrière. Mesuré : une course de deux minutes partie il y a
+    # quatre était acceptée, et le client s'entendait confirmer un trajet achevé
+    # avant qu'il ne dise oui. Cette borne-ci ne se règle pas — une course finie
+    # est finie, quel que soit le retard qu'on accepte par ailleurs.
+    if creneau.fin <= instant:
+        raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
+    if creneau.debut > instant + reglages.horizon_reservation:
+        raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
+
+    # Passe 1, hors transaction : c'est celle qui parle à OSRM. Elle refuse tôt,
+    # avant d'avoir pris le moindre verrou, et remplit le cache pour la seconde.
+    async with fabrique() as lecture:
+        chauffeur = await _chauffeur(lecture, proposition.chauffeur_id)
+        await verifier_creneau(
+            lecture, chauffeur, creneau, settings=reglages, client=client
+        )
+
+    # Passe 2 : le verrou est pris dès l'ouverture, la vérification est
+    # rejouée dessous, et l'écriture suit sans rien relâcher.
+    #
+    # Le `try` couvre le verrou lui-même. `transaction_ecriture` interdit ce
+    # qui est lent dans son bloc, et cette passe le respecte d'ordinaire — le
+    # cache de la passe 1 la réduit à du SQL. Un cas y échappe : une course
+    # concurrente commitée pendant l'attente du verrou devient une voisine
+    # que la passe 1 n'a jamais vue, et son repositionnement part en réseau
+    # sous le verrou. Un troisième appelant épuise alors son `busy_timeout`
+    # et récolte `OperationalError: database is locked` — ni un conflit, ni
+    # un refus métier, une trace technique lue au client. Traduite ici.
+    try:
+        async with fabrique() as ecriture, transaction_ecriture(ecriture):
+            chauffeur = await _chauffeur(ecriture, proposition.chauffeur_id)
+            await verifier_creneau(
+                ecriture, chauffeur, creneau, settings=reglages, client=client
+            )
+            # Relevés avant l'écriture, et relus nulle part après. Un `flush` en échec
+            # annule la transaction et expire les objets : lire `chauffeur.nom`
+            # ensuite déclenche un rechargement SQL sur une transaction morte, et
+            # c'est `InvalidRequestError` qui remonte au lieu du refus rédigé.
+            # Vérifié — le client entendait la trace technique.
+            chauffeur_id, chauffeur_nom = chauffeur.id, chauffeur.nom
+            demandeur = await _client(ecriture, numero, nom)
+            course = Course(
+                client_id=demandeur.id,
+                chauffeur_id=chauffeur_id,
+                depart=depart.libelle,
+                depart_latitude=depart.latitude,
+                depart_longitude=depart.longitude,
+                destination=destination.libelle,
+                destination_latitude=destination.latitude,
+                destination_longitude=destination.longitude,
+                debut=creneau.debut,
+                duree_trajet_s=int(creneau.duree.total_seconds()),
+            )
+            ecriture.add(course)
+            try:
+                await ecriture.flush()
+            except IntegrityError as erreur:
+                # `ux_course_chauffeur_debut_prevue` : le filet de dernier
+                # recours a servi. Il ne couvre que deux courses commençant à la
+                # même seconde, mais c'est exactement ce que deux appels sur un
+                # même créneau proposé produisent.
+                _journal.warning(
+                    "Collision rattrapée par l'index unique pour %s à %s (%s)",
+                    chauffeur_nom,
+                    creneau.debut.isoformat(),
+                    erreur.orig,
+                )
+                raise CreneauPrisError(MESSAGE_CRENEAU_PRIS) from erreur
+            reservation = Reservation(
+                course_id=course.id,
+                debut=creneau.debut,
+                duree=creneau.duree,
+                chauffeur_id=chauffeur_id,
+                chauffeur_nom=chauffeur_nom,
+            )
+    except OperationalError as erreur:
+        # Seulement le verrou. `OperationalError` couvre aussi une table absente
+        # ou un disque plein : les traduire tous en « trop de demandes » dirait
+        # une saturation là où il y a une erreur de déploiement, et l'exploitant
+        # n'aurait qu'une phrase rassurante pour la trouver.
+        if not _verrou_occupe(erreur):
+            raise
+        _journal.warning(
+            "Verrou d'écriture inaccessible pour le créneau de %s (%s)",
+            creneau.debut.isoformat(),
+            erreur.orig,
+        )
+        raise TropDeDemandesError(MESSAGE_TROP_DE_DEMANDES) from erreur
+    return reservation
+
+
+def _verrou_occupe(erreur: OperationalError) -> bool:
+    """Vrai si l'échec vient du verrou, et non d'une base mal en point.
+
+    SQLite dit « database is locked » ou « database table is locked » ; les deux
+    portent le mot. Une base absente, un schéma manquant ou un disque plein
+    donnent la même classe d'erreur avec un tout autre motif, et doivent
+    continuer de remonter — un exploitant a besoin de les voir.
+    """
+    return "locked" in str(erreur.orig).lower()
+
+
+async def _chauffeur(session: AsyncSession, chauffeur_id: int) -> Chauffeur:
+    """Charge le chauffeur d'une proposition, ou dit que la proposition ment.
+
+    Un identifiant inconnu est une faute de programmation, pas un refus métier :
+    il vient d'une `Proposition` que ce module a lui-même construite.
+    """
+    chauffeur = await session.get(Chauffeur, chauffeur_id)
+    if chauffeur is None:
+        raise ValueError(f"chauffeur {chauffeur_id} introuvable")
+    return chauffeur
+
+
+async def _client(session: AsyncSession, telephone: str, prenom: str) -> Client:
+    """Retrouve le client par son numéro, ou le crée.
+
+    Sous le verrou d'écriture : deux appels du même numéro ne peuvent pas créer
+    deux clients, le second voyant le premier. Le prénom d'un client connu n'est
+    pas écrasé — un appelant qui se présente autrement d'une fois sur l'autre ne
+    doit pas renommer sa fiche à chaque course.
+    """
+    connu = await session.scalar(select(Client).where(Client.telephone == telephone))
+    if connu is not None:
+        return connu
+    nouveau = Client(telephone=telephone, prenom=prenom)
+    session.add(nouveau)
+    await session.flush()
+    return nouveau
 
 
 def _message_horizon(jours: int) -> str:
