@@ -110,10 +110,27 @@ class Client(Base):
         return f"Client(id={self.id!r}, telephone={self.telephone!r})"
 
 
+# Aucune course de la compagnie ne dure une journée — Paris-Nice tient en dix
+# heures. La borne est ici, et pas seulement dans `trajets.py` qui l'applique aux
+# réponses d'OSRM, parce que la règle de conflit s'en sert : elle ne relit le
+# planning que sur une fenêtre d'une journée autour du créneau, ce qui n'est sûr
+# que si aucune course ne peut déborder au-delà. Sans cette contrainte, une
+# course anormalement longue passerait sous le radar et le conflit serait manqué
+# en silence — vérifié : une course de 30 h laissait accepter un créneau qu'elle
+# recouvrait. Cette borne doit rester au moins aussi haute que celle de
+# `trajets.py` : une durée qu'OSRM peut rendre doit pouvoir être stockée, sinon
+# la réservation échouerait sur une contrainte d'intégrité au lieu de répondre
+# une phrase au client. Un test tient l'inégalité, dans ce sens-là seulement.
+DUREE_COURSE_MAX_S = 24 * 3600
+
+
 class Course(Base):
     __tablename__ = "course"
     __table_args__ = (
         CheckConstraint("duree_trajet_s >= 0", name="duree_trajet_positive"),
+        CheckConstraint(
+            f"duree_trajet_s <= {DUREE_COURSE_MAX_S}", name="duree_trajet_bornee"
+        ),
         # Le planning se lit toujours « les courses de ce chauffeur, dans l'ordre ».
         Index("ix_course_chauffeur_debut", "chauffeur_id", "debut"),
     )

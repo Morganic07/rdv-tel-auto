@@ -29,7 +29,7 @@ avant que le précédent soit entièrement coché.
       Deux points rendent une durée typée en `timedelta` ; le même couple ne
       déclenche qu'un seul appel réseau grâce au cache ; une panne d'OSRM lève une
       erreur explicite et non un silence.
-- [ ] **1.5 Règle de conflit** *(le cœur — story la plus importante du projet)*
+- [x] **1.5 Règle de conflit** *(le cœur — story la plus importante du projet)*
       Une course occupe son chauffeur de la prise en charge jusqu'à l'arrivée, plus
       le trajet vers la course suivante, plus le tampon. Trois cas couverts par des
       tests : créneau libre, chevauchement direct, et chevauchement par marge de
