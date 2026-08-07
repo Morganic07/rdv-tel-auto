@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from typing import Any
@@ -8,23 +9,34 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 import respx
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from taxi.adresses import Adresse
 from taxi.config import Settings
 from taxi.models import Chauffeur, Client, Course, StatutCourse
 from taxi.operations import (
     FENETRE_RECHERCHE,
     MESSAGE_AUCUN_CHAUFFEUR,
+    MESSAGE_CRENEAU_PRIS,
     MESSAGE_MEME_ENDROIT,
+    MESSAGE_TROP_DE_DEMANDES,
     PAS_PROPOSITION,
     PROPOSITIONS_MAX,
+    RETARD_TOLERE,
+    CreneauPrisError,
     Disponibilites,
     HeurePasseeError,
     HorizonDepasseError,
     OperationError,
     Proposition,
+    Reservation,
+    TropDeDemandesError,
     chercher_disponibilite,
+    reserver,
 )
+from taxi.planning import ChauffeurIndisponibleError, ConflitCreneauError
 from taxi.trajets import Point, ServiceTrajetsIndisponibleError
 
 BASE = "https://osrm.test"
@@ -335,22 +347,40 @@ async def test_l_horizon_borne_aussi_les_alternatives(
 async def test_une_heure_passee_est_refusee(
     session: AsyncSession, flotte: list[Chauffeur]
 ) -> None:
+    """Au-delà du retard toléré, l'heure est bien derrière nous."""
     osrm(600.0)
 
     with pytest.raises(HeurePasseeError):
-        await chercher(session, MAINTENANT - timedelta(seconds=1))
+        await chercher(session, MAINTENANT - RETARD_TOLERE - timedelta(seconds=1))
 
 
 @respx.mock
-async def test_l_instant_present_est_accepte(
-    session: AsyncSession, flotte: list[Chauffeur]
+@pytest.mark.parametrize(
+    ("intitule", "decalage"),
+    [
+        ("l'instant présent", timedelta()),
+        # Le vrai cas d'usage : l'agent passe `maintenant()`, quelques
+        # microsecondes s'écoulent, et l'heure demandée est déjà derrière.
+        ("une microseconde de retard", timedelta(microseconds=-1)),
+        ("le retard toléré pile", -RETARD_TOLERE),
+    ],
+)
+async def test_un_taxi_tout_de_suite_reste_cherchable(
+    session: AsyncSession,
+    flotte: list[Chauffeur],
+    intitule: str,
+    decalage: timedelta,
 ) -> None:
-    """La borne du passé est inclusive elle aussi."""
+    """« Je voudrais un taxi tout de suite » est le cas le plus courant.
+
+    Sans tolérance, il était refusé : mesuré, `chercher_disponibilite` levait
+    `HeurePasseeError` sur une demande formée à l'instant même.
+    """
     osrm(600.0)
 
-    trouve = await chercher(session, MAINTENANT)
+    trouve = await chercher(session, MAINTENANT + decalage)
 
-    assert trouve.propositions[0].debut == MAINTENANT
+    assert trouve.propositions[0].debut == MAINTENANT + decalage
 
 
 # --- Ce qui n'est pas une absence de disponibilité ---------------------------
@@ -663,3 +693,859 @@ def test_la_fin_d_une_proposition_est_son_debut_plus_sa_duree() -> None:
 def test_la_fenetre_est_un_multiple_du_pas() -> None:
     """Sinon le dernier candidat tomberait avant la fin annoncée de la fenêtre."""
     assert timedelta() == FENETRE_RECHERCHE % PAS_PROPOSITION
+
+
+# --- Story 2.2 : reserver ----------------------------------------------------
+
+FAUBOURG = Adresse(
+    libelle="12 Rue du Faubourg Saint-Antoine 75012 Paris",
+    latitude=NATION.latitude,
+    longitude=NATION.longitude,
+    score=0.98,
+    code_postal="75012",
+    ville="Paris",
+    douteuse=False,
+)
+REPUBLIQUE_ADRESSE = Adresse(
+    libelle="Place de la République 75003 Paris",
+    latitude=REPUBLIQUE.latitude,
+    longitude=REPUBLIQUE.longitude,
+    score=0.95,
+    code_postal="75003",
+    ville="Paris",
+    douteuse=False,
+)
+
+
+def proposition_a(
+    heure: datetime, chauffeur_id: int, nom: str = "Karim"
+) -> Proposition:
+    return Proposition(
+        debut=heure,
+        duree=timedelta(minutes=10),
+        chauffeur_id=chauffeur_id,
+        chauffeur_nom=nom,
+    )
+
+
+async def poser_la_flotte(fabrique: async_sessionmaker[AsyncSession]) -> list[int]:
+    """Trois chauffeurs actifs dans une base sur fichier, et leurs identifiants."""
+    async with fabrique() as session:
+        chauffeurs = [Chauffeur(nom=n) for n in ("Karim", "Sonia", "Malik")]
+        session.add_all(chauffeurs)
+        await session.commit()
+        return [c.id for c in chauffeurs]
+
+
+async def compter(fabrique: async_sessionmaker[AsyncSession], modele: Any) -> int:
+    async with fabrique() as session:
+        return await session.scalar(select(func.count()).select_from(modele)) or 0
+
+
+@respx.mock
+async def test_reserver_pose_la_course(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le cas nominal : la course existe en base et la confirmation la décrit."""
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    reservation = await reserver(
+        sessions_independantes,
+        "+33600000009",
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    assert isinstance(reservation, Reservation)
+    assert reservation.debut == a(14)
+    assert reservation.fin == a(14, 10)
+    assert reservation.chauffeur_nom == "Karim"
+    async with sessions_independantes() as session:
+        course = await session.scalar(select(Course))
+        assert course is not None
+        assert course.id == reservation.course_id
+        assert course.chauffeur_id == karim
+        assert course.debut == a(14)
+        assert course.duree_trajet_s == 600
+        assert course.statut is StatutCourse.PREVUE
+        # Le libellé stocké est celui que l'agent relira, pas des coordonnées.
+        assert course.depart == FAUBOURG.libelle
+        assert course.destination == REPUBLIQUE_ADRESSE.libelle
+
+
+@respx.mock
+async def test_deux_reservations_en_parallele_sur_le_meme_creneau(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le cœur de la story : une réussite, un refus, jamais deux réussites.
+
+    Base sur fichier et sessions indépendantes — obligatoire. La fixture
+    `session` ouvre la base en mémoire avec `StaticPool` : toutes les sessions y
+    partagent une connexion, donc une transaction, et ce test y passerait au vert
+    sur un code qui accepte les deux réservations en production.
+
+    **La barrière n'est pas une commodité, c'est le test.** Sans elle, mesuré :
+    la seconde tâche n'entre en passe 2 qu'à 23 ms, quand la première tient le
+    verrou depuis 21 ms et le rendra à 25 — les deux ne se croisent jamais, et le
+    test rejoue le cas séquentiel que le test suivant couvre déjà. Trois
+    mutations qui cassent le contrat lui survivaient, dont le remplacement de
+    `BEGIN IMMEDIATE` par une transaction différée.
+
+    La barrière libère les deux tâches au même instant, passe 1 finie de part et
+    d'autre : chacune a vu le planning vide, chacune s'apprête à écrire.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    proposition = proposition_a(a(14), karim)
+
+    barriere = asyncio.Barrier(2)
+    rangs: dict[Any, int] = {}
+
+    def fabrique_synchronisee() -> Any:
+        """La deuxième session d'une tâche n'ouvre qu'une fois l'autre arrivée.
+
+        La barrière se pose ici, et non autour de `transaction_ecriture`, parce
+        qu'une mutation qui remplacerait cette dernière emporterait la barrière
+        avec elle : le test redeviendrait séquentiel et laisserait passer
+        précisément le défaut qu'il traque. Ouvrir une deuxième session, en
+        revanche, est ce que fait toute variante de la passe d'écriture.
+        """
+        tache = asyncio.current_task()
+        rangs[tache] = rangs.get(tache, 0) + 1
+        session = sessions_independantes()
+        if rangs[tache] < 2:
+            return session
+
+        @asynccontextmanager
+        async def au_signal() -> AsyncIterator[AsyncSession]:
+            await barriere.wait()
+            async with session as ouverte:
+                yield ouverte
+
+        return au_signal()
+
+    async def tenter(numero: str, prenom: str) -> Any:
+        return await reserver(
+            fabrique_synchronisee,
+            numero,
+            prenom,
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition,
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    # Le délai fait échouer bruyamment plutôt que suspendre la suite si une tâche
+    # n'atteint jamais la barrière.
+    async with asyncio.timeout(15):
+        issues = await asyncio.gather(
+            tenter("+33600000001", "Léa"),
+            tenter("+33600000002", "Paul"),
+            return_exceptions=True,
+        )
+
+    reussites = [i for i in issues if isinstance(i, Reservation)]
+    refus = [i for i in issues if isinstance(i, Exception)]
+    assert len(reussites) == 1, f"attendu une seule réussite, obtenu {issues}"
+    assert len(refus) == 1
+    # Et pas n'importe quel refus : celui que la règle nomme. `CreneauPrisError`
+    # dirait que la vérification sous verrou n'a pas eu lieu et que seul l'index
+    # a rattrapé ; une `OperationalError` dirait que le verrou était différé.
+    assert isinstance(refus[0], ConflitCreneauError), f"refus inattendu : {refus[0]!r}"
+    # La preuve qui compte : une seule ligne en base.
+    assert await compter(sessions_independantes, Course) == 1
+    # La propriété structurelle, sans quoi tout ce qui précède se contente d'être
+    # vrai par accident : deux sessions par tâche, donc deux passes. Fusionner la
+    # vérification et l'écriture dans une seule session laisse `rangs` à 1, la
+    # barrière n'est jamais franchie, et les tâches se sérialisent — les trois
+    # assertions ci-dessus tiennent alors sur un code qui viole le contrat.
+    assert sorted(rangs.values()) == [2, 2], f"passes ouvertes : {rangs.values()}"
+
+
+@respx.mock
+async def test_un_creneau_pris_entre_les_deux_passes_est_refuse(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Séquentiel, mais même défaut : la première passe ne suffit jamais."""
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    with pytest.raises(ConflitCreneauError):
+        await reserver(
+            sessions_independantes,
+            "+33600000002",
+            "Paul",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert await compter(sessions_independantes, Course) == 1
+
+
+@respx.mock
+async def test_l_index_unique_rattrape_ce_que_la_regle_laisserait_passer(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Le filet de dernier recours, éprouvé en neutralisant la règle.
+
+    `ux_course_chauffeur_debut_prevue` existe pour rattraper ce qui passerait
+    malgré la transaction. Tant que la règle fonctionne, il n'est jamais atteint ;
+    l'aveugler est la seule façon de vérifier qu'il tient.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    async def aveugle(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr("taxi.operations.verifier_creneau", aveugle)
+
+    with (
+        caplog.at_level("WARNING", logger="taxi.operations"),
+        pytest.raises(CreneauPrisError) as refus,
+    ):
+        await reserver(
+            sessions_independantes,
+            "+33600000002",
+            "Paul",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert str(refus.value) == MESSAGE_CRENEAU_PRIS
+    assert "Collision rattrapée par l'index unique" in caplog.text
+    assert await compter(sessions_independantes, Course) == 1
+
+
+@respx.mock
+async def test_un_chauffeur_retire_du_service_entre_temps_est_refuse(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le client a mis trente secondes à dire oui ; le chauffeur n'est plus là."""
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    async with sessions_independantes() as session:
+        chauffeur = await session.get(Chauffeur, karim)
+        assert chauffeur is not None
+        chauffeur.actif = False
+        await session.commit()
+
+    with pytest.raises(ChauffeurIndisponibleError):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert await compter(sessions_independantes, Course) == 0
+
+
+@respx.mock
+async def test_le_client_est_cree_une_fois_et_son_prenom_n_est_pas_ecrase(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Deux courses du même numéro : un seul client, et le prénom d'origine."""
+    osrm(600.0)
+    identifiants = await poser_la_flotte(sessions_independantes)
+
+    await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), identifiants[0]),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+    await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Leah",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(18), identifiants[1], "Sonia"),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    assert await compter(sessions_independantes, Client) == 1
+    async with sessions_independantes() as session:
+        client = await session.scalar(select(Client))
+        assert client is not None
+        assert client.prenom == "Léa"
+
+
+@respx.mock
+async def test_la_duree_est_tronquee_a_la_seconde_avant_verification(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """OSRM rend des microsecondes ; la colonne est un entier.
+
+    Vérifier une durée et en écrire une autre laisserait la course en base
+    différer de celle qui a été jugée tenable. La troncature se fait donc en
+    amont, et la confirmation annonce la durée réellement stockée.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    proposition = Proposition(
+        debut=a(14),
+        duree=timedelta(seconds=150, microseconds=300_000),
+        chauffeur_id=karim,
+        chauffeur_nom="Karim",
+    )
+
+    reservation = await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition,
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    assert reservation.duree == timedelta(seconds=150)
+    assert reservation.fin == a(14) + timedelta(seconds=150)
+    async with sessions_independantes() as session:
+        course = await session.scalar(select(Course))
+        assert course is not None
+        assert course.duree_trajet_s == 150
+        assert course.fin == reservation.fin
+
+
+@pytest.mark.parametrize(
+    ("telephone", "prenom", "motif"),
+    [
+        ("", "Léa", "téléphone"),
+        ("   ", "Léa", "téléphone"),
+        ("+33600000001", "", "prénom"),
+    ],
+)
+async def test_un_appelant_sans_identite_est_une_faute_de_programmation(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    telephone: str,
+    prenom: str,
+    motif: str,
+) -> None:
+    """`ValueError`, donc jamais lue au client : l'agent tient ces deux champs."""
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    with pytest.raises(ValueError, match=motif):
+        await reserver(
+            sessions_independantes,
+            telephone,
+            prenom,
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert await compter(sessions_independantes, Course) == 0
+
+
+async def test_une_proposition_qui_nomme_un_chauffeur_inconnu_est_refusee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La proposition vient de ce module : un identifiant faux est un bug."""
+    await poser_la_flotte(sessions_independantes)
+
+    with pytest.raises(ValueError, match="chauffeur"):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), 9999),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+
+def test_la_fin_d_une_reservation_est_son_debut_plus_sa_duree() -> None:
+    reservation = Reservation(
+        course_id=1,
+        debut=a(14),
+        duree=timedelta(minutes=25),
+        chauffeur_id=1,
+        chauffeur_nom="Karim",
+    )
+    assert reservation.fin == a(14, 25)
+
+
+@respx.mock
+async def test_un_verrou_inaccessible_se_dit_au_lieu_de_remonter(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`database is locked` ne doit jamais atteindre le téléphone.
+
+    La seconde passe peut appeler OSRM sous le verrou quand une course voisine
+    inédite est apparue pendant l'attente — voir la docstring de `reserver`.
+    Pendant cet appel, un troisième appelant épuise son `busy_timeout`. Le cas
+    est trop étroit pour être provoqué de façon fiable ; ce qui se teste, c'est
+    la traduction, en faisant lever le verrou lui-même.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    @asynccontextmanager
+    async def verrou_inaccessible(_session: AsyncSession) -> AsyncIterator[None]:
+        raise OperationalError("BEGIN IMMEDIATE", {}, Exception("database is locked"))
+        yield  # pragma: no cover — jamais atteint, exigé par le décorateur
+
+    monkeypatch.setattr("taxi.operations.transaction_ecriture", verrou_inaccessible)
+
+    with (
+        caplog.at_level("WARNING", logger="taxi.operations"),
+        pytest.raises(TropDeDemandesError) as refus,
+    ):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert str(refus.value) == MESSAGE_TROP_DE_DEMANDES
+    assert "Verrou d'écriture inaccessible" in caplog.text
+    # Rien n'a été écrit : le refus est honnête.
+    assert await compter(sessions_independantes, Course) == 0
+
+
+@respx.mock
+async def test_une_voisine_apparue_entre_les_passes_ne_fait_rien_echapper(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le chemin où la passe 2 doit interroger OSRM sous le verrou.
+
+    Karim reçoit, entre les deux passes, une course qui se termine juste avant le
+    créneau et **ailleurs** que tout ce que la passe 1 a calculé. Son
+    repositionnement est donc un couple de points inédit : la vérification rejouée
+    part en réseau à l'intérieur de la transaction. Ce qui doit en sortir est un
+    refus rédigé — jamais une erreur SQLAlchemy.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    rangs: dict[Any, int] = {}
+
+    def fabrique_avec_intrus() -> Any:
+        tache = asyncio.current_task()
+        rangs[tache] = rangs.get(tache, 0) + 1
+        session = sessions_independantes()
+        if rangs[tache] < 2:
+            return session
+
+        @asynccontextmanager
+        async def apres_intrusion() -> AsyncIterator[AsyncSession]:
+            # Commitée depuis une autre session, comme le ferait un appel
+            # concurrent qui aurait gagné le verrou juste avant nous.
+            async with sessions_independantes() as intruse:
+                client = Client(telephone="+33699999999", prenom="Intrus")
+                intruse.add(client)
+                await intruse.flush()
+                intruse.add(
+                    Course(
+                        client_id=client.id,
+                        chauffeur_id=karim,
+                        depart="ailleurs",
+                        depart_latitude=BASTILLE.latitude,
+                        depart_longitude=BASTILLE.longitude,
+                        destination="ailleurs encore",
+                        destination_latitude=GARE_DE_LYON.latitude,
+                        destination_longitude=GARE_DE_LYON.longitude,
+                        debut=a(13, 40),
+                        duree_trajet_s=900,
+                    )
+                )
+                await intruse.commit()
+            async with session as ouverte:
+                yield ouverte
+
+        return apres_intrusion()
+
+    with pytest.raises(ConflitCreneauError):
+        await reserver(
+            fabrique_avec_intrus,
+            "+33600000001",
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    # La course de l'intrus, et rien d'autre : la nôtre n'a pas été posée.
+    assert await compter(sessions_independantes, Course) == 1
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("intitule", "decalage", "attendue"),
+    [
+        ("hier", timedelta(days=-1), HeurePasseeError),
+        (
+            "juste au-delà du retard toléré",
+            -RETARD_TOLERE - timedelta(seconds=1),
+            HeurePasseeError,
+        ),
+        ("au-delà de l'horizon", timedelta(days=7, seconds=1), HorizonDepasseError),
+    ],
+)
+async def test_une_proposition_rancie_ou_hors_horizon_est_refusee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    intitule: str,
+    decalage: timedelta,
+    attendue: type[Exception],
+) -> None:
+    """`reserver` rejoue les bornes de `chercher_disponibilite`.
+
+    Une proposition rancit : l'agent en propose une à 14 h 10, le client hésite
+    six minutes, et la course partirait dans le passé. Mesuré avant correctif —
+    une course d'hier et une à J+30 étaient acceptées, `reserver` ne vérifiant
+    que le planning. C'est aussi la frontière publique de l'API du lot 3.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    with pytest.raises(attendue):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(MAINTENANT + decalage, karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert await compter(sessions_independantes, Course) == 0
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("decalage", "intitule"),
+    [
+        (-RETARD_TOLERE, "le retard toléré pile"),
+        (timedelta(days=7), "l'horizon pile"),
+    ],
+)
+async def test_les_deux_bornes_de_reserver_sont_inclusives(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    decalage: timedelta,
+    intitule: str,
+) -> None:
+    """Sans ce test, remplacer `<` par `<=` ne casserait rien."""
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    reservation = await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(MAINTENANT + decalage, karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    assert reservation.debut == MAINTENANT + decalage
+
+
+@respx.mock
+async def test_une_base_mal_en_point_ne_se_dit_pas_saturee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`OperationalError` couvre bien plus que le verrou.
+
+    Une table absente ou un disque plein donnent la même classe d'erreur. Les
+    traduire tous en « trop de demandes » dirait au client une saturation là où
+    il y a une erreur de déploiement, et l'exploitant n'aurait qu'une phrase
+    rassurante pour la trouver. Celles-là doivent continuer de remonter.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    @asynccontextmanager
+    async def base_absente(_session: AsyncSession) -> AsyncIterator[None]:
+        raise OperationalError("SELECT", {}, Exception("no such table: course"))
+        yield  # pragma: no cover — jamais atteint, exigé par le décorateur
+
+    monkeypatch.setattr("taxi.operations.transaction_ecriture", base_absente)
+
+    with pytest.raises(OperationalError, match="no such table"):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+
+@respx.mock
+async def test_reserver_accepte_encore_une_proposition_a_peine_rancie(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le temps que le client dise oui, la proposition a vieilli de deux minutes.
+
+    C'est la contrepartie de `test_une_proposition_rancie_ou_hors_horizon_est_refusee` :
+    la garde doit refuser hier, pas le délai d'une confirmation téléphonique.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    reservation = await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(MAINTENANT - timedelta(minutes=2), karim),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    assert reservation.debut == MAINTENANT - timedelta(minutes=2)
+
+
+@respx.mock
+async def test_l_enchainement_tout_de_suite_va_de_bout_en_bout(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Chercher « maintenant » puis réserver ce qui a été proposé.
+
+    Les deux gardes se parlent : ce que la recherche propose, la réservation
+    doit l'accepter. Sans la tolérance, la recherche refusait déjà, et avec une
+    tolérance posée d'un seul côté, la réservation aurait rejeté sa propre
+    proposition.
+    """
+    osrm(600.0)
+    await poser_la_flotte(sessions_independantes)
+
+    async with sessions_independantes() as session:
+        trouve = await chercher_disponibilite(
+            session,
+            NATION,
+            REPUBLIQUE,
+            MAINTENANT,
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+    assert trouve.propositions, trouve.motif
+
+    reservation = await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        trouve.propositions[0],
+        settings=reglages(),
+        # Le client a mis dix secondes à dire oui.
+        instant_reference=MAINTENANT + timedelta(seconds=10),
+    )
+
+    assert reservation.debut == MAINTENANT
+    assert await compter(sessions_independantes, Course) == 1
+
+
+async def test_un_instant_de_reference_naif_est_refuse_par_reserver(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """`astimezone` sur un naïf suppose l'heure locale : deux heures d'écart."""
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    with pytest.raises(ValueError, match="naïf"):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=datetime(2026, 6, 2, 12, 0),
+        )
+
+
+@respx.mock
+async def test_une_course_deja_terminee_est_refusee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le retard toléré couvre un départ en retard, jamais une course achevée.
+
+    Mesuré avant correctif : une course de deux minutes partie il y a quatre —
+    donc finie depuis deux — était acceptée, et le client s'entendait confirmer
+    un trajet terminé avant qu'il ne dise oui. Quatre minutes tiennent dans les
+    cinq tolérées ; c'est la fin qui tranche, pas le début.
+    """
+    osrm(120.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    partie = Proposition(
+        debut=MAINTENANT - timedelta(minutes=4),
+        duree=timedelta(minutes=2),
+        chauffeur_id=karim,
+        chauffeur_nom="Karim",
+    )
+    assert partie.fin < MAINTENANT, "le montage doit décrire une course finie"
+    assert partie.debut > MAINTENANT - RETARD_TOLERE, (
+        "le départ doit tenir dans le retard toléré, sinon c'est l'autre garde "
+        "qui refuse et ce test ne prouve rien"
+    )
+
+    with pytest.raises(HeurePasseeError):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            partie,
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert await compter(sessions_independantes, Course) == 0
+
+
+@respx.mock
+async def test_une_course_en_cours_reste_reservable(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'autre bout : partie en retard mais pas finie, elle passe."""
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    en_cours = Proposition(
+        debut=MAINTENANT - timedelta(minutes=4),
+        duree=timedelta(minutes=10),
+        chauffeur_id=karim,
+        chauffeur_nom="Karim",
+    )
+    assert en_cours.fin > MAINTENANT
+
+    reservation = await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        en_cours,
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    assert reservation.debut == MAINTENANT - timedelta(minutes=4)
+
+
+@respx.mock
+async def test_la_recherche_ne_propose_pas_un_creneau_deja_termine(
+    session: AsyncSession, flotte: list[Chauffeur]
+) -> None:
+    """Ce que la recherche propose, la réservation doit pouvoir l'accepter.
+
+    Course de deux minutes demandée quatre minutes en arrière : le premier
+    candidat serait terminé avant d'être énoncé, et `reserver` le refuserait.
+    La recherche l'écarte et propose le suivant.
+    """
+    osrm(120.0)
+
+    trouve = await chercher(session, MAINTENANT - timedelta(minutes=4))
+
+    assert trouve.propositions
+    for proposition in trouve.propositions:
+        assert proposition.fin > MAINTENANT, f"créneau déjà fini : {proposition}"
+    # Le premier candidat écarté, c'est le pas suivant qui sort.
+    assert trouve.propositions[0].debut == MAINTENANT - timedelta(minutes=4) + (
+        PAS_PROPOSITION
+    )
+
+
+@respx.mock
+async def test_une_course_finissant_a_la_seconde_presente_est_refusee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La borne de fin est inclusive : une course qui s'achève maintenant est finie.
+
+    Sans ce test, remplacer `<=` par `<` ne casserait rien — et `fin == instant`
+    est un cas qu'un appelant atteint exactement, contrairement au dépassement
+    de budget qui se mesure sur une horloge continue.
+    """
+    osrm(120.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    pile = Proposition(
+        debut=MAINTENANT - timedelta(minutes=2),
+        duree=timedelta(minutes=2),
+        chauffeur_id=karim,
+        chauffeur_nom="Karim",
+    )
+    assert pile.fin == MAINTENANT
+
+    with pytest.raises(HeurePasseeError):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            pile,
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert await compter(sessions_independantes, Course) == 0

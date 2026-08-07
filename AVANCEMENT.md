@@ -43,7 +43,7 @@ avant que le précédent soit entièrement coché.
 - [x] **2.1 `chercher_disponibilite`**
       Rend les créneaux possibles avec le chauffeur pressenti, ou une liste vide
       motivée ; refuse une demande au-delà de l'horizon J+7.
-- [ ] **2.2 `reserver`**
+- [x] **2.2 `reserver`**
       Crée la course dans une transaction en écriture immédiate ; deux réservations
       lancées en parallèle sur le même créneau donnent une réussite et un refus,
       jamais deux réussites. Test de concurrence réel exigé.
