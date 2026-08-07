@@ -1,0 +1,251 @@
+"""Adresses normalisées par la Base Adresse Nationale.
+
+La BAN rend une adresse propre, ses coordonnées, un score de confiance et la
+granularité de sa réponse. Ces deux derniers champs décident du doute, et il
+faut les deux : le score dit la ressemblance à ce qui a été trouvé, la
+granularité dit ce qui a été trouvé. Voie non reconnue, la BAN répond par le
+centre de la commune avec un score excellent — un doute que le score seul ne
+voit pas. C'est ce doute qui donne à l'agent vocal son critère pour décider s'il
+confirme l'adresse ou s'il fait préciser, là où une transcription téléphonique
+approximative passerait sans bruit.
+
+Les trois issues d'échec sont distinctes parce que l'agent n'en fait pas la même
+chose : une demande inexploitable se fait répéter, une adresse inconnue se fait
+corriger, une panne se dit au client et s'arrête là.
+"""
+
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from taxi.config import Settings, get_settings
+from taxi.trajets import DemandeTrajetInvalideError, Point
+
+_journal = logging.getLogger(__name__)
+
+# Le client patiente au téléphone pendant cet appel : mieux vaut annoncer un
+# échec que laisser un silence s'installer.
+DELAI_REPONSE_S = 5.0
+
+# La BAN refuse par un 400 les requêtes hors de 3 à 200 caractères. Le minimum
+# est verifié ici pour ne pas partir en réseau sur une transcription vide ou
+# tronquée ; la borne haute, elle, reste au service, qui porte la règle exacte.
+LONGUEUR_MINIMALE_REQUETE = 3
+
+# La BAN dit à quelle granularité elle a répondu, et c'est le seul champ qui le
+# dise : le score, lui, mesure la ressemblance à ce qu'elle a trouvé, pas la
+# précision de ce qu'elle rend. Voie non reconnue, elle répond par le centre de
+# la commune — « Toulouse », type « municipality » — avec un score de 0,95. Sans
+# ce contrôle, l'adresse passait pour sûre, l'agent la relisait au client, qui
+# confirmait, et le taxi partait au centre géographique de la ville.
+GRANULARITES_IMPRECISES = frozenset({"municipality", "locality"})
+
+# Ces deux phrases sont lues à voix haute au client. Elles sont posées ici parce
+# qu'elles servent chacune à deux endroits : laissées en double, elles finiraient
+# par diverger et le client entendrait deux formulations pour un même incident.
+MESSAGE_REPETER = "Je n'ai pas bien compris l'adresse, pouvez-vous la répéter ?"
+MESSAGE_REPONSE_ILLISIBLE = (
+    "Le service d'adresses a répondu quelque chose d'incompréhensible."
+)
+
+
+class AdresseError(RuntimeError):
+    """Échec d'une recherche d'adresse."""
+
+
+class DemandeAdresseInvalideError(AdresseError):
+    """La demande elle-même est inexploitable : rien n'a pu être cherché."""
+
+
+class AdresseIntrouvableError(AdresseError):
+    """La BAN ne connaît aucune adresse correspondant à la demande."""
+
+
+class ServiceAdressesIndisponibleError(AdresseError):
+    """La BAN n'a pas répondu, ou a répondu quelque chose d'inexploitable."""
+
+
+@dataclass(frozen=True, slots=True)
+class Adresse:
+    """Adresse normalisée par la BAN, prête à être relue au client."""
+
+    libelle: str
+    latitude: float
+    longitude: float
+    score: float
+    code_postal: str
+    ville: str
+    douteuse: bool
+
+
+async def rechercher_adresse(
+    requete: str,
+    *,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> Adresse:
+    """Cherche une adresse française et rend la meilleure correspondance.
+
+    Lève `DemandeAdresseInvalideError` si la demande n'est pas exploitable,
+    `AdresseIntrouvableError` si la BAN ne propose rien, et
+    `ServiceAdressesIndisponibleError` si elle ne répond pas ou répond de
+    travers. Aucune de ces situations ne rend d'adresse approximative : une
+    course posée sur une mauvaise adresse est pire qu'une course non posée.
+    """
+    reglages = settings or get_settings()
+    texte = requete.strip()
+    if len(texte) < LONGUEUR_MINIMALE_REQUETE:
+        raise DemandeAdresseInvalideError(MESSAGE_REPETER)
+
+    url = f"{reglages.ban_base_url.rstrip('/')}/search/"
+    # autocomplete=0 : on soumet une adresse dictée en entier, pas une saisie en
+    # cours de frappe ; l'autocomplétion favoriserait les préfixes.
+    parametres = {"q": texte, "limit": 1, "autocomplete": 0}
+
+    if client is None:
+        async with httpx.AsyncClient() as propre:
+            charge = await _interroger(propre, url, parametres)
+    else:
+        charge = await _interroger(client, url, parametres)
+
+    return _lire_reponse(charge, texte, reglages.ban_score_minimum)
+
+
+async def _interroger(
+    client: httpx.AsyncClient, url: str, parametres: dict[str, Any]
+) -> Any:
+    """Appelle la BAN et rend la charge JSON, ou lève une erreur explicite."""
+    try:
+        reponse = await client.get(url, params=parametres, timeout=DELAI_REPONSE_S)
+        reponse.raise_for_status()
+        return reponse.json()
+    except httpx.HTTPStatusError as erreur:
+        code = erreur.response.status_code
+        _journal.warning("BAN : réponse %s pour %s", code, url)
+        # 400 est le refus d'une demande que la BAN a lue et jugée inexploitable
+        # — requête trop courte, caractère de tête invalide. Le service va bien :
+        # l'annoncer comme une panne priverait l'agent de son repli « faire
+        # répéter ». Les autres statuts, 429 de quota compris, sont bien de
+        # l'indisponibilité.
+        if code == httpx.codes.BAD_REQUEST:
+            raise DemandeAdresseInvalideError(MESSAGE_REPETER) from erreur
+        raise ServiceAdressesIndisponibleError(
+            "Le service d'adresses ne répond pas correctement."
+        ) from erreur
+    except httpx.HTTPError as erreur:
+        _journal.warning("BAN : appel en échec (%s)", erreur)
+        raise ServiceAdressesIndisponibleError(
+            "Le service d'adresses ne répond pas."
+        ) from erreur
+    except ValueError as erreur:
+        # json() lève JSONDecodeError, qui dérive de ValueError.
+        _journal.warning("BAN : réponse illisible (%s)", erreur)
+        raise ServiceAdressesIndisponibleError(MESSAGE_REPONSE_ILLISIBLE) from erreur
+
+
+def _texte(proprietes: dict[str, Any], cle: str) -> str:
+    """Champ texte d'une correspondance, absent ou nul rendu en chaîne vide.
+
+    La BAN peut rendre la clé présente et nulle ; `str(None)` donnerait la
+    chaîne « None », lue telle quelle au client puis stockée en base. Aux
+    appelants de décider si le vide est acceptable pour le champ qu'ils lisent.
+    """
+    return str(proprietes.get(cle) or "")
+
+
+def _lire_reponse(charge: Any, requete: str, seuil: float) -> Adresse:
+    """Extrait la première correspondance d'une FeatureCollection GeoJSON."""
+    features = charge.get("features") if isinstance(charge, dict) else None
+    if not isinstance(features, list):
+        _journal.warning("BAN : charge sans liste 'features'")
+        raise ServiceAdressesIndisponibleError(MESSAGE_REPONSE_ILLISIBLE)
+    if not features:
+        raise AdresseIntrouvableError(
+            f"Je ne trouve pas d'adresse correspondant à « {requete} »."
+        )
+
+    try:
+        proprietes = features[0]["properties"]
+        coordonnees = features[0]["geometry"]["coordinates"]
+        libelle = _texte(proprietes, "label")
+        # `float(True)` vaut 1.0 : sans ce test, « score: true » passerait pour
+        # parfait, et « coordinates: [true, false] » pour une position au large
+        # du golfe de Guinée — 1.0 et 0.0 sont deux coordonnées plausibles, que
+        # les bornes de `Point` ne peuvent pas rattraper une fois converties.
+        for brut in (coordonnees[0], coordonnees[1], proprietes["score"]):
+            if isinstance(brut, bool):
+                raise TypeError("booléen là où un nombre est attendu")
+        # GeoJSON ordonne [longitude, latitude], l'inverse de l'usage courant.
+        longitude = float(coordonnees[0])
+        latitude = float(coordonnees[1])
+        score = float(proprietes["score"])
+        code_postal = _texte(proprietes, "postcode")
+        ville = _texte(proprietes, "city")
+        granularite = _texte(proprietes, "type")
+    # AttributeError couvre le cas où « properties » n'est pas un objet : _texte
+    # y appelle .get, que ni une liste ni une chaîne ne portent. Sans elle,
+    # l'erreur s'échappe hors de la famille AdresseError et l'agent vocal, qui
+    # ne guette que celle-là, laisse remonter une trace technique au client.
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError) as erreur:
+        _journal.warning("BAN : correspondance inexploitable (%s)", erreur)
+        raise ServiceAdressesIndisponibleError(MESSAGE_REPONSE_ILLISIBLE) from erreur
+
+    # Le libellé est ce que l'agent relira au client pour confirmation : sans lui
+    # il n'y a rien à confirmer, et « None » dit à voix haute serait pire encore.
+    if not libelle:
+        _journal.warning("BAN : correspondance sans libellé exploitable")
+        raise ServiceAdressesIndisponibleError(MESSAGE_REPONSE_ILLISIBLE)
+
+    # Un score hors de [0, 1] n'est pas un score, et le comparer au seuil rendrait
+    # un verdict au lieu d'un refus. L'encadrement écarte aussi NaN, dont toute
+    # comparaison est fausse : « douteuse = NaN < seuil » vaut False, donc une
+    # adresse invérifiable passait pour sûre.
+    if not 0.0 <= score <= 1.0:
+        _journal.warning("BAN : score hors de tout sens (%r) pour %r", score, requete)
+        raise ServiceAdressesIndisponibleError(MESSAGE_REPONSE_ILLISIBLE)
+
+    # Construire le point vaut validation : `Point` porte les bornes, et les
+    # réécrire ici en donnerait une seconde définition, qui divergerait au premier
+    # resserrement. Le refus est traduit dans la famille des adresses, parce que
+    # c'est ici que la donnée entre — laissée à `trajets.py`, l'erreur sortirait
+    # sous forme d'erreur de trajet, sur une jambe de repositionnement qui peut
+    # appartenir à la course d'un autre client. Et sur un planning vide, personne
+    # n'appelle OSRM : la coordonnée n'aurait jamais été regardée.
+    try:
+        Point(latitude=latitude, longitude=longitude)
+    except DemandeTrajetInvalideError as erreur:
+        _journal.warning("BAN : coordonnée inexploitable pour %r (%s)", requete, erreur)
+        raise ServiceAdressesIndisponibleError(MESSAGE_REPONSE_ILLISIBLE) from erreur
+
+    # Strictement inférieur : le seuil est le score le plus bas encore accepté,
+    # « en dessous de ce score » dit .env.example.
+    sous_le_seuil = score < seuil
+    # Une commune ou un lieu-dit ne sont pas des adresses : c'est un centre
+    # géographique. La BAN les rend avec un score élevé, donc seul le type les
+    # trahit. Le type absent ne fait pas douter — la BAN le rend toujours, et
+    # refuser sur son absence casserait sur une réponse par ailleurs valable —
+    # mais il est journalisé, comme tout contrôle qu'on renonce à faire.
+    imprecise = granularite in GRANULARITES_IMPRECISES
+    if not granularite:
+        _journal.warning("BAN : correspondance sans type pour %r", requete)
+
+    douteuse = sous_le_seuil or imprecise
+    if sous_le_seuil:
+        _journal.info(
+            "BAN : score %.2f sous le seuil %.2f pour %r", score, seuil, requete
+        )
+    if imprecise:
+        _journal.info(
+            "BAN : %r rendu au niveau %r, pas une adresse précise", requete, granularite
+        )
+    return Adresse(
+        libelle=libelle,
+        latitude=latitude,
+        longitude=longitude,
+        score=score,
+        code_postal=code_postal,
+        ville=ville,
+        douteuse=douteuse,
+    )

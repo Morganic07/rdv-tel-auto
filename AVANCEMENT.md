@@ -1,6 +1,6 @@
 # AVANCEMENT
 
-Architecture et décisions : `PLAN.md`. Conventions et commandes : `CLAUDE.md`.
+Architecture et décisions : `PLAN.md`. Conventions et commandes : voir les instructions locales du projet.
 
 Une story se coche uniquement quand son critère d'acceptation est vérifié pour de
 vrai — test qui passe, appel qui aboutit, planning constaté. Pas sur lecture du code.
@@ -14,22 +14,22 @@ avant que le précédent soit entièrement coché.
 
 `backend/src/taxi/{config,db,models,adresses,trajets,planning}.py`
 
-- [ ] **1.1 Squelette et configuration**
+- [x] **1.1 Squelette et configuration**
       `uv run pytest` s'exécute sur un test vide ; `ruff` et `mypy` passent ;
       la configuration est lue depuis l'environnement et échoue au démarrage si
       `BACKEND_TOKEN` est absent.
-- [ ] **1.2 Modèle de données**
+- [x] **1.2 Modèle de données**
       Les tables chauffeur, client, course et journal existent ; SQLite est en mode
       WAL ; un jeu de trois chauffeurs se charge par une commande d'amorçage.
-- [ ] **1.3 Adresses par la BAN**
+- [x] **1.3 Adresses par la BAN**
       « 12 rue du faubourg saint antoine paris » rend l'adresse normalisée, ses
       coordonnées et un score ; un score sous le seuil est signalé comme douteux ;
       les appels réseau sont simulés dans les tests.
-- [ ] **1.4 Durées de trajet par OSRM**
-      Deux points rendent une durée en secondes ; le même couple de points ne
+- [x] **1.4 Durées de trajet par OSRM**
+      Deux points rendent une durée typée en `timedelta` ; le même couple ne
       déclenche qu'un seul appel réseau grâce au cache ; une panne d'OSRM lève une
       erreur explicite et non un silence.
-- [ ] **1.5 Règle de conflit** *(le cœur — story la plus importante du projet)*
+- [x] **1.5 Règle de conflit** *(le cœur — story la plus importante du projet)*
       Une course occupe son chauffeur de la prise en charge jusqu'à l'arrivée, plus
       le trajet vers la course suivante, plus le tampon. Trois cas couverts par des
       tests : créneau libre, chevauchement direct, et chevauchement par marge de
