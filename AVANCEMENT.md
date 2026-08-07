@@ -25,7 +25,7 @@ avant que le précédent soit entièrement coché.
       « 12 rue du faubourg saint antoine paris » rend l'adresse normalisée, ses
       coordonnées et un score ; un score sous le seuil est signalé comme douteux ;
       les appels réseau sont simulés dans les tests.
-- [ ] **1.4 Durées de trajet par OSRM**
+- [x] **1.4 Durées de trajet par OSRM**
       Deux points rendent une durée typée en `timedelta` ; le même couple ne
       déclenche qu'un seul appel réseau grâce au cache ; une panne d'OSRM lève une
       erreur explicite et non un silence.
