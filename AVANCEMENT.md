@@ -50,7 +50,7 @@ avant que le précédent soit entièrement coché.
 - [x] **2.3 `retrouver_courses`**
       Rend les courses à venir d'un numéro, triées ; un numéro inconnu rend une
       liste vide sans erreur.
-- [ ] **2.4 `deplacer` avec refus motivé**
+- [x] **2.4 `deplacer` avec refus motivé**
       Un décalage compatible passe ; un décalage qui mord sur la course suivante est
       refusé avec le nom du chauffeur, l'heure de la course suivante et les minutes
       manquantes. C'est ce message que l'agent lira au client.

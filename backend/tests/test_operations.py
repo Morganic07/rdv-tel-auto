@@ -19,13 +19,19 @@ from taxi.models import Chauffeur, Client, Course, StatutCourse
 from taxi.operations import (
     FENETRE_RECHERCHE,
     MESSAGE_AUCUN_CHAUFFEUR,
+    MESSAGE_COURSE_ANNULEE,
+    MESSAGE_COURSE_INTROUVABLE,
+    MESSAGE_COURSE_TERMINEE,
     MESSAGE_CRENEAU_PRIS,
     MESSAGE_MEME_ENDROIT,
     MESSAGE_TROP_DE_DEMANDES,
     PAS_PROPOSITION,
     PROPOSITIONS_MAX,
     RETARD_TOLERE,
+    CourseIntrouvableError,
+    CourseNonDeplacableError,
     CreneauPrisError,
+    Deplacement,
     Disponibilites,
     HeurePasseeError,
     HorizonDepasseError,
@@ -34,6 +40,7 @@ from taxi.operations import (
     Reservation,
     TropDeDemandesError,
     chercher_disponibilite,
+    deplacer,
     reserver,
     retrouver_courses,
 )
@@ -1861,3 +1868,766 @@ async def test_deux_courses_a_la_meme_seconde_sortent_dans_un_ordre_stable(
 
     assert [course.debut for course in trouvees] == [meme_heure, meme_heure]
     assert [course.course_id for course in trouvees] == [second, premier]
+
+
+# --- Story 2.4 : deplacer -----------------------------------------------------
+
+# Toutes les courses posées par `poser_course` vont de NATION à RÉPUBLIQUE, et
+# `osrm(600.0)` fait durer dix minutes n'importe quel trajet. Le repositionnement
+# entre deux courses vaut donc dix minutes, la marge cinq : une course en libère
+# une autre quinze minutes après sa fin. Les instants des montages ci-dessous
+# sont calculés sur cette arithmétique-là.
+DEPLACEMENT_TELEPHONE = "+33600000001"
+
+
+async def relire(fabrique: async_sessionmaker[AsyncSession], course_id: int) -> Course:
+    async with fabrique() as session:
+        course = await session.get(Course, course_id)
+        assert course is not None, f"course {course_id} disparue"
+        return course
+
+
+async def deplacer_vers(
+    fabrique: async_sessionmaker[AsyncSession],
+    course_id: int,
+    heure: datetime,
+    **kw: Any,
+) -> Deplacement:
+    parametres: dict[str, Any] = {
+        "settings": reglages(),
+        "instant_reference": MAINTENANT,
+    }
+    parametres.update(kw)
+    return await deplacer(fabrique, course_id, heure, **parametres)
+
+
+@respx.mock
+async def test_un_decalage_compatible_passe(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le premier bras du critère : la course change d'heure, et rien d'autre.
+
+    Karim a une autre course à 15 h qu'il faut continuer de pouvoir assurer :
+    déplacée à 14 h, celle du client finit à 14 h 10, et Karim est sur place à
+    14 h 25 — trente-cinq minutes d'avance. Le décalage passe.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    await poser_course(sessions_independantes, "+33600000002", karim, a(15))
+
+    deplacement = await deplacer_vers(sessions_independantes, course_id, a(14))
+
+    assert isinstance(deplacement, Deplacement)
+    assert deplacement.course_id == course_id
+    assert deplacement.ancien_debut == a(10)
+    assert deplacement.debut == a(14)
+    assert deplacement.fin == a(14, 10)
+    assert deplacement.duree == timedelta(minutes=10)
+    assert deplacement.chauffeur_id == karim
+    assert deplacement.chauffeur_nom == "Karim"
+
+    course = await relire(sessions_independantes, course_id)
+    assert course.debut == a(14)
+    # Ce que déplacer ne touche pas : le trajet, sa durée, le chauffeur, le statut.
+    assert course.duree_trajet_s == 600
+    assert course.chauffeur_id == karim
+    assert course.statut is StatutCourse.PREVUE
+    assert course.destination == "Place de la Nation 75012 Paris"
+
+
+@respx.mock
+async def test_un_decalage_qui_mord_sur_la_suivante_est_refuse(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le second bras du critère, et la phrase que l'agent lira au client.
+
+    Karim prend un autre client à 15 h UTC, soit 17 heures à Paris. La course
+    déplacée à 14 h 42 finirait à 14 h 52 ; dix minutes de repositionnement et
+    cinq de marge le rendent disponible à 15 h 07 — sept minutes trop tard.
+
+    Les trois éléments que la story exige sont vérifiés dans le message lui-même,
+    et non seulement sur les attributs : c'est le message qui est lu à voix haute.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    suivante = await poser_course(sessions_independantes, "+33600000002", karim, a(15))
+
+    with pytest.raises(ConflitCreneauError) as refus:
+        await deplacer_vers(sessions_independantes, course_id, a(14, 42))
+
+    message = str(refus.value)
+    assert "Karim" in message, message
+    # 15 h UTC dite à l'heure de la compagnie : la conversion se fait à la
+    # frontière, et c'est cette frontière-là que le client entend.
+    assert "17 heures" in message, message
+    assert "7 minutes" in message, message
+    assert refus.value.course_id == suivante
+    assert refus.value.manque == timedelta(minutes=7)
+
+    # Rien n'a bougé : le refus est honnête.
+    course = await relire(sessions_independantes, course_id)
+    assert course.debut == a(10)
+
+
+@respx.mock
+async def test_la_course_deplacee_ne_se_declare_pas_en_conflit_avec_elle_meme(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Sans `course_ignoree`, tout petit décalage serait refusé.
+
+    Une course d'une heure décalée de dix minutes recouvre son ancienne place :
+    la règle y verrait un chevauchement et répondrait « Karim conduit déjà un
+    client de 16 heures à 17 heures » — c'est-à-dire cette course-ci. Le refus
+    serait incompréhensible pour le client, qui parle justement de celle-là.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14), duree_min=60
+    )
+
+    deplacement = await deplacer_vers(sessions_independantes, course_id, a(14, 10))
+
+    assert deplacement.debut == a(14, 10)
+    assert deplacement.ancien_debut == a(14)
+    course = await relire(sessions_independantes, course_id)
+    assert course.debut == a(14, 10)
+
+
+@respx.mock
+async def test_une_course_deja_posee_ailleurs_bloque_toujours(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'autre bord de `course_ignoree` : elle n'aveugle que la course déplacée.
+
+    Sans ce test, ignorer *toutes* les courses passerait au vert. Sonia n'entre
+    pas en jeu : le déplacement ne change pas de chauffeur.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    await poser_course(sessions_independantes, "+33600000002", karim, a(14))
+
+    with pytest.raises(ConflitCreneauError):
+        await deplacer_vers(sessions_independantes, course_id, a(14, 5))
+
+    assert (await relire(sessions_independantes, course_id)).debut == a(10)
+
+
+@respx.mock
+async def test_deplacer_une_course_inconnue_se_dit_au_client(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'identifiant vient de l'extérieur : un refus rédigé, pas une `ValueError`."""
+    osrm(600.0)
+    await poser_la_flotte(sessions_independantes)
+
+    with pytest.raises(CourseIntrouvableError) as refus:
+        await deplacer_vers(sessions_independantes, 9999, a(14))
+
+    assert str(refus.value) == MESSAGE_COURSE_INTROUVABLE
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("statut", "message"),
+    [
+        (StatutCourse.ANNULEE, MESSAGE_COURSE_ANNULEE),
+        (StatutCourse.TERMINEE, MESSAGE_COURSE_TERMINEE),
+    ],
+)
+async def test_une_course_qui_n_est_plus_prevue_ne_se_deplace_pas(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    statut: StatutCourse,
+    message: str,
+) -> None:
+    """Le statut tranche seul, et chacun a son motif.
+
+    Posées dans le futur exprès : si seule l'heure était contrôlée, ces deux
+    courses-là passeraient. Une annulée a rendu son créneau — il n'y a plus rien
+    à décaler, il faut réserver ; une terminée est derrière.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        karim,
+        a(14),
+        statut=statut,
+    )
+
+    with pytest.raises(CourseNonDeplacableError) as refus:
+        await deplacer_vers(sessions_independantes, course_id, a(16))
+
+    assert str(refus.value) == message
+    assert (await relire(sessions_independantes, course_id)).debut == a(14)
+
+
+@respx.mock
+async def test_une_course_dont_l_heure_est_passee_ne_se_deplace_plus(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Rien ne fait encore basculer une course en `TERMINEE` : l'heure tranche.
+
+    Sans ce contrôle-ci, une course d'hier restée `PREVUE` se serait déplacée.
+    Même frontière que `retrouver_courses`, qui ne la rend déjà plus.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        karim,
+        MAINTENANT - timedelta(minutes=30),
+    )
+
+    with pytest.raises(CourseNonDeplacableError) as refus:
+        await deplacer_vers(sessions_independantes, course_id, a(14))
+
+    assert str(refus.value) == MESSAGE_COURSE_TERMINEE
+
+
+@respx.mock
+async def test_une_course_en_cours_se_deplace_encore(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'autre bout : partie mais pas finie, elle se décale.
+
+    C'est le client qui rappelle parce qu'il est en retard. `retrouver_courses`
+    la lui rend encore ; ce que la recherche rend, le déplacement doit l'accepter.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        karim,
+        MAINTENANT - timedelta(minutes=5),
+        duree_min=20,
+    )
+
+    deplacement = await deplacer_vers(
+        sessions_independantes, course_id, MAINTENANT + timedelta(minutes=30)
+    )
+
+    assert deplacement.debut == MAINTENANT + timedelta(minutes=30)
+    assert deplacement.ancien_debut == MAINTENANT - timedelta(minutes=5)
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("intitule", "decalage", "attendue"),
+    [
+        ("hier", timedelta(days=-1), HeurePasseeError),
+        (
+            "juste au-delà du retard toléré",
+            -RETARD_TOLERE - timedelta(seconds=1),
+            HeurePasseeError,
+        ),
+        ("au-delà de l'horizon", timedelta(days=7, seconds=1), HorizonDepasseError),
+    ],
+)
+async def test_deplacer_rejoue_les_bornes_de_reserver(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    intitule: str,
+    decalage: timedelta,
+    attendue: type[Exception],
+) -> None:
+    """Déplacer, c'est réécrire un créneau : les mêmes trois bornes s'appliquent.
+
+    Sans elles, l'agent aurait pu décaler une course à hier ou à J+30 — ce que
+    `reserver` refuse déjà, et qui n'a pas plus de sens ici.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+
+    with pytest.raises(attendue):
+        await deplacer_vers(sessions_independantes, course_id, MAINTENANT + decalage)
+
+    assert (await relire(sessions_independantes, course_id)).debut == a(14)
+
+
+@respx.mock
+async def test_un_deplacement_vers_un_creneau_deja_fini_est_refuse(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le départ tient dans le retard toléré, la fin non : c'est la fin qui tranche.
+
+    Course de deux minutes reculée de quatre : elle partirait dans les cinq
+    minutes tolérées, mais serait déjà terminée quand le client l'entend
+    confirmer. Sans ce test, remplacer `<=` par `<` ne casserait rien.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        karim,
+        a(14),
+        duree_min=2,
+    )
+    cible = MAINTENANT - timedelta(minutes=4)
+    assert cible > MAINTENANT - RETARD_TOLERE, (
+        "le départ doit tenir dans le retard toléré, sinon c'est l'autre borne "
+        "qui refuse et ce test ne prouve rien"
+    )
+
+    with pytest.raises(HeurePasseeError):
+        await deplacer_vers(sessions_independantes, course_id, cible)
+
+    assert (await relire(sessions_independantes, course_id)).debut == a(14)
+
+
+@respx.mock
+async def test_un_chauffeur_retire_du_service_ne_prend_pas_le_nouveau_creneau(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le déplacement ne change pas de chauffeur : le sien parti, c'est un refus."""
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    async with sessions_independantes() as session:
+        chauffeur = await session.get(Chauffeur, karim)
+        assert chauffeur is not None
+        chauffeur.actif = False
+        await session.commit()
+
+    with pytest.raises(ChauffeurIndisponibleError):
+        await deplacer_vers(sessions_independantes, course_id, a(14))
+
+    assert (await relire(sessions_independantes, course_id)).debut == a(10)
+
+
+@pytest.mark.parametrize("champ", ["nouvelle_heure", "instant_reference"])
+async def test_un_instant_naif_est_refuse_par_deplacer(
+    sessions_independantes: async_sessionmaker[AsyncSession], champ: str
+) -> None:
+    """`astimezone` sur un naïf suppose l'heure locale : deux heures d'écart."""
+    naif = datetime(2026, 6, 3, 14, 0)
+    heure = naif if champ == "nouvelle_heure" else a(14)
+    reference = naif if champ == "instant_reference" else MAINTENANT
+
+    with pytest.raises(ValueError, match="naïf"):
+        await deplacer(
+            sessions_independantes,
+            1,
+            heure,
+            settings=reglages(),
+            instant_reference=reference,
+        )
+
+
+@respx.mock
+async def test_deux_deplacements_en_parallele_vers_le_meme_creneau(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La séquence en deux passes, éprouvée réellement : une réussite, un refus.
+
+    Base sur fichier et sessions indépendantes — obligatoire. La fixture
+    `session` partage une connexion, donc une transaction : ce test y passerait
+    au vert sur un code qui déplace les deux courses en production.
+
+    Même barrière que pour `reserver`, et posée au même endroit : à l'ouverture
+    de la seconde session de chaque tâche, et non autour de
+    `transaction_ecriture` — une mutation qui emporterait cette dernière
+    emporterait la barrière avec elle, et le test redeviendrait séquentiel.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    premiere = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(9)
+    )
+    seconde = await poser_course(sessions_independantes, "+33600000002", karim, a(20))
+
+    barriere = asyncio.Barrier(2)
+    rangs: dict[Any, int] = {}
+
+    def fabrique_synchronisee() -> Any:
+        tache = asyncio.current_task()
+        rangs[tache] = rangs.get(tache, 0) + 1
+        session = sessions_independantes()
+        if rangs[tache] < 2:
+            return session
+
+        @asynccontextmanager
+        async def au_signal() -> AsyncIterator[AsyncSession]:
+            await barriere.wait()
+            async with session as ouverte:
+                yield ouverte
+
+        return au_signal()
+
+    async def tenter(course_id: int) -> Any:
+        return await deplacer(
+            fabrique_synchronisee,
+            course_id,
+            a(14),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    async with asyncio.timeout(15):
+        issues = await asyncio.gather(
+            tenter(premiere), tenter(seconde), return_exceptions=True
+        )
+
+    reussites = [i for i in issues if isinstance(i, Deplacement)]
+    refus = [i for i in issues if isinstance(i, Exception)]
+    assert len(reussites) == 1, f"attendu un seul déplacement, obtenu {issues}"
+    assert len(refus) == 1
+    # Et pas n'importe quel refus : celui que la règle nomme. `CreneauPrisError`
+    # dirait que la vérification sous verrou n'a pas eu lieu et que seul l'index
+    # a rattrapé ; une `OperationalError` dirait que le verrou était différé.
+    assert isinstance(refus[0], ConflitCreneauError), f"refus inattendu : {refus[0]!r}"
+
+    # La preuve qui compte : une seule course à 14 h, l'autre à sa place d'origine.
+    debuts = {
+        (await relire(sessions_independantes, premiere)).debut,
+        (await relire(sessions_independantes, seconde)).debut,
+    }
+    assert a(14) in debuts
+    assert debuts in ({a(14), a(9)}, {a(14), a(20)}), debuts
+    # La propriété structurelle : deux sessions par tâche, donc deux passes.
+    # Fusionner vérification et écriture laisserait `rangs` à 1, la barrière ne
+    # serait jamais franchie, et les tâches se sérialiseraient — tout ce qui
+    # précède tiendrait alors sur un code qui viole le contrat.
+    assert sorted(rangs.values()) == [2, 2], f"passes ouvertes : {rangs.values()}"
+
+
+@respx.mock
+async def test_l_index_unique_rattrape_aussi_un_deplacement(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Le filet de dernier recours, éprouvé en aveuglant la règle.
+
+    Tant que `verifier_creneau` fonctionne, l'index n'est jamais atteint sur ce
+    chemin : le neutraliser est la seule façon de vérifier que le déplacement le
+    traduit en refus dicible plutôt qu'en `IntegrityError`.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    await poser_course(sessions_independantes, "+33600000002", karim, a(14))
+
+    async def aveugle(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr("taxi.operations.verifier_creneau", aveugle)
+
+    with (
+        caplog.at_level("WARNING", logger="taxi.operations"),
+        pytest.raises(CreneauPrisError) as refus,
+    ):
+        await deplacer_vers(sessions_independantes, course_id, a(14))
+
+    assert str(refus.value) == MESSAGE_CRENEAU_PRIS
+    assert "Collision rattrapée par l'index unique" in caplog.text
+    assert (await relire(sessions_independantes, course_id)).debut == a(10)
+
+
+@respx.mock
+async def test_un_verrou_inaccessible_se_dit_aussi_au_deplacement(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`database is locked` ne doit jamais atteindre le téléphone."""
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+
+    @asynccontextmanager
+    async def verrou_inaccessible(_session: AsyncSession) -> AsyncIterator[None]:
+        raise OperationalError("BEGIN IMMEDIATE", {}, Exception("database is locked"))
+        yield  # pragma: no cover — jamais atteint, exigé par le décorateur
+
+    monkeypatch.setattr("taxi.operations.transaction_ecriture", verrou_inaccessible)
+
+    with (
+        caplog.at_level("WARNING", logger="taxi.operations"),
+        pytest.raises(TropDeDemandesError) as refus,
+    ):
+        await deplacer_vers(sessions_independantes, course_id, a(14))
+
+    assert str(refus.value) == MESSAGE_TROP_DE_DEMANDES
+    assert "Verrou d'écriture inaccessible" in caplog.text
+    assert (await relire(sessions_independantes, course_id)).debut == a(10)
+
+
+@respx.mock
+async def test_une_base_mal_en_point_ne_se_dit_pas_saturee_au_deplacement(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Une table absente porte la même classe d'erreur que le verrou.
+
+    La traduire en « trop de demandes » dirait une saturation là où il y a une
+    erreur de déploiement, et l'exploitant n'aurait qu'une phrase rassurante pour
+    la trouver.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+
+    @asynccontextmanager
+    async def base_absente(_session: AsyncSession) -> AsyncIterator[None]:
+        raise OperationalError("SELECT", {}, Exception("no such table: course"))
+        yield  # pragma: no cover — jamais atteint, exigé par le décorateur
+
+    monkeypatch.setattr("taxi.operations.transaction_ecriture", base_absente)
+
+    with pytest.raises(OperationalError, match="no such table"):
+        await deplacer_vers(sessions_independantes, course_id, a(14))
+
+
+@respx.mock
+async def test_une_course_annulee_entre_les_deux_passes_ne_se_deplace_pas(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La passe 2 relit la course, elle ne transporte pas celle de la passe 1.
+
+    Le pont Google du lot 6 et `annuler` écrivent tous deux sur cette ligne
+    pendant que le client hésite au téléphone. Un objet ORM détaché dirait l'état
+    d'avant, et le déplacement écraserait une annulation.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    rangs: dict[Any, int] = {}
+
+    def fabrique_avec_annulation() -> Any:
+        tache = asyncio.current_task()
+        rangs[tache] = rangs.get(tache, 0) + 1
+        session = sessions_independantes()
+        if rangs[tache] < 2:
+            return session
+
+        @asynccontextmanager
+        async def apres_annulation() -> AsyncIterator[AsyncSession]:
+            async with sessions_independantes() as intruse:
+                course = await intruse.get(Course, course_id)
+                assert course is not None
+                course.statut = StatutCourse.ANNULEE
+                await intruse.commit()
+            async with session as ouverte:
+                yield ouverte
+
+        return apres_annulation()
+
+    with pytest.raises(CourseNonDeplacableError) as refus:
+        await deplacer(
+            fabrique_avec_annulation,
+            course_id,
+            a(14),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert str(refus.value) == MESSAGE_COURSE_ANNULEE
+    course = await relire(sessions_independantes, course_id)
+    assert course.debut == a(10)
+    assert course.statut is StatutCourse.ANNULEE
+
+
+def test_la_fin_d_un_deplacement_porte_sur_le_nouveau_creneau() -> None:
+    """Deux instants de début, un seul compte : `fin` se lit sur `debut`."""
+    deplacement = Deplacement(
+        course_id=1,
+        ancien_debut=a(10),
+        debut=a(14),
+        duree=timedelta(minutes=25),
+        chauffeur_id=1,
+        chauffeur_nom="Karim",
+    )
+    assert deplacement.fin == a(14, 25)
+
+
+@respx.mock
+async def test_une_duree_raccourcie_entre_les_passes_fait_refuser_le_creneau(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Les bornes se rejouent sous le verrou, et ce n'est pas de la redondance.
+
+    La passe 2 relit la course : sa durée peut avoir changé — c'est ce que fera
+    le pont Google du lot 6 quand le chauffeur corrigera un événement. La fin du
+    créneau change avec elle, et un créneau que la passe 1 voyait encore devant
+    nous peut être entièrement derrière au moment d'écrire.
+
+    Ici, une course de dix minutes reculée de quatre finit six minutes après
+    l'instant présent : la passe 1 l'accepte. Ramenée à deux minutes pendant
+    l'attente, elle finit deux minutes avant, et la passe 2 doit refuser plutôt
+    que d'écrire une course achevée avant d'être confirmée.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes,
+        DEPLACEMENT_TELEPHONE,
+        karim,
+        MAINTENANT + timedelta(hours=3),
+        duree_min=10,
+    )
+    cible = MAINTENANT - timedelta(minutes=4)
+    # Vérifié avant l'acte, et non après : si le montage est faux, c'est lui que
+    # le rapport doit désigner, pas l'absence du refus qu'il ne provoquait pas.
+    assert cible + timedelta(minutes=10) > MAINTENANT, "la passe 1 doit accepter"
+    assert cible + timedelta(minutes=2) <= MAINTENANT, "la passe 2 doit refuser"
+    assert cible > MAINTENANT - RETARD_TOLERE, (
+        "le départ doit tenir dans le retard toléré, sinon c'est l'autre borne "
+        "qui refuse dès la passe 1 et ce test ne prouve rien"
+    )
+    rangs: dict[Any, int] = {}
+
+    def fabrique_avec_raccourcissement() -> Any:
+        tache = asyncio.current_task()
+        rangs[tache] = rangs.get(tache, 0) + 1
+        session = sessions_independantes()
+        if rangs[tache] < 2:
+            return session
+
+        @asynccontextmanager
+        async def apres_raccourcissement() -> AsyncIterator[AsyncSession]:
+            async with sessions_independantes() as intruse:
+                course = await intruse.get(Course, course_id)
+                assert course is not None
+                course.duree_trajet_s = 120
+                await intruse.commit()
+            async with session as ouverte:
+                yield ouverte
+
+        return apres_raccourcissement()
+
+    with pytest.raises(HeurePasseeError):
+        await deplacer(
+            fabrique_avec_raccourcissement,
+            course_id,
+            cible,
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    course = await relire(sessions_independantes, course_id)
+    assert course.debut == MAINTENANT + timedelta(hours=3)
+
+
+@respx.mock
+async def test_une_heure_impossible_est_refusee_sans_prendre_le_verrou(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ce que la passe 1 apporte, et que le résultat seul ne montre pas.
+
+    Les bornes sont contrôlées dans les deux passes. La seconde est celle qui
+    tranche — `test_une_duree_raccourcie_entre_les_passes_fait_refuser_le_creneau`
+    l'établit —, et la retirer changerait une réponse. La première ne change
+    aucune réponse : elle évite de prendre le verrou d'écriture pour un refus
+    qu'on savait déjà rendre, pendant qu'un autre appel attend son tour.
+
+    C'est là-dessus que ce test porte, faute de quoi la garde de la passe 1
+    survivrait à sa propre suppression : `transaction_ecriture` est remplacée par
+    une sentinelle, et c'est le refus métier qui doit sortir, pas elle.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+
+    @asynccontextmanager
+    async def verrou_interdit(_session: AsyncSession) -> AsyncIterator[None]:
+        raise AssertionError("le verrou a été pris pour un refus déjà acquis")
+        yield  # pragma: no cover — jamais atteint, exigé par le décorateur
+
+    monkeypatch.setattr("taxi.operations.transaction_ecriture", verrou_interdit)
+
+    with pytest.raises(HeurePasseeError):
+        await deplacer_vers(
+            sessions_independantes, course_id, MAINTENANT - timedelta(days=1)
+        )
+
+
+@respx.mock
+async def test_un_decalage_qui_mord_sur_la_precedente_est_refuse(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """L'autre branche de la règle, que la story ne cite pas mais qui existe.
+
+    Le client n'appelle pas seulement pour retarder sa course : il l'avance
+    aussi, et elle vient alors buter sur celle d'avant. Karim finit sa course de
+    13 h à 13 h 10 ; dix minutes de route et cinq de marge le mettent sur place à
+    13 h 25. Avancer la course à 13 h 20 lui prend cinq minutes qu'il n'a pas.
+
+    Sans ce test, seule la branche « course suivante » était exercée sur le
+    chemin de `deplacer`, et le message de l'autre n'avait jamais été lu.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    precedente = await poser_course(
+        sessions_independantes, "+33600000002", karim, a(13)
+    )
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(18)
+    )
+
+    with pytest.raises(ConflitCreneauError) as refus:
+        await deplacer_vers(sessions_independantes, course_id, a(13, 20))
+
+    message = str(refus.value)
+    assert "Karim" in message, message
+    # 13 h 10 UTC et 13 h 25 UTC, dites à l'heure de la compagnie.
+    assert "15 h 10" in message, message
+    assert "15 h 25" in message, message
+    assert "5 minutes" in message, message
+    assert refus.value.course_id == precedente
+    assert refus.value.manque == timedelta(minutes=5)
+
+    assert (await relire(sessions_independantes, course_id)).debut == a(18)
+
+
+@respx.mock
+async def test_deplacer_vers_l_heure_qu_elle_a_deja_est_accepte(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le client répète l'heure qu'il a déjà : c'est un accord, pas un conflit.
+
+    Le cas se produira — l'agent vocal reformule, le client confirme en donnant
+    l'heure de sa course. Répondre « Karim conduit déjà un client » serait le
+    refus le plus absurde du système, la course en cause étant la sienne.
+    C'est `course_ignoree` qui l'évite ; l'index unique, lui, ne se déclenche pas,
+    la ligne n'étant pas réécrite.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+
+    deplacement = await deplacer_vers(sessions_independantes, course_id, a(14))
+
+    assert deplacement.debut == a(14)
+    assert deplacement.ancien_debut == a(14)
+    assert (await relire(sessions_independantes, course_id)).debut == a(14)
