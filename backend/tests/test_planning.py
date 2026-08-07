@@ -16,8 +16,8 @@ from taxi.planning import (
     ChauffeurIndisponibleError,
     ConflitCreneauError,
     Creneau,
-    _heure_parlee,
     _minutes_parlees,
+    heure_parlee,
     verifier_creneau,
 )
 from taxi.trajets import DUREE_MAX_S, Point, ServiceTrajetsIndisponibleError
@@ -380,7 +380,7 @@ def test_chaque_heure_se_dit_en_francais_correct(
     paris = ZoneInfo("Europe/Paris")
     local = datetime(2026, 6, 3, heure_locale, minute, tzinfo=paris)
 
-    assert _heure_parlee(local.astimezone(UTC), paris) == attendu
+    assert heure_parlee(local.astimezone(UTC), paris) == attendu
 
 
 @respx.mock
@@ -803,8 +803,8 @@ def test_l_heure_se_dit_juste_en_hiver_comme_en_ete() -> None:
     ete = datetime(2026, 6, 3, 13, tzinfo=UTC)
     hiver = datetime(2026, 1, 14, 13, tzinfo=UTC)
 
-    assert _heure_parlee(ete, paris) == "15 heures"
-    assert _heure_parlee(hiver, paris) == "14 heures"
+    assert heure_parlee(ete, paris) == "15 heures"
+    assert heure_parlee(hiver, paris) == "14 heures"
 
 
 @respx.mock

@@ -219,8 +219,8 @@ async def verifier_creneau(
         if course.debut < creneau.fin and creneau.debut < course.fin:
             raise ConflitCreneauError(
                 f"{chauffeur.nom} conduit déjà un client "
-                f"de {_heure_parlee(course.debut, fuseau)} "
-                f"à {_heure_parlee(course.fin, fuseau)}.",
+                f"de {heure_parlee(course.debut, fuseau)} "
+                f"à {heure_parlee(course.fin, fuseau)}.",
                 course_id=course.id,
                 manque=None,
             )
@@ -247,8 +247,8 @@ async def verifier_creneau(
             manque = disponible_a - creneau.debut
             raise ConflitCreneauError(
                 f"{chauffeur.nom} termine une course "
-                f"à {_heure_parlee(precedente.fin, fuseau)} et ne peut pas être "
-                f"sur place avant {_heure_parlee(disponible_a, fuseau)} : "
+                f"à {heure_parlee(precedente.fin, fuseau)} et ne peut pas être "
+                f"sur place avant {heure_parlee(disponible_a, fuseau)} : "
                 f"il lui manque {_minutes_parlees(manque)}.",
                 course_id=precedente.id,
                 manque=manque,
@@ -271,7 +271,7 @@ async def verifier_creneau(
             manque = pret_a - suivante.debut
             raise ConflitCreneauError(
                 f"{chauffeur.nom} doit prendre en charge un autre client "
-                f"à {_heure_parlee(suivante.debut, fuseau)}, "
+                f"à {heure_parlee(suivante.debut, fuseau)}, "
                 f"il lui manque {_minutes_parlees(manque)}.",
                 course_id=suivante.id,
                 manque=manque,
@@ -321,7 +321,7 @@ def _destination(course: Course) -> Point:
     )
 
 
-def _heure_parlee(instant: datetime, fuseau: ZoneInfo) -> str:
+def heure_parlee(instant: datetime, fuseau: ZoneInfo) -> str:
     """Heure locale telle qu'on la dit — c'est la frontière, les instants sont en UTC.
 
     « 15 heures » et non « 15 h 00 » : la phrase est lue à voix haute, et un

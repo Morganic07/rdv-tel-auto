@@ -40,7 +40,7 @@ avant que le précédent soit entièrement coché.
 
 `backend/src/taxi/operations.py`
 
-- [ ] **2.1 `chercher_disponibilite`**
+- [x] **2.1 `chercher_disponibilite`**
       Rend les créneaux possibles avec le chauffeur pressenti, ou une liste vide
       motivée ; refuse une demande au-delà de l'horizon J+7.
 - [ ] **2.2 `reserver`**
