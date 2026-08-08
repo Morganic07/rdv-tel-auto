@@ -26,12 +26,14 @@ from taxi.models import (
 from taxi.operations import (
     FENETRE_RECHERCHE,
     MESSAGE_AUCUN_CHAUFFEUR,
+    MESSAGE_CHAUFFEUR_INCONNU,
     MESSAGE_COURSE_ANNULEE,
     MESSAGE_COURSE_INTROUVABLE,
     MESSAGE_COURSE_TERMINEE_ANNULATION,
     MESSAGE_COURSE_TERMINEE_DEPLACEMENT,
     MESSAGE_CRENEAU_PRIS,
     MESSAGE_MEME_ENDROIT,
+    MESSAGE_PROPOSITION_INCOHERENTE,
     MESSAGE_TRAJET_INCALCULABLE,
     MESSAGE_TROP_DE_DEMANDES,
     PAS_PROPOSITION,
@@ -48,6 +50,7 @@ from taxi.operations import (
     HorizonDepasseError,
     OperationError,
     Proposition,
+    PropositionInvalideError,
     RejeuPerimeError,
     Reservation,
     TropDeDemandesError,
@@ -1056,12 +1059,17 @@ async def test_la_duree_est_tronquee_a_la_seconde_avant_verification(
     Vérifier une durée et en écrire une autre laisserait la course en base
     différer de celle qui a été jugée tenable. La troncature se fait donc en
     amont, et la confirmation annonce la durée réellement stockée.
+
+    La durée mesurée est celle d'OSRM, pas celle de la proposition — depuis le
+    lot 3, `reserver` mesure la sienne et ignore le champ reçu. Le test le dit en
+    donnant à la proposition une durée qui n'a rien à voir : c'est la seconde
+    fractionnaire du service qui doit se retrouver tronquée en base.
     """
-    osrm(600.0)
+    osrm(150.3)
     karim = (await poser_la_flotte(sessions_independantes))[0]
     proposition = Proposition(
         debut=a(14),
-        duree=timedelta(seconds=150, microseconds=300_000),
+        duree=timedelta(hours=3),
         chauffeur_id=karim,
         chauffeur_nom="Karim",
     )
@@ -1118,13 +1126,63 @@ async def test_un_appelant_sans_identite_est_une_faute_de_programmation(
     assert await compter(sessions_independantes, Course) == 0
 
 
+@respx.mock
+async def test_un_debut_de_proposition_naif_est_refuse_avant_tout_appel(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le refus tombe avant OSRM, et c'est le seul point que ce test établit.
+
+    `Creneau` refuse déjà l'instant naïf, mais il ne se construit plus qu'après
+    la mesure de durée : sans la garde explicite de `reserver`, un appel réseau
+    partirait sur une demande qu'on sait déjà mauvaise. Un test qui se
+    contenterait d'attendre `ValueError` passerait dans les deux cas — c'est le
+    compteur d'appels qui discrimine.
+    """
+    route = osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    with pytest.raises(ValueError, match="naïf"):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            Proposition(
+                debut=datetime(2026, 6, 3, 14, 0),
+                duree=timedelta(minutes=10),
+                chauffeur_id=karim,
+                chauffeur_nom="Karim",
+            ),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert route.call_count == 0
+
+
+@respx.mock
 async def test_une_proposition_qui_nomme_un_chauffeur_inconnu_est_refusee(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:
-    """La proposition vient de ce module : un identifiant faux est un bug."""
-    await poser_la_flotte(sessions_independantes)
+    """Un refus rédigé, et non plus une `ValueError`.
 
-    with pytest.raises(ValueError, match="chauffeur"):
+    Le test attendait `ValueError` tant que `chercher_disponibilite` était le
+    seul producteur de `Proposition` : l'identifiant venait de ce module, donc un
+    identifiant faux était un bug. Le lot 3 a périmé ce raisonnement, comme la
+    docstring de `_chauffeur` l'annonçait — l'API reconstruit la proposition
+    depuis du JSON, et le `chauffeur_id` devient une donnée d'appelant. Un 500
+    annoncerait une panne là où le planning va très bien.
+
+    OSRM est simulé bien qu'aucun créneau ne soit vérifié : la durée se mesure
+    avant la lecture du chauffeur, parce qu'elle est le seul endroit où
+    `_verifier_bornes` peut juger la fin d'une course. Sans ce simulacre, le test
+    échouerait sur un appel réseau et non sur le refus qu'il décrit.
+    """
+    await poser_la_flotte(sessions_independantes)
+    osrm(600.0)
+
+    with pytest.raises(PropositionInvalideError, match=MESSAGE_CHAUFFEUR_INCONNU):
         await reserver(
             sessions_independantes,
             "+33600000001",
@@ -1135,6 +1193,37 @@ async def test_une_proposition_qui_nomme_un_chauffeur_inconnu_est_refusee(
             settings=reglages(),
             instant_reference=MAINTENANT,
         )
+
+
+@respx.mock
+async def test_une_proposition_dont_le_nom_contredit_l_identifiant_est_refusee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le nom n'est pas décoratif : il doit désigner le même chauffeur que l'id.
+
+    Le chauffeur est celui que l'agent vient d'annoncer au client. Sans cette
+    confrontation, une proposition recopiée d'une autre recherche posait la
+    course chez Sonia après « ce sera Karim » — et la réponse, qui rend le nom
+    lu en base, le disait sans que personne n'ait de quoi s'en apercevoir avant
+    l'arrivée du taxi.
+    """
+    osrm(600.0)
+    identifiants = await poser_la_flotte(sessions_independantes)
+    sonia = identifiants[1]
+
+    with pytest.raises(PropositionInvalideError, match=MESSAGE_PROPOSITION_INCOHERENTE):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), sonia, "Karim"),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert await compter(sessions_independantes, Course) == 0
 
 
 def test_la_fin_d_une_reservation_est_son_debut_plus_sa_duree() -> None:

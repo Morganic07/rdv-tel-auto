@@ -1,0 +1,710 @@
+"""Exposition REST des cinq opérations métier.
+
+Ce module ne décide rien. Il traduit une requête HTTP en appel d'`operations`,
+et rend le résultat en JSON. Toute règle qui apparaîtrait ici serait à écrire une
+seconde fois dans `mcp_server.py` au lot 5 — ce que les conventions du projet
+nomment un bug de conception.
+
+**Ce qu'il porte en propre**, et qui n'est pas une règle de planning :
+
+- *la frontière des heures*. Les instants circulent en UTC partout ailleurs ;
+  ici on lit et on dit une heure. Une heure reçue sans fuseau est lue dans celui
+  de la compagnie, une heure rendue y est convertie, offset compris. Sans cette
+  lecture, « 16 h » envoyé par l'agent serait compris comme 16 h UTC, soit
+  18 h à Paris en été — deux heures de décalage que rien dans la réponse ne
+  trahirait, puisqu'elle redirait « 16 heures » ;
+- *la traduction des adresses*. Les opérations prennent des `Point` et des
+  `Adresse` résolus ; l'agent vocal, lui, ne dispose que du libellé dicté. La BAN
+  est donc consultée ici. Elle l'est aussi à la réservation, sur le libellé que
+  le client a confirmé : aucune coordonnée ne traverse le réseau, donc aucun
+  appelant ne peut poser une course ailleurs qu'à l'adresse qu'il nomme ;
+- *le classement des échecs*. `DicibleError` se relaie tel quel, le reste devient
+  un 500 dont le corps ne dit rien de la panne. C'est la propriété que
+  `erreurs.py` existe pour offrir, et la raison pour laquelle cette façade
+  n'énumère qu'une seule classe d'exception — voir plus bas.
+
+**Un seul code pour tous les refus dicibles : 409.** Répartir 404, 409 et 422
+entre eux redonnerait à la façade la taxonomie que `erreurs.py` a refusé de
+créer — dicible est une propriété, pas une famille. L'agent n'a besoin que de
+distinguer « une phrase à lire au client » d'« une panne », et la frontière
+4xx/5xx le dit déjà. Le message porte tout le reste.
+
+**L'exception à cette règle est `CleReutiliseeError`, et elle est nommée ici.**
+C'est la seule classe indicible du dépôt qui décrive une faute de l'appelant et
+non une panne du backend : une clé d'idempotence qui désigne deux demandes
+différentes. Son classement en indicible reste juste — le refus doit remonter à
+l'agent, qui a un bug, et non au client. Mais la laisser tomber dans le 500
+générique ferait dire « je ne parviens pas à joindre le planning » alors que le
+planning va parfaitement bien, c'est-à-dire inventer une cause. Elle est donc
+rendue en 422, comme les autres demandes mal formées.
+"""
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+
+import httpx
+from fastapi import Depends, FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import AfterValidator, BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from taxi import operations
+from taxi.adresses import Adresse, rechercher_adresse
+from taxi.config import Settings, get_settings
+from taxi.db import creer_sessionmaker, get_engine
+from taxi.erreurs import DicibleError
+from taxi.operations import (
+    Annulation,
+    CleReutiliseeError,
+    CourseTrouvee,
+    Deplacement,
+    Disponibilites,
+    Proposition,
+    Reservation,
+)
+from taxi.trajets import Point
+
+_journal = logging.getLogger(__name__)
+
+# Ce que l'appelant lit quand le backend est en panne. Volontairement muet sur la
+# cause : la trace part au journal, à l'exploitant, et jamais dans la réponse.
+# L'agent vocal n'a rien à en dire au client sinon qu'il ne peut pas répondre —
+# et surtout rien à inventer, conformément à la règle « aucun repli qui invente
+# une réponse ».
+MESSAGE_PANNE = (
+    "Je ne parviens pas à joindre le planning pour le moment, je ne peux pas "
+    "traiter votre demande."
+)
+
+# Une requête mal formée est un défaut de l'appelant, pas du client : le détail
+# des champs fautifs part au journal, où le développeur de l'agent le lira.
+MESSAGE_DEMANDE_ILLISIBLE = "Je n'ai pas compris la demande."
+
+# Une clé d'idempotence rejouée sur une autre demande. Rien n'a été écrit, et le
+# résultat mémorisé n'est surtout pas rendu : il décrirait la demande précédente.
+MESSAGE_CLE_REEMPLOYEE = (
+    "Je n'ai pas réussi à enregistrer cette demande, pouvez-vous me la répéter ?"
+)
+
+# Ce que la façade met dans `Proposition.duree`, que `reserver` n'ouvre jamais :
+# il mesure la sienne, après son contrôle de rejeu. Une valeur nommée plutôt
+# qu'un zéro discret — `Proposition` accepterait l'un comme l'autre, et le jour
+# où `reserver` relira ce champ, c'est ce nom qui dira que la valeur est fausse.
+DUREE_IGNOREE = timedelta(seconds=1)
+
+# Un refus dicible n'est pas une panne : la requête était recevable, c'est l'état
+# du planning qui la refuse. 409 est le seul code qui dise cela sans prétendre
+# nommer laquelle des situations s'est produite.
+REFUS_DICIBLE = status.HTTP_409_CONFLICT
+DEMANDE_ILLISIBLE = status.HTTP_422_UNPROCESSABLE_CONTENT
+PANNE = status.HTTP_500_INTERNAL_SERVER_ERROR
+
+
+def _nettoyer(valeur: str) -> str:
+    """Retire les espaces de bord et refuse ce qui n'est plus rien.
+
+    Les opérations lèvent une `ValueError` sur un téléphone, un prénom ou une clé
+    d'idempotence vides — indicible, donc 500. Une longueur minimale seule
+    laisserait passer `" "`, qui n'est vide qu'après `strip`. La validation
+    nettoie donc avant de juger, et c'est la valeur nettoyée qui part vers
+    `operations` : `"appel-42 "` et `"appel-42"` doivent être une seule clé
+    d'idempotence, pas deux.
+    """
+    nettoyee = valeur.strip()
+    if not nettoyee:
+        raise ValueError("valeur vide")
+    return nettoyee
+
+
+# Les bornes hautes reprennent celles des colonnes. SQLite ne fait rien respecter
+# d'un `String(20)` : sans elles, un téléphone de mille caractères s'écrirait tel
+# quel et rendrait la ligne irretrouvable pour tous les autres appels.
+Telephone = Annotated[str, Field(max_length=20), AfterValidator(_nettoyer)]
+Prenom = Annotated[str, Field(max_length=80), AfterValidator(_nettoyer)]
+Libelle = Annotated[str, Field(max_length=300), AfterValidator(_nettoyer)]
+NomChauffeur = Annotated[str, Field(max_length=80), AfterValidator(_nettoyer)]
+CleIdempotence = Annotated[str, Field(max_length=80), AfterValidator(_nettoyer)]
+
+
+class Refus(BaseModel):
+    """Le corps de toute réponse d'échec, quel que soit le code.
+
+    Un seul champ, toujours le même nom : l'agent lit `message` sans avoir à
+    savoir laquelle des cinq opérations a échoué ni à quel titre.
+    """
+
+    message: str
+
+
+class AdresseNormalisee(BaseModel):
+    """Ce que la BAN a compris, tel que l'agent le relit au client.
+
+    Sans les coordonnées : l'agent n'en fait rien, et aucune route n'en accepte
+    en retour — c'est le libellé qui revient à la réservation. Les publier
+    n'ajouterait qu'une donnée à recopier de travers.
+
+    `douteuse` est le champ qui compte pour l'agent : sous le score minimum, la
+    story 4.3 lui demande de réclamer le code postal plutôt que de faire répéter
+    la même phrase.
+    """
+
+    libelle: str
+    code_postal: str
+    ville: str
+    score: float
+    douteuse: bool
+
+    @classmethod
+    def depuis(cls, adresse: Adresse) -> "AdresseNormalisee":
+        return cls(
+            libelle=adresse.libelle,
+            code_postal=adresse.code_postal,
+            ville=adresse.ville,
+            score=adresse.score,
+            douteuse=adresse.douteuse,
+        )
+
+
+class CreneauPropose(BaseModel):
+    """Un créneau tenable, et le chauffeur qui le tiendrait.
+
+    C'est cet objet que l'agent recopie tel quel dans `creneau` pour réserver :
+    la proposition ne survit pas autrement à l'aller-retour réseau, le backend ne
+    gardant aucun état entre deux appels.
+    """
+
+    debut: datetime
+    fin: datetime
+    duree_s: int
+    chauffeur_id: int
+    chauffeur_nom: str
+
+    @classmethod
+    def depuis(cls, proposition: Proposition, reglages: Settings) -> "CreneauPropose":
+        debut, fin, duree_s = _intervalle_dit(
+            proposition.debut, proposition.duree, reglages
+        )
+        return cls(
+            debut=debut,
+            fin=fin,
+            duree_s=duree_s,
+            chauffeur_id=proposition.chauffeur_id,
+            chauffeur_nom=proposition.chauffeur_nom,
+        )
+
+
+class DemandeDisponibilite(BaseModel):
+    depart: Libelle
+    destination: Libelle
+    heure_souhaitee: datetime
+
+
+class DisponibilitesRendues(BaseModel):
+    """Les créneaux trouvés, ou le motif qui explique qu'il n'y en ait aucun.
+
+    Les deux adresses normalisées sont rendues avec : c'est à cet appel que
+    l'agent les relit au client pour confirmation, et la story 4.3 en fait la
+    condition de tout le reste de la conversation.
+    """
+
+    depart: AdresseNormalisee
+    destination: AdresseNormalisee
+    propositions: list[CreneauPropose]
+    motif: str | None
+
+
+class CreneauRetenu(BaseModel):
+    """La proposition que le client a acceptée, recopiée depuis la recherche.
+
+    **Pas de `duree_s` ici, et c'est délibéré.** La durée est ce qui décide de
+    l'occupation du chauffeur, donc de la règle de conflit : reprise de
+    l'appelant, un « 60 » recopié à la place de « 600 » ferait écrire une course
+    réputée finie à 16 h 01 alors que le chauffeur roule jusqu'à 16 h 10, et le
+    créneau suivant serait accordé sans que rien ne le trahisse — le
+    chevauchement même que la transaction en écriture immédiate et l'index unique
+    existent pour empêcher. Elle est donc recalculée par OSRM à la réservation,
+    au coût du cache de `trajets.py`, chaud depuis la recherche. Un `duree_s`
+    envoyé quand même est ignoré, ce qui laisse l'agent recopier la proposition
+    entière sans y penser.
+
+    La borne sur `chauffeur_id` évite un aller-retour en base sur une valeur qui
+    ne peut désigner personne.
+    """
+
+    debut: datetime
+    chauffeur_id: Annotated[int, Field(ge=1)]
+    chauffeur_nom: NomChauffeur
+
+
+class DemandeReservation(BaseModel):
+    telephone: Telephone
+    prenom: Prenom
+    depart: Libelle
+    destination: Libelle
+    creneau: CreneauRetenu
+    cle_idempotence: CleIdempotence | None = None
+
+
+class CourseReservee(BaseModel):
+    course_id: int
+    debut: datetime
+    fin: datetime
+    duree_s: int
+    chauffeur_id: int
+    chauffeur_nom: str
+
+
+class DemandeRecherche(BaseModel):
+    telephone: Telephone
+
+
+class CourseAVenir(BaseModel):
+    course_id: int
+    debut: datetime
+    fin: datetime
+    duree_s: int
+    depart: str
+    destination: str
+    chauffeur_nom: str
+
+    @classmethod
+    def depuis(cls, course: CourseTrouvee, reglages: Settings) -> "CourseAVenir":
+        debut, fin, duree_s = _intervalle_dit(course.debut, course.duree, reglages)
+        return cls(
+            course_id=course.course_id,
+            debut=debut,
+            fin=fin,
+            duree_s=duree_s,
+            depart=course.depart,
+            destination=course.destination,
+            chauffeur_nom=course.chauffeur_nom,
+        )
+
+
+class CoursesTrouvees(BaseModel):
+    courses: list[CourseAVenir]
+
+
+class DemandeDeplacement(BaseModel):
+    nouvelle_heure: datetime
+    cle_idempotence: CleIdempotence | None = None
+
+
+class CourseDeplacee(BaseModel):
+    """Porte les deux débuts, parce que la phrase de confirmation les oppose.
+
+    « Votre course de 16 heures est bien décalée à 17 heures » : `ancien_debut`
+    est relu sous le verrou, et c'est lui qui dit d'où la course part vraiment —
+    l'agent ne peut pas le reprendre de sa propre mémoire de la conversation.
+    """
+
+    course_id: int
+    ancien_debut: datetime
+    debut: datetime
+    fin: datetime
+    duree_s: int
+    chauffeur_id: int
+    chauffeur_nom: str
+
+
+class DemandeAnnulation(BaseModel):
+    cle_idempotence: CleIdempotence | None = None
+
+
+class CourseAnnulee(BaseModel):
+    """`deja_annulee` distingue la première demande de la seconde.
+
+    Les deux réussissent, mais le client qui rappelle après une ligne coupée doit
+    entendre que son annulation d'il y a cinq minutes avait bien abouti, pas
+    qu'on vient de l'enregistrer.
+    """
+
+    course_id: int
+    debut: datetime
+    fin: datetime
+    duree_s: int
+    chauffeur_id: int
+    chauffeur_nom: str
+    deja_annulee: bool
+
+
+def _en_utc(instant: datetime, reglages: Settings) -> datetime:
+    """Lit une heure venue de l'extérieur et la ramène en UTC.
+
+    Un instant sans fuseau est lu dans celui de la compagnie : c'est la seule
+    lecture qui corresponde à ce qu'un client dit au téléphone, et un agent vocal
+    n'a aucune raison de porter un offset. Un instant qui en porte un est
+    respecté tel quel.
+    """
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=reglages.fuseau_compagnie)
+    return instant.astimezone(UTC)
+
+
+def _a_dire(instant: datetime, reglages: Settings) -> datetime:
+    """Convertit un instant UTC dans le fuseau de la compagnie.
+
+    L'offset reste dans la chaîne ISO 8601 : il n'y a donc pas d'ambiguïté au
+    changement d'heure, et l'agent lit l'heure locale sans avoir à la calculer.
+    """
+    return instant.astimezone(reglages.fuseau_compagnie)
+
+
+def _secondes(duree: timedelta) -> int:
+    return int(duree.total_seconds())
+
+
+def _intervalle_dit(
+    debut: datetime, duree: timedelta, reglages: Settings
+) -> tuple[datetime, datetime, int]:
+    """Début, fin et durée en secondes, et les trois s'accordent.
+
+    La fin se recalcule sur la durée **tronquée**, jamais sur celle qu'on a
+    reçue. OSRM rend des fractions de seconde — mesuré sur le service public :
+    150,3 s pour un trajet parisien —, et rendre `duree_s: 150` avec une fin à
+    `14:02:30.300000` fait une réponse qui se contredit. L'agent qui calcule
+    l'heure d'arrivée depuis la durée et celui qui lit la fin n'annoncent alors
+    pas la même chose au client, et les microsecondes n'ont rien à faire dans
+    une heure qu'on lit à voix haute.
+
+    Les cinq réponses passent par ici, bien que seule la recherche expose
+    aujourd'hui une durée brute d'OSRM : les quatre autres la tirent d'une
+    colonne entière, et se fier à cette propriété serait tenir la cohérence d'une
+    réponse pour acquise d'un invariant écrit ailleurs. C'est ainsi que le défaut
+    est né.
+    """
+    secondes = _secondes(duree)
+    return (
+        _a_dire(debut, reglages),
+        _a_dire(debut + timedelta(seconds=secondes), reglages),
+        secondes,
+    )
+
+
+def _reglages(request: Request) -> Settings:
+    valeur: Settings = request.app.state.reglages
+    return valeur
+
+
+def _fabrique(request: Request) -> async_sessionmaker[AsyncSession]:
+    valeur: async_sessionmaker[AsyncSession] = request.app.state.fabrique
+    return valeur
+
+
+def _client_http(request: Request) -> httpx.AsyncClient:
+    valeur: httpx.AsyncClient = request.app.state.client_http
+    return valeur
+
+
+Reglages = Annotated[Settings, Depends(_reglages)]
+Sessions = Annotated[async_sessionmaker[AsyncSession], Depends(_fabrique)]
+ClientHttp = Annotated[httpx.AsyncClient, Depends(_client_http)]
+
+REPONSES_REFUS: dict[int | str, dict[str, object]] = {
+    REFUS_DICIBLE: {"model": Refus, "description": "Refus à lire au client"},
+    DEMANDE_ILLISIBLE: {"model": Refus, "description": "Demande illisible"},
+    PANNE: {"model": Refus, "description": "Panne du backend"},
+}
+
+
+async def _sur_refus_dicible(request: Request, exc: Exception) -> JSONResponse:
+    """Relaie la phrase telle quelle : elle a été rédigée pour être prononcée."""
+    _journal.info("Refus sur %s : %s", request.url.path, exc)
+    return JSONResponse(
+        status_code=REFUS_DICIBLE, content=Refus(message=str(exc)).model_dump()
+    )
+
+
+async def _sur_demande_illisible(request: Request, exc: Exception) -> JSONResponse:
+    """Le détail des champs fautifs part au journal, pas dans la réponse.
+
+    Le rapport de pydantic cite les valeurs reçues — un téléphone, un prénom.
+    Les renvoyer les ferait ressortir par une route qui vient de les refuser.
+    """
+    _journal.warning("Demande illisible sur %s : %s", request.url.path, exc)
+    return JSONResponse(
+        status_code=DEMANDE_ILLISIBLE,
+        content=Refus(message=MESSAGE_DEMANDE_ILLISIBLE).model_dump(),
+    )
+
+
+async def _sur_cle_reemployee(request: Request, exc: Exception) -> JSONResponse:
+    """Une clé qui désigne deux demandes : l'appelant a un bug, pas le planning.
+
+    Indicible et pourtant pas une panne — le seul cas du dépôt. La laisser tomber
+    dans le 500 générique ferait annoncer un backend injoignable alors que rien
+    n'est en panne, et le détail, qui cite la clé et l'opération, n'a rien à faire
+    dans une réponse.
+    """
+    _journal.warning("Clé d'idempotence réemployée sur %s : %s", request.url.path, exc)
+    return JSONResponse(
+        status_code=DEMANDE_ILLISIBLE,
+        content=Refus(message=MESSAGE_CLE_REEMPLOYEE).model_dump(),
+    )
+
+
+async def _sur_erreur_http(request: Request, exc: Exception) -> JSONResponse:
+    """Uniformise ce que Starlette rend de lui-même : 404, 405, corps mal formé.
+
+    Sans lui, une URL ou une méthode fautive rend `{"detail": "Not Found"}` —
+    anglais, et sous un autre nom de champ que toutes les autres réponses
+    d'échec. L'agent lit `message`, et il doit le lire quel que soit le code :
+    c'est ce que la classe `Refus` promet.
+
+    Le code, lui, est conservé : il n'apprend rien au client mais tout au
+    développeur de l'agent, qui saura si l'URL ou la méthode est en cause.
+    """
+    code = getattr(exc, "status_code", PANNE)
+    _journal.warning("Requête hors contrat sur %s : %s", request.url.path, exc)
+    return JSONResponse(
+        status_code=code, content=Refus(message=MESSAGE_DEMANDE_ILLISIBLE).model_dump()
+    )
+
+
+async def _sur_panne(request: Request, exc: Exception) -> JSONResponse:
+    """Journalise la trace et rend une phrase qui n'invente rien.
+
+    Tout ce qui n'est pas `DicibleError` passe ici : `ValueError`, erreur
+    SQLAlchemy, panne de déploiement. Aucune ne doit atteindre le téléphone —
+    c'est l'exploitant qu'elles concernent, et le journal qu'elles remplissent.
+    """
+    _journal.error("Échec non dicible sur %s", request.url.path, exc_info=exc)
+    return JSONResponse(
+        status_code=PANNE, content=Refus(message=MESSAGE_PANNE).model_dump()
+    )
+
+
+def creer_app(
+    *,
+    fabrique: async_sessionmaker[AsyncSession] | None = None,
+    settings: Settings | None = None,
+) -> FastAPI:
+    """Construit l'application, sans rien lire de l'environnement à l'import.
+
+    Les deux arguments existent pour les tests, qui fournissent leur base et
+    leurs réglages. À vide, tout est construit au démarrage — jamais ici : ce
+    module est importé par `test_erreurs.py`, qui parcourt le paquet sans
+    configuration, et `get_settings()` y échouerait faute de `BACKEND_TOKEN`. En
+    exploitation, la même règle fait déclarer la panne de configuration au
+    démarrage, là où le message de `ConfigurationError` est lisible.
+
+    Pas de client HTTP injectable : `respx` intercepte tous les clients `httpx`
+    du processus, donc les tests simulent la BAN et OSRM sans avoir à en fournir
+    un. Le paramètre a existé, personne ne l'a jamais passé, et il masquait celui
+    des routes.
+    """
+
+    @asynccontextmanager
+    async def cycle(app: FastAPI) -> AsyncIterator[None]:
+        app.state.reglages = settings or get_settings()
+        app.state.fabrique = fabrique or creer_sessionmaker(get_engine())
+        # Un client partagé par tout le processus : les connexions vers la BAN et
+        # OSRM restent ouvertes d'un appel à l'autre, là où un client par requête
+        # repaierait la poignée de main TLS pendant que le client patiente. Le
+        # délai de garde n'est pas posé ici : `adresses.py` et `trajets.py` le
+        # passent à chaque appel, chacun le sien.
+        async with httpx.AsyncClient() as propre:
+            app.state.client_http = propre
+            yield
+
+    app = FastAPI(
+        title="Backend courses",
+        summary="Les cinq opérations de planning que l'agent vocal appelle.",
+        version="0.1.0",
+        lifespan=cycle,
+    )
+    app.add_exception_handler(DicibleError, _sur_refus_dicible)
+    app.add_exception_handler(RequestValidationError, _sur_demande_illisible)
+    app.add_exception_handler(CleReutiliseeError, _sur_cle_reemployee)
+    app.add_exception_handler(StarletteHTTPException, _sur_erreur_http)
+    app.add_exception_handler(Exception, _sur_panne)
+
+    @app.post(
+        "/disponibilites",
+        response_model=DisponibilitesRendues,
+        responses=REPONSES_REFUS,
+        summary="Chercher les créneaux tenables autour d'une heure",
+    )
+    async def chercher(
+        demande: DemandeDisponibilite,
+        reglages: Reglages,
+        sessions: Sessions,
+        client_http: ClientHttp,
+    ) -> DisponibilitesRendues:
+        depart = await rechercher_adresse(
+            demande.depart, settings=reglages, client=client_http
+        )
+        destination = await rechercher_adresse(
+            demande.destination, settings=reglages, client=client_http
+        )
+        # La session ressort en transaction ouverte — `chercher_disponibilite` le
+        # dit. La refermer est le rôle du bloc, et il n'y a rien à commiter.
+        async with sessions() as session:
+            trouvees: Disponibilites = await operations.chercher_disponibilite(
+                session,
+                Point(latitude=depart.latitude, longitude=depart.longitude),
+                Point(latitude=destination.latitude, longitude=destination.longitude),
+                _en_utc(demande.heure_souhaitee, reglages),
+                settings=reglages,
+                client=client_http,
+            )
+        return DisponibilitesRendues(
+            depart=AdresseNormalisee.depuis(depart),
+            destination=AdresseNormalisee.depuis(destination),
+            propositions=[
+                CreneauPropose.depuis(proposition, reglages)
+                for proposition in trouvees.propositions
+            ],
+            motif=trouvees.motif,
+        )
+
+    @app.post(
+        "/courses",
+        response_model=CourseReservee,
+        status_code=status.HTTP_201_CREATED,
+        responses=REPONSES_REFUS,
+        summary="Poser la course d'un créneau proposé",
+    )
+    async def reserver(
+        demande: DemandeReservation,
+        reglages: Reglages,
+        sessions: Sessions,
+        client_http: ClientHttp,
+    ) -> CourseReservee:
+        # Les libellés sont ceux que le client vient de confirmer : la BAN rend
+        # sur eux l'adresse qu'elle a déjà rendue à la recherche. C'est un appel
+        # de plus, et c'est le prix de ne jamais accepter de coordonnées d'un
+        # appelant — une course posée à côté de l'adresse annoncée ne se verrait
+        # ni dans la réponse, ni dans le planning.
+        depart = await rechercher_adresse(
+            demande.depart, settings=reglages, client=client_http
+        )
+        destination = await rechercher_adresse(
+            demande.destination, settings=reglages, client=client_http
+        )
+        reservation: Reservation = await operations.reserver(
+            sessions,
+            demande.telephone,
+            demande.prenom,
+            depart,
+            destination,
+            # `duree` est la seule valeur que la façade fabrique : `reserver`
+            # l'ignore et mesure la sienne, après son contrôle de rejeu. La
+            # `Proposition` l'exige parce qu'elle sert aussi de résultat à la
+            # recherche, où la durée est ce que l'agent annonce au client.
+            Proposition(
+                debut=_en_utc(demande.creneau.debut, reglages),
+                duree=DUREE_IGNOREE,
+                chauffeur_id=demande.creneau.chauffeur_id,
+                chauffeur_nom=demande.creneau.chauffeur_nom,
+            ),
+            settings=reglages,
+            client=client_http,
+            cle_idempotence=demande.cle_idempotence,
+        )
+        debut, fin, duree_s = _intervalle_dit(
+            reservation.debut, reservation.duree, reglages
+        )
+        return CourseReservee(
+            course_id=reservation.course_id,
+            debut=debut,
+            fin=fin,
+            duree_s=duree_s,
+            chauffeur_id=reservation.chauffeur_id,
+            chauffeur_nom=reservation.chauffeur_nom,
+        )
+
+    @app.post(
+        "/courses/recherche",
+        response_model=CoursesTrouvees,
+        responses=REPONSES_REFUS,
+        summary="Retrouver les courses à venir d'un numéro",
+    )
+    async def retrouver(
+        demande: DemandeRecherche,
+        reglages: Reglages,
+        sessions: Sessions,
+    ) -> CoursesTrouvees:
+        # Le numéro est dans le corps et non dans l'URL : une chaîne de requête
+        # se retrouve dans les journaux d'accès, chez les intermédiaires et dans
+        # l'historique, ce qu'un numéro de téléphone n'a pas à faire. La route
+        # est donc un POST bien qu'elle ne modifie rien.
+        async with sessions() as session:
+            courses: tuple[CourseTrouvee, ...] = await operations.retrouver_courses(
+                session, demande.telephone
+            )
+        return CoursesTrouvees(
+            courses=[CourseAVenir.depuis(course, reglages) for course in courses]
+        )
+
+    @app.post(
+        "/courses/{course_id}/deplacement",
+        response_model=CourseDeplacee,
+        responses=REPONSES_REFUS,
+        summary="Décaler une course déjà posée",
+    )
+    async def deplacer(
+        course_id: int,
+        demande: DemandeDeplacement,
+        reglages: Reglages,
+        sessions: Sessions,
+        client_http: ClientHttp,
+    ) -> CourseDeplacee:
+        deplacement: Deplacement = await operations.deplacer(
+            sessions,
+            course_id,
+            _en_utc(demande.nouvelle_heure, reglages),
+            settings=reglages,
+            client=client_http,
+            cle_idempotence=demande.cle_idempotence,
+        )
+        debut, fin, duree_s = _intervalle_dit(
+            deplacement.debut, deplacement.duree, reglages
+        )
+        return CourseDeplacee(
+            course_id=deplacement.course_id,
+            ancien_debut=_a_dire(deplacement.ancien_debut, reglages),
+            debut=debut,
+            fin=fin,
+            duree_s=duree_s,
+            chauffeur_id=deplacement.chauffeur_id,
+            chauffeur_nom=deplacement.chauffeur_nom,
+        )
+
+    @app.post(
+        "/courses/{course_id}/annulation",
+        response_model=CourseAnnulee,
+        responses=REPONSES_REFUS,
+        summary="Retirer une course du planning",
+    )
+    async def annuler(
+        course_id: int,
+        demande: DemandeAnnulation,
+        reglages: Reglages,
+        sessions: Sessions,
+    ) -> CourseAnnulee:
+        annulation: Annulation = await operations.annuler(
+            sessions, course_id, cle_idempotence=demande.cle_idempotence
+        )
+        debut, fin, duree_s = _intervalle_dit(
+            annulation.debut, annulation.duree, reglages
+        )
+        return CourseAnnulee(
+            course_id=annulation.course_id,
+            debut=debut,
+            fin=fin,
+            duree_s=duree_s,
+            chauffeur_id=annulation.chauffeur_id,
+            chauffeur_nom=annulation.chauffeur_nom,
+            deja_annulee=annulation.deja_annulee,
+        )
+
+    return app
+
+
+app = creer_app()

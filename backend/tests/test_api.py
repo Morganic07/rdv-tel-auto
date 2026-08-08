@@ -1,0 +1,1087 @@
+"""L'exposition REST des cinq opérations.
+
+Ce qui se vérifie ici n'est pas le planning — `test_operations.py` et
+`test_planning.py` s'en chargent — mais la traduction : un corps JSON devient un
+appel d'opération, un résultat devient un schéma déclaré, et un refus devient une
+phrase qu'un agent vocal peut lire au client.
+
+Les deux frontières que la façade porte en propre y ont chacune leurs tests :
+celle des heures, où un instant sans fuseau se lit dans celui de la compagnie, et
+celle des échecs, où `DicibleError` passe et tout le reste devient une panne
+muette.
+"""
+
+import asyncio
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+import pytest
+import respx
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from taxi import operations
+from taxi.api import (
+    MESSAGE_CLE_REEMPLOYEE,
+    MESSAGE_DEMANDE_ILLISIBLE,
+    MESSAGE_PANNE,
+    creer_app,
+)
+from taxi.config import Settings
+from taxi.models import Chauffeur, Course, StatutCourse
+from taxi.operations import (
+    MESSAGE_CHAUFFEUR_INCONNU,
+    MESSAGE_COURSE_INTROUVABLE,
+    MESSAGE_MEME_ENDROIT,
+    MESSAGE_PROPOSITION_INCOHERENTE,
+)
+from taxi.trajets import vider_cache
+
+BAN = "https://ban.test"
+RECHERCHE = f"{BAN}/search/"
+OSRM = "https://osrm.test"
+DEBUT_ROUTE = f"{OSRM}/route/v1/driving/"
+
+# L'hôte du client de test. Il ne sort jamais : `respx` le laisse passer vers le
+# transport ASGI, qui est l'application elle-même.
+HOTE_API = "backend.test"
+
+BASTILLE = "12 rue du faubourg saint antoine paris"
+GARE_DE_LYON = "place louis armand paris"
+
+# Toute recherche part d'un « maintenant » fixe : sans lui, l'horizon de
+# réservation glisse avec l'horloge de la machine et les tests deviennent datés.
+MAINTENANT = datetime(2026, 6, 2, 12, 0, tzinfo=UTC)
+
+
+def a(heure: int, minute: int = 0) -> datetime:
+    """Instant UTC du 3 juin 2026 — Paris est alors à UTC+2."""
+    return datetime(2026, 6, 3, heure, minute, tzinfo=UTC)
+
+
+def heure_locale(heure: int, minute: int = 0, seconde: int = 0) -> str:
+    """La même heure, telle que l'API la rend : locale, offset compris."""
+    return f"2026-06-03T{heure:02d}:{minute:02d}:{seconde:02d}+02:00"
+
+
+def reglages(**surcharges: object) -> Settings:
+    champs: dict[str, object] = {
+        "backend_token": "jeton-de-test",
+        "ban_base_url": BAN,
+        "osrm_base_url": OSRM,
+        "marge_repositionnement_min": 5,
+        "horizon_reservation_jours": 7,
+    }
+    champs.update(surcharges)
+    return Settings.charger(**champs)
+
+
+def correspondance(
+    *, label: str, longitude: float, latitude: float, score: float = 0.96
+) -> dict[str, Any]:
+    return {
+        "type": "Feature",
+        # La BAN suit GeoJSON : [longitude, latitude].
+        "geometry": {"type": "Point", "coordinates": [longitude, latitude]},
+        "properties": {
+            "label": label,
+            "score": score,
+            "postcode": "75012",
+            "city": "Paris",
+            "type": "housenumber",
+        },
+    }
+
+
+FAUBOURG = correspondance(
+    label="12 Rue du Faubourg Saint-Antoine 75012 Paris",
+    longitude=2.3757,
+    latitude=48.8517,
+)
+ARMAND = correspondance(
+    label="Place Louis Armand 75012 Paris", longitude=2.3743, latitude=48.8443
+)
+
+
+def _reponse_ban(requete: httpx.Request) -> httpx.Response:
+    """Deux adresses distinctes, choisies sur le libellé demandé.
+
+    Une réponse unique ferait tomber toutes les recherches sur
+    `MESSAGE_MEME_ENDROIT` : le départ et la destination seraient au même point.
+    """
+    demande = requete.url.params["q"].lower()
+    trouvee = ARMAND if "armand" in demande else FAUBOURG
+    return httpx.Response(
+        200, json={"type": "FeatureCollection", "features": [trouvee]}
+    )
+
+
+def simuler_services(duree_s: float = 600.0) -> respx.Route:
+    """BAN et OSRM simulés, et l'application laissée joignable.
+
+    `assert_all_mocked` reste actif : une URL sortante que ces routes ne couvrent
+    pas fait échouer le test au lieu de partir sur le réseau. L'hôte de l'API est
+    déclaré en `pass_through` parce que `respx` intercepte tous les clients
+    `httpx`, y compris celui qui parle au transport ASGI.
+
+    Rend la route OSRM, pour les tests qui comptent les appels. La redemander par
+    un second `respx.get` en poserait une nouvelle, vide, qui prendrait le pas
+    sur celle-ci : le test échouerait alors sur une réponse illisible au lieu du
+    compteur qu'il interroge.
+    """
+    respx.get(url__startswith=RECHERCHE).mock(side_effect=_reponse_ban)
+    itineraires = respx.get(url__startswith=DEBUT_ROUTE).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "code": "Ok",
+                "routes": [{"duration": duree_s, "distance": 2310.4, "legs": []}],
+                "waypoints": [{"distance": 36.0}, {"distance": 89.0}],
+            },
+        )
+    )
+    respx.route(host=HOTE_API).pass_through()
+    return itineraires
+
+
+@pytest.fixture(autouse=True)
+def horloge_figee(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fige le « maintenant » que les opérations lisent faute d'instant fourni.
+
+    L'API n'expose pas `instant_reference` : ce paramètre existe pour les tests
+    des opérations, et une route qui se laisserait dicter l'heure courante par
+    son appelant laisserait poser des courses dans le passé. C'est donc l'horloge
+    du module qui est remplacée, et non le contrat de l'API.
+    """
+    monkeypatch.setattr(operations, "maintenant", lambda: MAINTENANT)
+
+
+@pytest.fixture
+async def flotte(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> list[int]:
+    """Trois chauffeurs actifs, rendus par identifiant."""
+    async with sessions_independantes() as session:
+        chauffeurs = [Chauffeur(nom=nom) for nom in ("Karim", "Sonia", "Malik")]
+        session.add_all(chauffeurs)
+        await session.commit()
+        return [chauffeur.id for chauffeur in chauffeurs]
+
+
+@asynccontextmanager
+async def ouvrir_api(
+    fabrique: async_sessionmaker[AsyncSession],
+    *,
+    remonter_les_pannes: bool = True,
+    **surcharges: object,
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Une application prête à recevoir, avec son cycle de vie déroulé.
+
+    Le cycle de vie compte : c'est lui qui pose la fabrique, les réglages et le
+    client HTTP dans l'état de l'application. Le transport ASGI de `httpx` ne le
+    déroule pas de lui-même.
+
+    `remonter_les_pannes` reprend `raise_app_exceptions` : Starlette relaie
+    l'exception après avoir appelé le gestionnaire, ce qui empêche de lire la
+    réponse qu'il a produite.
+    """
+    app = creer_app(fabrique=fabrique, settings=reglages(**surcharges))
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(
+            app=app, raise_app_exceptions=remonter_les_pannes
+        )
+        async with httpx.AsyncClient(
+            transport=transport, base_url=f"http://{HOTE_API}"
+        ) as appelant:
+            yield appelant
+
+
+async def compter_courses(fabrique: async_sessionmaker[AsyncSession]) -> int:
+    async with fabrique() as session:
+        total = await session.scalar(select(func.count()).select_from(Course))
+    return int(total or 0)
+
+
+async def chercher_un_creneau(
+    appelant: httpx.AsyncClient, *, heure: str = "2026-06-03T16:00:00"
+) -> dict[str, Any]:
+    """Rend la première proposition, telle que l'agent la recevrait."""
+    trouve = await appelant.post(
+        "/disponibilites",
+        json={
+            "depart": BASTILLE,
+            "destination": GARE_DE_LYON,
+            "heure_souhaitee": heure,
+        },
+    )
+    assert trouve.status_code == 200, trouve.text
+    propositions = trouve.json()["propositions"]
+    assert propositions, trouve.text
+    premiere: dict[str, Any] = propositions[0]
+    return premiere
+
+
+async def reserver_le_creneau(
+    appelant: httpx.AsyncClient,
+    creneau: dict[str, Any],
+    *,
+    telephone: str = "+33600000001",
+    cle: str | None = None,
+) -> httpx.Response:
+    """Poste la réservation, la proposition étant recopiée telle quelle.
+
+    C'est le contrat de la façade — le backend ne garde aucun état entre deux
+    appels —, et la fabriquer à la main dans chaque test éprouverait un chemin
+    que personne n'emprunte. La réponse est rendue brute : les tests de refus en
+    ont besoin autant que ceux du cas nominal.
+    """
+    corps: dict[str, Any] = {
+        "telephone": telephone,
+        "prenom": "Léa",
+        "depart": BASTILLE,
+        "destination": GARE_DE_LYON,
+        "creneau": creneau,
+    }
+    if cle is not None:
+        corps["cle_idempotence"] = cle
+    return await appelant.post("/courses", json=corps)
+
+
+async def poser_une_course(
+    appelant: httpx.AsyncClient,
+    *,
+    heure: str = "2026-06-03T16:00:00",
+    telephone: str = "+33600000001",
+) -> dict[str, Any]:
+    """Enchaîne recherche puis réservation, comme l'agent le fera."""
+    creneau = await chercher_un_creneau(appelant, heure=heure)
+    pose = await reserver_le_creneau(appelant, creneau, telephone=telephone)
+    assert pose.status_code == 201, pose.text
+    resultat: dict[str, Any] = pose.json()
+    return resultat
+
+
+# --- Le critère d'acceptation : cinq opérations, un schéma par réponse -------
+
+
+@respx.mock
+async def test_la_recherche_rend_les_creneaux_et_les_adresses_normalisees(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """La réponse porte tout ce que l'agent doit dire : l'adresse et l'heure."""
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/disponibilites",
+            json={
+                "depart": BASTILLE,
+                "destination": GARE_DE_LYON,
+                "heure_souhaitee": "2026-06-03T16:00:00",
+            },
+        )
+
+    assert reponse.status_code == 200, reponse.text
+    charge = reponse.json()
+    assert charge["depart"]["libelle"] == "12 Rue du Faubourg Saint-Antoine 75012 Paris"
+    assert charge["depart"]["ville"] == "Paris"
+    assert charge["depart"]["douteuse"] is False
+    assert charge["destination"]["libelle"] == "Place Louis Armand 75012 Paris"
+    assert charge["motif"] is None
+    assert charge["propositions"] == [
+        {
+            "debut": heure_locale(16),
+            "fin": heure_locale(16, 10),
+            "duree_s": 600,
+            "chauffeur_id": flotte[0],
+            "chauffeur_nom": "Karim",
+        }
+    ]
+    # Les coordonnées ne sortent pas : l'agent n'en fait rien, et aucune route
+    # n'en accepte en retour.
+    assert "latitude" not in charge["depart"]
+
+
+@respx.mock
+async def test_la_fin_proposee_s_accorde_avec_la_duree_annoncee(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """OSRM rend des fractions de seconde ; la réponse n'a pas le droit d'en avoir.
+
+    Relevé sur le service public : 150,3 s pour un trajet parisien. Rendre
+    `duree_s: 150` avec une fin à `14:02:30.300000` fait une réponse qui se
+    contredit — l'agent qui calcule l'arrivée depuis la durée et celui qui lit la
+    fin n'annoncent pas la même heure au client. Les autres tests simulaient une
+    durée ronde et ne pouvaient pas le voir.
+    """
+    simuler_services(150.3)
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        creneau = await chercher_un_creneau(appelant)
+
+    assert creneau["duree_s"] == 150
+    assert creneau["debut"] == heure_locale(16)
+    assert creneau["fin"] == heure_locale(16, 2, 30)
+    assert "." not in creneau["fin"]
+
+
+@respx.mock
+async def test_la_recherche_sans_creneau_rend_le_motif_a_dire(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Liste vide et motif : l'agent a toujours quelque chose à répondre."""
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/disponibilites",
+            json={
+                "depart": BASTILLE,
+                "destination": GARE_DE_LYON,
+                "heure_souhaitee": "2026-06-03T16:00:00",
+            },
+        )
+
+    assert reponse.status_code == 200, reponse.text
+    assert reponse.json()["propositions"] == []
+    assert reponse.json()["motif"] == "Aucun chauffeur n'est en service en ce moment."
+
+
+@respx.mock
+async def test_la_reservation_rend_la_course_posee(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant)
+
+    assert posee["debut"] == heure_locale(16)
+    assert posee["fin"] == heure_locale(16, 10)
+    assert posee["duree_s"] == 600
+    assert posee["chauffeur_id"] == flotte[0]
+    assert posee["chauffeur_nom"] == "Karim"
+    assert await compter_courses(sessions_independantes) == 1
+
+
+@respx.mock
+async def test_la_recherche_de_courses_rend_celles_du_numero(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """Le numéro voyage dans le corps, jamais dans l'URL."""
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant)
+        reponse = await appelant.post(
+            "/courses/recherche", json={"telephone": "+33600000001"}
+        )
+
+    assert reponse.status_code == 200, reponse.text
+    assert reponse.json() == {
+        "courses": [
+            {
+                "course_id": posee["course_id"],
+                "debut": heure_locale(16),
+                "fin": heure_locale(16, 10),
+                "duree_s": 600,
+                "depart": "12 Rue du Faubourg Saint-Antoine 75012 Paris",
+                "destination": "Place Louis Armand 75012 Paris",
+                "chauffeur_nom": "Karim",
+            }
+        ]
+    }
+
+
+@respx.mock
+async def test_un_numero_inconnu_rend_une_liste_vide_et_non_une_erreur(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/courses/recherche", json={"telephone": "+33699999999"}
+        )
+
+    assert reponse.status_code == 200
+    assert reponse.json() == {"courses": []}
+
+
+@respx.mock
+async def test_le_deplacement_rend_l_ancien_et_le_nouveau_debut(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """L'agent oppose les deux heures : « votre course de 16 h passe à 17 h »."""
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant)
+        reponse = await appelant.post(
+            f"/courses/{posee['course_id']}/deplacement",
+            json={"nouvelle_heure": "2026-06-03T17:00:00"},
+        )
+
+    assert reponse.status_code == 200, reponse.text
+    assert reponse.json() == {
+        "course_id": posee["course_id"],
+        "ancien_debut": heure_locale(16),
+        "debut": heure_locale(17),
+        "fin": heure_locale(17, 10),
+        "duree_s": 600,
+        "chauffeur_id": flotte[0],
+        "chauffeur_nom": "Karim",
+    }
+
+
+@respx.mock
+async def test_l_annulation_libere_le_creneau_et_se_redit_a_l_identique(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """Annuler deux fois réussit deux fois, et le créneau est reproposé.
+
+    Le statut en base ne suffit pas à établir le critère de la story 2.5 : ce qui
+    compte est que la recherche repropose l'horaire. Un `annuler` qui basculerait
+    le statut sans que la règle de conflit cesse de compter la course comme
+    occupante laisserait ce test vert sans le second appel à `/disponibilites`.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant)
+        premiere = await appelant.post(
+            f"/courses/{posee['course_id']}/annulation", json={}
+        )
+        seconde = await appelant.post(
+            f"/courses/{posee['course_id']}/annulation", json={}
+        )
+        rendu = await chercher_un_creneau(appelant)
+
+    assert premiere.status_code == 200, premiere.text
+    assert premiere.json()["deja_annulee"] is False
+    assert premiere.json()["debut"] == heure_locale(16)
+    assert seconde.status_code == 200
+    assert seconde.json()["deja_annulee"] is True
+
+    # Le créneau de 16 h est de nouveau proposé, et par le chauffeur qui l'a
+    # rendu : c'est bien celui-là qui a été libéré.
+    assert rendu["debut"] == heure_locale(16)
+    assert rendu["chauffeur_id"] == posee["chauffeur_id"]
+
+    async with sessions_independantes() as session:
+        course = await session.get(Course, posee["course_id"])
+        assert course is not None
+        assert course.statut is StatutCourse.ANNULEE
+
+
+async def test_les_cinq_operations_ont_un_schema_declare(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le critère « schéma déclaré » se lit dans le document OpenAPI.
+
+    Il n'est pas décoratif : c'est de lui que Dograh dérive la signature des
+    outils qu'il appelle, et un champ absent du schéma est un champ que l'agent
+    ne saura pas remplir.
+    """
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.get("/openapi.json")
+
+    assert reponse.status_code == 200
+    schema = reponse.json()
+    assert set(schema["paths"]) == {
+        "/disponibilites",
+        "/courses",
+        "/courses/recherche",
+        "/courses/{course_id}/deplacement",
+        "/courses/{course_id}/annulation",
+    }
+    reponses_reservation = schema["paths"]["/courses"]["post"]["responses"]
+    assert "201" in reponses_reservation
+    assert "409" in reponses_reservation
+    modeles = schema["components"]["schemas"]
+    assert set(modeles["CourseReservee"]["properties"]) == {
+        "course_id",
+        "debut",
+        "fin",
+        "duree_s",
+        "chauffeur_id",
+        "chauffeur_nom",
+    }
+    assert modeles["Refus"]["properties"]["message"]["type"] == "string"
+
+
+# --- Les refus : une phrase à lire, jamais une trace -------------------------
+
+
+@respx.mock
+async def test_un_deplacement_en_conflit_rend_le_motif_a_lire_au_client(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """C'est le message de la story 2.4 qui doit ressortir, tel quel.
+
+    La course de 16 h qu'on pousse à 16 h 50 finirait à 17 h ; Karim doit être à
+    17 h 05 sur une autre course, à dix minutes de route plus cinq de tampon. Le
+    refus nomme le chauffeur, l'heure suivante et les minutes qui manquent.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant)
+        async with sessions_independantes() as session:
+            course = await session.get(Course, posee["course_id"])
+            assert course is not None
+            session.add(
+                Course(
+                    client_id=course.client_id,
+                    chauffeur_id=course.chauffeur_id,
+                    depart=course.destination,
+                    depart_latitude=course.destination_latitude,
+                    depart_longitude=course.destination_longitude,
+                    destination=course.depart,
+                    destination_latitude=course.depart_latitude,
+                    destination_longitude=course.depart_longitude,
+                    debut=a(15, 5),
+                    duree_trajet_s=600,
+                )
+            )
+            await session.commit()
+
+        reponse = await appelant.post(
+            f"/courses/{posee['course_id']}/deplacement",
+            json={"nouvelle_heure": "2026-06-03T16:50:00"},
+        )
+
+    assert reponse.status_code == 409, reponse.text
+    message = reponse.json()["message"]
+    assert "Karim" in message
+    assert "minute" in message
+    # Une phrase, pas une trace : ni nom de classe, ni pile d'appels.
+    assert "Error" not in message
+    assert reponse.json().keys() == {"message"}
+
+
+@respx.mock
+async def test_une_course_inconnue_est_un_refus_et_non_une_panne(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post("/courses/4242/annulation", json={})
+
+    assert reponse.status_code == 409
+    assert reponse.json() == {"message": MESSAGE_COURSE_INTROUVABLE}
+
+
+@respx.mock
+async def test_un_chauffeur_invente_est_un_refus_et_non_une_panne(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """La proposition revient de l'extérieur : son identifiant peut être faux.
+
+    Sans le refus dicible posé au lot 3, cette réservation rendait 500 — une
+    panne annoncée au client alors que le planning va très bien.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/courses",
+            json={
+                "telephone": "+33600000001",
+                "prenom": "Léa",
+                "depart": BASTILLE,
+                "destination": GARE_DE_LYON,
+                "creneau": {
+                    "debut": "2026-06-03T16:00:00",
+                    "chauffeur_id": 9999,
+                    "chauffeur_nom": "Personne",
+                },
+            },
+        )
+
+    assert reponse.status_code == 409, reponse.text
+    assert reponse.json() == {"message": MESSAGE_CHAUFFEUR_INCONNU}
+    assert await compter_courses(sessions_independantes) == 0
+
+
+@respx.mock
+async def test_un_nom_qui_contredit_l_identifiant_est_refuse(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """L'agent a annoncé un chauffeur au client : c'est celui-là qui doit rouler.
+
+    Une proposition recopiée d'une autre recherche porte un couple incohérent.
+    Sans ce refus, la course partait chez Sonia après un « ce sera Karim » — la
+    réponse rendant le nom lu en base, personne n'avait de quoi s'en apercevoir.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        creneau = await chercher_un_creneau(appelant)
+        assert creneau["chauffeur_nom"] == "Karim"
+        creneau["chauffeur_id"] = flotte[1]
+        reponse = await reserver_le_creneau(appelant, creneau)
+
+    assert reponse.status_code == 409, reponse.text
+    assert reponse.json() == {"message": MESSAGE_PROPOSITION_INCOHERENTE}
+    assert await compter_courses(sessions_independantes) == 0
+
+
+@respx.mock
+async def test_un_rejeu_ne_demande_rien_a_osrm(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """Le rejeu rend la course mémorisée sans mesurer quoi que ce soit.
+
+    La ligne a coupé avant que la réponse arrive, l'agent rejoue. Si la durée
+    était mesurée avant le contrôle de rejeu, un OSRM indisponible à cet instant
+    ferait répondre « le service d'itinéraire ne répond pas » à propos d'une
+    course qui est au planning — un refus sur une réservation qui a abouti,
+    c'est-à-dire la réponse trompeuse que la clé existe pour supprimer.
+
+    Le compteur est ce qui l'établit : le cache de `trajets.py` masquerait la
+    différence si l'on se contentait de regarder la réponse.
+    """
+    itineraires = simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        creneau = await chercher_un_creneau(appelant)
+        premiere = await reserver_le_creneau(appelant, creneau, cle="appel-42")
+        assert premiere.status_code == 201, premiere.text
+        # Le cache est vidé comme le ferait un redémarrage entre les deux appels
+        # — le cas d'usage même du rejeu. Sans cela, la mesure serait gratuite et
+        # le compteur ne dirait rien.
+        vider_cache()
+        appels_avant = itineraires.call_count
+        seconde = await reserver_le_creneau(appelant, creneau, cle="appel-42")
+
+    assert seconde.status_code == 201, seconde.text
+    assert seconde.json() == premiere.json()
+    assert itineraires.call_count == appels_avant
+
+
+@respx.mock
+async def test_une_cle_reemployee_n_annonce_pas_une_panne(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """Le client change d'avis pendant l'appel et l'agent rejoue la même clé.
+
+    Rien n'est en panne : c'est l'agent qui a un bug, et `CleReutiliseeError`
+    reste indicible pour cette raison. Mais la laisser tomber dans le 500
+    générique ferait répondre « je ne parviens pas à joindre le planning », soit
+    une cause inventée — ce que le projet interdit explicitement.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        seize_heures = await chercher_un_creneau(appelant)
+        premiere = await reserver_le_creneau(appelant, seize_heures, cle="appel-42")
+        autre_demande = dict(seize_heures, debut="2026-06-03T17:00:00+02:00")
+        seconde = await reserver_le_creneau(appelant, autre_demande, cle="appel-42")
+
+    assert premiere.status_code == 201, premiere.text
+    assert seconde.status_code == 422, seconde.text
+    assert seconde.json() == {"message": MESSAGE_CLE_REEMPLOYEE}
+    assert MESSAGE_PANNE not in seconde.text
+    # La première course tient, et la seconde n'a rien écrit.
+    assert await compter_courses(sessions_independantes) == 1
+
+
+@respx.mock
+async def test_une_cle_reemployee_d_une_operation_a_l_autre_est_refusee_de_meme(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """L'autre réemploi : la même clé pour réserver puis pour annuler."""
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        creneau = await chercher_un_creneau(appelant)
+        posee = await reserver_le_creneau(appelant, creneau, cle="appel-42")
+        assert posee.status_code == 201, posee.text
+        reponse = await appelant.post(
+            f"/courses/{posee.json()['course_id']}/annulation",
+            json={"cle_idempotence": "appel-42"},
+        )
+
+    assert reponse.status_code == 422, reponse.text
+    assert reponse.json() == {"message": MESSAGE_CLE_REEMPLOYEE}
+
+
+@respx.mock
+async def test_une_adresse_introuvable_remonte_la_phrase_de_la_ban(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """`AdresseIntrouvableError` est dicible : elle traverse sans reformulation."""
+    respx.get(url__startswith=RECHERCHE).mock(
+        return_value=httpx.Response(
+            200, json={"type": "FeatureCollection", "features": []}
+        )
+    )
+    respx.route(host=HOTE_API).pass_through()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/disponibilites",
+            json={
+                "depart": "rue qui n'existe pas",
+                "destination": GARE_DE_LYON,
+                "heure_souhaitee": "2026-06-03T16:00:00",
+            },
+        )
+
+    assert reponse.status_code == 409
+    assert "rue qui n'existe pas" in reponse.json()["message"]
+
+
+async def test_une_panne_ne_dit_rien_de_la_panne(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Une erreur indicible devient 500, muette au client et bavarde au journal."""
+
+    async def tomber(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("colonne inconnue : statut_v2")
+
+    monkeypatch.setattr(operations, "annuler", tomber)
+
+    async with ouvrir_api(
+        sessions_independantes, remonter_les_pannes=False
+    ) as appelant:
+        with caplog.at_level(logging.ERROR, logger="taxi.api"):
+            reponse = await appelant.post("/courses/1/annulation", json={})
+
+    assert reponse.status_code == 500
+    assert reponse.json() == {"message": MESSAGE_PANNE}
+    assert "statut_v2" not in reponse.text
+    # L'exploitant, lui, doit pouvoir la retrouver.
+    assert "statut_v2" in caplog.text
+
+
+async def test_une_demande_illisible_ne_renvoie_pas_ce_qu_elle_a_recu(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """422 sans écho : le rapport de pydantic cite les valeurs reçues.
+
+    Renvoyer ce détail ferait ressortir un numéro de téléphone par une route qui
+    vient de le refuser. Il part au journal, où le développeur de l'agent le lit.
+    """
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post("/courses/recherche", json={"telephone": "   "})
+
+    assert reponse.status_code == 422
+    assert reponse.json() == {"message": MESSAGE_DEMANDE_ILLISIBLE}
+
+
+@pytest.mark.parametrize(
+    ("methode", "chemin", "code"), [("GET", "/nawak", 404), ("GET", "/courses", 405)]
+)
+async def test_une_erreur_de_routage_parle_la_meme_langue_que_les_autres(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    methode: str,
+    chemin: str,
+    code: int,
+) -> None:
+    """Starlette rend `{"detail": "Not Found"}` — anglais, et un autre champ.
+
+    L'agent lit `message`, et il doit le lire quel que soit le code : c'est ce
+    que `Refus` promet. Relevé en lançant l'API pour de vrai ; aucun test ne
+    regardait ce qui sort d'une URL ou d'une méthode fautive.
+    """
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.request(methode, chemin)
+
+    assert reponse.status_code == code
+    assert reponse.json() == {"message": MESSAGE_DEMANDE_ILLISIBLE}
+
+
+async def test_un_identifiant_de_chauffeur_absurde_est_refuse_avant_tout_appel(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Zéro ne peut désigner personne : inutile d'aller le demander à la base.
+
+    Le refus tombe sans consulter ni la BAN ni OSRM — la simulation n'est
+    d'ailleurs pas installée ici, et un appel sortant ferait échouer le test.
+    """
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/courses",
+            json={
+                "telephone": "+33600000001",
+                "prenom": "Léa",
+                "depart": BASTILLE,
+                "destination": GARE_DE_LYON,
+                "creneau": {
+                    "debut": "2026-06-03T16:00:00",
+                    "chauffeur_id": 0,
+                    "chauffeur_nom": "Karim",
+                },
+            },
+        )
+
+    assert reponse.status_code == 422
+    assert reponse.json() == {"message": MESSAGE_DEMANDE_ILLISIBLE}
+
+
+@respx.mock
+async def test_reserver_le_meme_endroit_est_un_refus_et_non_une_panne(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """Le trou qu'a ouvert le recalcul de la durée, et que la garde referme.
+
+    `/disponibilites` refuse déjà les deux points confondus, mais rien n'oblige
+    l'agent à l'appeler avant `/courses`. La durée rendue serait alors nulle, et
+    `Creneau` la refuserait par `ValueError` — un 500 sur une demande que le
+    backend sait parfaitement qualifier.
+    """
+    respx.get(url__startswith=RECHERCHE).mock(
+        return_value=httpx.Response(
+            200, json={"type": "FeatureCollection", "features": [FAUBOURG]}
+        )
+    )
+    respx.route(host=HOTE_API).pass_through()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await reserver_le_creneau(
+            appelant,
+            {
+                "debut": "2026-06-03T16:00:00",
+                "chauffeur_id": flotte[0],
+                "chauffeur_nom": "Karim",
+            },
+        )
+
+    assert reponse.status_code == 409, reponse.text
+    assert reponse.json() == {"message": MESSAGE_MEME_ENDROIT}
+    assert await compter_courses(sessions_independantes) == 0
+
+
+@respx.mock
+async def test_une_duree_dictee_par_l_appelant_ne_decide_de_rien(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """La durée écrite vient d'OSRM, quoi que le corps de la requête raconte.
+
+    Reprise de l'appelant, un « 60 » recopié à la place de « 600 » ferait écrire
+    une course réputée finie à 16 h 01 alors que le chauffeur roule jusqu'à
+    16 h 10 : le créneau de 16 h 05 serait accordé au même chauffeur, et deux
+    courses se chevaucheraient sans que rien ne le trahisse. C'est le
+    chevauchement que la transaction en écriture immédiate et l'index unique
+    existent pour empêcher — et qu'aucun des deux ne voit, puisque la ligne
+    écrite ment sur sa propre durée.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        creneau = await chercher_un_creneau(appelant)
+        menteur = dict(creneau, duree_s=60)
+        pose = await reserver_le_creneau(appelant, menteur)
+
+    assert pose.status_code == 201, pose.text
+    assert pose.json()["duree_s"] == 600
+    async with sessions_independantes() as session:
+        course = await session.get(Course, pose.json()["course_id"])
+        assert course is not None
+        assert course.duree_trajet_s == 600
+
+
+# --- La frontière des heures -------------------------------------------------
+
+
+@respx.mock
+async def test_une_heure_sans_fuseau_est_lue_a_l_heure_de_la_compagnie(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """« 16 h » dit au téléphone est 16 h à Paris, soit 14 h UTC.
+
+    Sans cette lecture, l'instant serait pris pour de l'UTC et la course posée
+    deux heures plus tard — un décalage que rien dans la réponse ne trahirait,
+    puisqu'elle redirait « 16 heures ».
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant, heure="2026-06-03T16:00:00")
+
+    async with sessions_independantes() as session:
+        course = await session.get(Course, posee["course_id"])
+        assert course is not None
+        assert course.debut == a(14)
+
+
+@respx.mock
+async def test_une_heure_avec_fuseau_est_respectee_telle_quelle(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """Un appelant qui porte son offset n'est pas réinterprété."""
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant, heure="2026-06-03T14:00:00+00:00")
+
+    assert posee["debut"] == heure_locale(16)
+    async with sessions_independantes() as session:
+        course = await session.get(Course, posee["course_id"])
+        assert course is not None
+        assert course.debut == a(14)
+
+
+# --- La concurrence traverse la façade ---------------------------------------
+
+
+@respx.mock
+async def test_deux_reservations_simultanees_donnent_une_reussite_et_un_refus(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """Le critère de la story 2.2, éprouvé cette fois à travers HTTP.
+
+    La façade n'ajoute aucune section critique — elle ne fait que passer sa
+    fabrique à `reserver` —, mais c'est ce qu'il faut établir plutôt que
+    supposer : deux requêtes concurrentes partagent le même processus, la même
+    fabrique et le même client HTTP, et aucun de ces partages n'est visible à la
+    lecture de la route.
+
+    **La barrière n'est pas une commodité, c'est le test**, exactement comme dans
+    `test_deux_reservations_en_parallele_sur_le_meme_creneau`. Mesuré ici : sans
+    elle, `asyncio.gather` sur deux requêtes HTTP laisse la première finir avant
+    que la seconde n'atteigne sa passe d'écriture — le test rejouait alors le cas
+    séquentiel sous un nom qui promettait la concurrence. Elle est posée sur
+    l'ouverture de la deuxième session d'une tâche, et non autour de
+    `transaction_ecriture` : une mutation qui remplacerait cette dernière
+    emporterait la barrière avec elle.
+
+    **Ce que ce test n'établit pas**, et qu'il ne faut pas lui prêter : aucune
+    garde prise isolément. Mesuré par mutation — retirer `BEGIN IMMEDIATE`, ou la
+    re-vérification sous verrou, ou la traduction de l'`IntegrityError` le laisse
+    vert, parce que chacune rattrape ce que l'autre laisse passer. Il ne tombe
+    que si plus aucune ne tient. C'est `test_operations.py` qui isole chaque
+    garde ; ici on vérifie le contrat observable de la façade — une réussite, un
+    refus **dicible**, une seule course — et le fait que deux requêtes HTTP se
+    croisent réellement à la passe d'écriture.
+
+    Un seul chauffeur, pour que le second appel n'ait aucun repli.
+    """
+    simuler_services()
+    async with sessions_independantes() as session:
+        await session.execute(delete(Chauffeur).where(Chauffeur.id != flotte[0]))
+        await session.commit()
+
+    barriere = asyncio.Barrier(2)
+    rangs: dict[Any, int] = {}
+    franchies = 0
+
+    def fabrique_synchronisee() -> Any:
+        tache = asyncio.current_task()
+        rangs[tache] = rangs.get(tache, 0) + 1
+        session = sessions_independantes()
+        if rangs[tache] < 2:
+            return session
+
+        @asynccontextmanager
+        async def au_signal() -> AsyncIterator[AsyncSession]:
+            nonlocal franchies
+            await barriere.wait()
+            franchies += 1
+            async with session as ouverte:
+                yield ouverte
+
+        return au_signal()
+
+    async with ouvrir_api(sessions_independantes) as recherche:
+        creneau = await chercher_un_creneau(recherche)
+
+    async with ouvrir_api(fabrique_synchronisee) as appelant:
+        premiere, seconde = await asyncio.gather(
+            reserver_le_creneau(appelant, creneau, telephone="+33600000001"),
+            reserver_le_creneau(appelant, creneau, telephone="+33600000002"),
+        )
+
+    # Montage : sans cette assertion, une barrière jamais atteinte — deux tâches
+    # asyncio distinctes que `current_task` ne reconnaîtrait pas d'un appel à
+    # l'autre, par exemple — rendrait le test séquentiel en silence, et son nom
+    # promettrait une couverture qui n'existe pas.
+    assert franchies == 2, (
+        f"la barrière n'a été franchie que {franchies} fois : les deux passes "
+        "d'écriture ne se sont pas croisées, le test est séquentiel"
+    )
+
+    codes = sorted([premiere.status_code, seconde.status_code])
+    assert codes == [201, 409], (premiere.text, seconde.text)
+    assert await compter_courses(sessions_independantes) == 1
+
+    refus = premiere if premiere.status_code == 409 else seconde
+    # Un refus à lire au client, pas un « database is locked ».
+    assert set(refus.json()) == {"message"}
+    assert "locked" not in refus.text
+
+
+# --- L'idempotence traverse la façade ----------------------------------------
+
+
+@respx.mock
+async def test_deux_reservations_de_meme_cle_rendent_la_meme_course(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """La clé passe par le corps, et l'agent qui réessaie ne double rien.
+
+    C'est le **même** appel qui est rejoué, proposition comprise : un agent qui
+    réessaie n'a pas relancé sa recherche entre-temps. La relancer donnerait
+    d'ailleurs une autre proposition — le premier chauffeur est désormais occupé
+    — et donc une autre demande, que la clé refuserait à bon droit.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        creneau = await chercher_un_creneau(appelant)
+        premiere = await reserver_le_creneau(appelant, creneau, cle="appel-42")
+        seconde = await reserver_le_creneau(appelant, creneau, cle="appel-42")
+
+    assert premiere.status_code == 201, premiere.text
+    assert seconde.status_code == 201, seconde.text
+    assert premiere.json() == seconde.json()
+    assert await compter_courses(sessions_independantes) == 1
+
+
+@respx.mock
+async def test_une_cle_bordee_d_espaces_reste_la_meme_cle(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """« appel-42 » recopié avec un espace reste le même appel.
+
+    C'est le cas que `_cle_valide` décrit : un champ JSON recopié à la main. La
+    validation nettoie avant de transmettre, donc les deux demandes portent la
+    même clé — sans quoi la seconde poserait une deuxième course, ou se verrait
+    refuser le créneau que la première vient d'obtenir.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        creneau = await chercher_un_creneau(appelant)
+        premiere = await reserver_le_creneau(appelant, creneau, cle="appel-42")
+        seconde = await reserver_le_creneau(appelant, creneau, cle="  appel-42  ")
+
+    assert premiere.status_code == 201, premiere.text
+    assert seconde.status_code == 201, seconde.text
+    assert premiere.json()["course_id"] == seconde.json()["course_id"]
+    assert await compter_courses(sessions_independantes) == 1
+
+
+# --- Le montage lui-même -----------------------------------------------------
+
+
+def test_construire_l_application_ne_lit_pas_la_configuration() -> None:
+    """`api.app` existe sans `BACKEND_TOKEN`, et c'est délibéré.
+
+    `test_erreurs.py` importe tous les modules du paquet sans configuration.
+    Construire les réglages à l'import ferait échouer sa découverte — et, en
+    exploitation, la panne se déclarerait à l'import plutôt qu'au démarrage, là
+    où le message de `ConfigurationError` est lisible.
+    """
+    app = creer_app()
+
+    assert not hasattr(app.state, "reglages")
