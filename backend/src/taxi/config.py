@@ -61,12 +61,27 @@ class Settings(BaseSettings):
     @field_validator("backend_token")
     @classmethod
     def _jeton_non_vide(cls, valeur: SecretStr) -> SecretStr:
-        if not valeur.get_secret_value().strip():
+        """Refuse un jeton vide, et rend la valeur **nettoyée**, jamais la brute.
+
+        Le nettoyage n'est pas cosmétique. La façade lit le jeton d'un en-tête
+        `Authorization: Bearer <jeton>`, où les espaces de bord ne survivent pas
+        au découpage — elle compare donc une valeur nettoyée. Garder ici les
+        espaces d'un `BACKEND_TOKEN=" abc "` rendait les deux à jamais
+        incomparables : mesuré, l'API répondait 401 au jeton exact **comme** au
+        jeton nettoyé, c'est-à-dire à tout. Personne ne pouvait plus l'ouvrir, et
+        le refus étant muet par construction, rien ne mettait sur la voie.
+
+        Un espace au bord d'un `.env` édité à la main, ou d'une variable posée
+        par un `docker-compose`, est une faute de saisie — pas un jeton que
+        quelqu'un aurait voulu.
+        """
+        nettoye = valeur.get_secret_value().strip()
+        if not nettoye:
             raise ValueError(
                 "BACKEND_TOKEN est vide ; générer un jeton avec "
                 'python -c "import secrets; print(secrets.token_urlsafe(32))"'
             )
-        return valeur
+        return SecretStr(nettoye)
 
     @field_validator("compagnie_timezone")
     @classmethod

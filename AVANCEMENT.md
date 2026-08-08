@@ -190,6 +190,17 @@ avant que le précédent soit entièrement coché.
       code ayant perdu sa garantie. La limite est documentée dans la docstring de
       `_premier_disponible` ; ne pas la « couvrir » par un test qui ne prouverait
       rien.
+      Quatrième garde, venue de la story 3.2, et **pas** à corriger non plus : le
+      `secrets.compare_digest` du middleware d'`api.py` ne protège que d'une fuite
+      de temps. Un `==` sur les mêmes octets rend exactement les mêmes réponses,
+      aux mêmes codes, avec les mêmes messages : aucun test fonctionnel ne peut
+      les distinguer, et la suite entière reste verte si on le remplace. Le mesurer
+      demanderait des milliers d'appels chronométrés et rendrait un verdict
+      statistique tributaire de la charge de la machine — un test instable qui
+      dirait « lent » plutôt que « faux ». Ne pas écrire ce test ; ne pas retirer
+      l'appel. Ce qui est éprouvé, en revanche, ce sont les deux encodages qui
+      l'entourent — `presente.encode("latin-1")` d'un côté, le jeton configuré de
+      l'autre —, chacun par un test qui tombe si on l'enlève.
 
 ## Lot 8 — Téléphonie et mise en ligne
 

@@ -26,8 +26,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from taxi import operations
 from taxi.api import (
+    JETON_PORTEUR,
     MESSAGE_CLE_REEMPLOYEE,
     MESSAGE_DEMANDE_ILLISIBLE,
+    MESSAGE_NON_AUTHENTIFIE,
     MESSAGE_PANNE,
     creer_app,
 )
@@ -68,9 +70,16 @@ def heure_locale(heure: int, minute: int = 0, seconde: int = 0) -> str:
     return f"2026-06-03T{heure:02d}:{minute:02d}:{seconde:02d}+02:00"
 
 
+# Le jeton que l'API attend dans tous les tests, et l'en-tête qui le porte.
+# Nommé plutôt que recopié : c'est la seule valeur dont un test d'authentification
+# doit pouvoir montrer qu'elle n'apparaît nulle part ailleurs.
+JETON = "jeton-de-test"
+PORTEUR = {"Authorization": f"Bearer {JETON}"}
+
+
 def reglages(**surcharges: object) -> Settings:
     champs: dict[str, object] = {
-        "backend_token": "jeton-de-test",
+        "backend_token": JETON,
         "ban_base_url": BAN,
         "osrm_base_url": OSRM,
         "marge_repositionnement_min": 5,
@@ -177,6 +186,7 @@ async def ouvrir_api(
     fabrique: async_sessionmaker[AsyncSession],
     *,
     remonter_les_pannes: bool = True,
+    porteur: dict[str, str] | None = None,
     **surcharges: object,
 ) -> AsyncIterator[httpx.AsyncClient]:
     """Une application prête à recevoir, avec son cycle de vie déroulé.
@@ -188,6 +198,13 @@ async def ouvrir_api(
     `remonter_les_pannes` reprend `raise_app_exceptions` : Starlette relaie
     l'exception après avoir appelé le gestionnaire, ce qui empêche de lire la
     réponse qu'il a produite.
+
+    `porteur` remplace l'en-tête d'authentification par défaut ; `{}` ouvre un
+    client qui n'en porte aucun. Le passer ici et non à l'appel est ce qui rend
+    le test honnête : `httpx` **fusionne** les en-têtes d'une requête avec ceux
+    du client, si bien qu'un `headers={}` à l'appel ne retire rien et laisse
+    partir le jeton par défaut. Mesuré — les six premiers tests « sans jeton »
+    passaient un jeton valable et attendaient un 401.
     """
     app = creer_app(fabrique=fabrique, settings=reglages(**surcharges))
     async with app.router.lifespan_context(app):
@@ -195,7 +212,12 @@ async def ouvrir_api(
             app=app, raise_app_exceptions=remonter_les_pannes
         )
         async with httpx.AsyncClient(
-            transport=transport, base_url=f"http://{HOTE_API}"
+            transport=transport,
+            base_url=f"http://{HOTE_API}",
+            # Porté par défaut : tous les tests qui ne parlent pas
+            # d'authentification décrivent un appelant en règle. Ceux qui en
+            # parlent le remplacent ou le retirent, explicitement.
+            headers=PORTEUR if porteur is None else porteur,
         ) as appelant:
             yield appelant
 
@@ -1069,6 +1091,324 @@ async def test_une_cle_bordee_d_espaces_reste_la_meme_cle(
     assert seconde.status_code == 201, seconde.text
     assert premiere.json()["course_id"] == seconde.json()["course_id"]
     assert await compter_courses(sessions_independantes) == 1
+
+
+# --- L'authentification par jeton --------------------------------------------
+
+# Les cinq opérations, plus le document qui les décrit : ce que « toute route »
+# recouvre. La liste est écrite à la main et confrontée à `app.routes` par
+# `test_aucune_route_n_echappe_a_la_garde` — sinon une route ajoutée plus tard
+# resterait ouverte sans que rien ne le dise.
+ROUTES = [
+    ("POST", "/disponibilites"),
+    ("POST", "/courses"),
+    ("POST", "/courses/recherche"),
+    ("POST", "/courses/1/deplacement"),
+    ("POST", "/courses/1/annulation"),
+    ("GET", "/openapi.json"),
+    # Les trois pages de documentation en font partie. Les exclure au motif
+    # qu'elles ne montrent rien sans le document serait un raisonnement, pas une
+    # mesure : si l'une était exemptée un jour, rien ici ne tomberait.
+    ("GET", "/docs"),
+    ("GET", "/docs/oauth2-redirect"),
+    ("GET", "/redoc"),
+]
+
+
+@pytest.mark.parametrize(("methode", "chemin"), ROUTES)
+async def test_sans_jeton_toute_route_rend_401(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    methode: str,
+    chemin: str,
+) -> None:
+    """Le critère de la story, route par route.
+
+    `/openapi.json` en fait partie : il publie la surface entière de l'API, et le
+    laisser ouvert livrerait à qui n'a pas le jeton la liste de ce qu'il faut
+    essayer. C'est aussi pourquoi la garde est un middleware — une dépendance
+    globale ne couvre que les routes déclarées, et FastAPI monte celle-ci de son
+    côté.
+
+    Aucune simulation de la BAN ni d'OSRM : le refus doit tomber avant que la
+    moindre requête sortante ne parte. Un appel réseau ferait échouer le test.
+    """
+    async with ouvrir_api(sessions_independantes, porteur={}) as appelant:
+        reponse = await appelant.request(methode, chemin, json={})
+
+    assert reponse.status_code == 401, reponse.text
+    assert reponse.json() == {"message": MESSAGE_NON_AUTHENTIFIE}
+    # Exigé par la RFC 7235 : un 401 dit comment s'authentifier.
+    assert reponse.headers["WWW-Authenticate"] == "Bearer"
+
+
+async def test_aucune_route_n_echappe_a_la_garde(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Montage : la liste ci-dessus doit couvrir ce que l'application expose.
+
+    Sans cette confrontation, une sixième opération ajoutée au lot 3.3 resterait
+    hors de `ROUTES`, donc non éprouvée, et le test précédent continuerait de
+    passer en affichant une couverture complète.
+    """
+    app = creer_app(fabrique=sessions_independantes, settings=reglages())
+    exposees = {
+        chemin
+        for route in app.routes
+        if (chemin := getattr(route, "path", None)) is not None
+    }
+    # Les chemins paramétrés sont éprouvés avec une valeur concrète ; le montage,
+    # lui, compare les motifs que FastAPI déclare.
+    couvertes = {
+        chemin.replace("/courses/1/", "/courses/{course_id}/") for _, chemin in ROUTES
+    }
+
+    assert exposees == couvertes, (
+        f"non éprouvées : {exposees - couvertes} ; "
+        f"éprouvées mais inexistantes : {couvertes - exposees}"
+    )
+
+
+@pytest.mark.parametrize(
+    "presente",
+    [
+        "",
+        "Bearer",
+        "Bearer ",
+        f"Basic {JETON}",
+        JETON,
+        f"Bearer {JETON}x",
+        f"Bearer {JETON[:-1]}",
+        f"Bearer {JETON.upper()}",
+    ],
+)
+async def test_un_jeton_qui_n_est_pas_le_bon_ne_passe_pas(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    presente: str,
+) -> None:
+    """Les huit façons de présenter autre chose que le jeton attendu.
+
+    Les trois dernières sont les voisins immédiats du bon jeton : le jeton
+    correct suivi d'un caractère, le jeton amputé du dernier, et le jeton en
+    capitales — ceux qu'une comparaison relâchée sur le préfixe, sur la longueur
+    ou sur la casse laisserait passer.
+    """
+    async with ouvrir_api(
+        sessions_independantes, porteur={"Authorization": presente}
+    ) as appelant:
+        reponse = await appelant.post(
+            "/courses/recherche", json={"telephone": "+33600000001"}
+        )
+
+    assert reponse.status_code == 401, reponse.text
+    assert reponse.json() == {"message": MESSAGE_NON_AUTHENTIFIE}
+
+
+async def test_un_jeton_hors_ascii_est_refuse_et_non_une_panne(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """`secrets.compare_digest` lève `TypeError` sur une chaîne hors ASCII.
+
+    Sans encodage préalable, ce seul octet rendait 500 — une panne offerte à qui
+    n'a même pas de jeton à présenter, et qui dit à l'attaquant qu'il a trouvé un
+    chemin non prévu.
+
+    L'en-tête est monté en octets bruts : `httpx` refuse d'encoder une `str` hors
+    ASCII, alors que HTTP transporte des octets et que Starlette les décode en
+    latin-1. Le passer en `str` ferait échouer le test dans le client, sans
+    jamais atteindre l'application — un test vert qui n'aurait rien éprouvé.
+    """
+    async with ouvrir_api(sessions_independantes, porteur={}) as appelant:
+        reponse = await appelant.post(
+            "/courses/recherche",
+            json={"telephone": "+33600000001"},
+            headers=[(b"authorization", "Bearer é".encode("latin-1"))],
+        )
+
+    assert reponse.status_code == 401, reponse.text
+    assert reponse.json() == {"message": MESSAGE_NON_AUTHENTIFIE}
+
+
+async def test_un_jeton_configure_hors_ascii_authentifie_quand_meme(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le miroir du test précédent : l'accent est dans `BACKEND_TOKEN`.
+
+    Starlette décode les en-têtes en latin-1 ; la configuration, elle, donne une
+    `str` Python. Ré-encoder le jeton présenté en UTF-8 comparait alors
+    `b'cl\\xc3\\x83\\xc2\\xa9'` à `b'cl\\xc3\\xa9'` — deux suites d'octets tirées
+    des mêmes octets reçus — et un client parfaitement correct se voyait refuser
+    pour toujours. Le message étant muet par construction, rien n'aurait mis
+    l'exploitant sur la voie.
+
+    `secrets.token_urlsafe` ne produit que de l'ASCII, donc le cas est peu
+    probable ; son mode d'échec, lui, est total et silencieux.
+    """
+    accentue = "clé-de-la-compagnie"
+    async with ouvrir_api(
+        sessions_independantes, porteur={}, backend_token=accentue
+    ) as appelant:
+        reponse = await appelant.post(
+            "/courses/recherche",
+            json={"telephone": "+33600000001"},
+            # Les octets qu'un client correct met sur le fil : de l'UTF-8.
+            headers=[(b"authorization", f"Bearer {accentue}".encode())],
+        )
+
+    assert reponse.status_code == 200, reponse.text
+
+
+async def test_un_jeton_configure_avec_des_espaces_ouvre_quand_meme(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La conséquence, du côté de la façade, du nettoyage fait dans `config.py`.
+
+    Mesuré sur l'API réelle avant correction, `BACKEND_TOKEN=" jeton "` : 401 au
+    jeton exact **comme** au jeton nettoyé. Plus aucune valeur n'ouvrait la
+    porte, parce que `_jeton_presente` nettoie ce qu'il reçoit et que la
+    configuration gardait ses espaces — les deux ne pouvaient plus coïncider.
+    Un espace de bord dans un `.env` édité à la main suffisait à condamner
+    l'API, en silence.
+
+    Le test se tient ici en plus de `test_config.py` : c'est la façade qui subit
+    la panne, et c'est elle qu'on veut voir répondre 200.
+    """
+    async with ouvrir_api(
+        sessions_independantes, backend_token=f"  {JETON}  "
+    ) as appelant:
+        reponse = await appelant.post(
+            "/courses/recherche", json={"telephone": "+33600000001"}
+        )
+
+    assert reponse.status_code == 200, reponse.text
+
+
+@pytest.mark.parametrize("schema", ["Bearer", "bearer", "BEARER"])
+async def test_le_nom_du_schema_est_insensible_a_la_casse(
+    sessions_independantes: async_sessionmaker[AsyncSession], schema: str
+) -> None:
+    """La RFC 7235 le déclare insensible, et des clients envoient `bearer`.
+
+    Le refuser rendrait 401 sur un appel parfaitement correct, et le message ne
+    dirait pas pourquoi — c'est le genre de refus qu'on cherche pendant une
+    heure.
+    """
+    async with ouvrir_api(
+        sessions_independantes, porteur={"Authorization": f"{schema} {JETON}"}
+    ) as appelant:
+        reponse = await appelant.post(
+            "/courses/recherche", json={"telephone": "+33600000001"}
+        )
+
+    assert reponse.status_code == 200, reponse.text
+
+
+async def test_une_route_inconnue_sans_jeton_ne_dit_pas_qu_elle_est_inconnue(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """401 et non 404 : sans jeton, on n'apprend pas quelles routes existent.
+
+    C'est une conséquence du choix du middleware, qui s'exécute avant le
+    routage. Avec le jeton, le 404 revient — l'information est due à qui a le
+    droit d'appeler.
+    """
+    async with ouvrir_api(sessions_independantes, porteur={}) as anonyme:
+        sans = await anonyme.get("/nawak")
+    async with ouvrir_api(sessions_independantes) as appelant:
+        avec = await appelant.get("/nawak")
+
+    assert sans.status_code == 401
+    assert avec.status_code == 404
+
+
+async def test_le_jeton_n_apparait_dans_aucun_journal(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """L'autre moitié du critère, et celle qu'on oublie.
+
+    Trois appels : un en règle, un sans jeton, un avec un jeton faux. Le journal
+    doit porter la trace des refus — l'exploitant a besoin de voir qu'on frappe à
+    la porte — sans jamais porter la valeur attendue ni celle qui a été
+    présentée. Un journal qui recopie le jeton le publie à qui lit les fichiers,
+    et un jeton faux recopié est souvent le vrai, mal collé.
+    """
+    faux = "jeton-vole-par-un-tiers"
+
+    demande = {"telephone": "+33600000001"}
+    with caplog.at_level(logging.DEBUG):
+        async with ouvrir_api(sessions_independantes) as en_regle:
+            await en_regle.post("/courses/recherche", json=demande)
+        async with ouvrir_api(sessions_independantes, porteur={}) as anonyme:
+            await anonyme.post("/courses/recherche", json=demande)
+        async with ouvrir_api(
+            sessions_independantes, porteur={"Authorization": f"Bearer {faux}"}
+        ) as voleur:
+            refus = await voleur.post("/courses/recherche", json=demande)
+
+    assert refus.status_code == 401
+    assert JETON not in caplog.text
+    assert faux not in caplog.text
+    # Le refus se voit quand même : c'est ce qui distingue « discret » de
+    # « silencieux », et le second est interdit par les conventions du projet.
+    assert "/courses/recherche" in caplog.text
+    # Ni dans la réponse, tant qu'à faire.
+    assert JETON not in refus.text
+    assert faux not in refus.text
+
+
+async def test_le_schema_declare_le_jeton_qu_il_faut_presenter(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Un schéma qui décrirait une API ouverte serait un schéma faux.
+
+    La garde étant un middleware, FastAPI ne peut pas la déduire : la déclaration
+    est ajoutée à la main, donc elle peut diverger. Ce test est ce qui l'en
+    empêche.
+    """
+    async with ouvrir_api(sessions_independantes) as appelant:
+        schema = (await appelant.get("/openapi.json")).json()
+
+    assert schema["components"]["securitySchemes"] == {
+        JETON_PORTEUR: {"type": "http", "scheme": "bearer"}
+    }
+    assert schema["security"] == [{JETON_PORTEUR: []}]
+    # Et le 401 fait partie du contrat de chaque opération.
+    for chemin in ("/disponibilites", "/courses", "/courses/recherche"):
+        assert "401" in schema["paths"][chemin]["post"]["responses"]
+
+
+def test_declarer_le_jeton_n_ampute_pas_le_reste_du_schema() -> None:
+    """Ajouter la sécurité ne doit rien retirer de ce que FastAPI produit.
+
+    Reconstruire le document en rappelant `get_openapi` à la main obligerait à
+    reproduire les arguments que FastAPI lui passe, et perdrait en silence tout
+    ce qu'on oublie. `routes` en premier : l'omettre vide `paths` sans un mot —
+    c'est `test_les_cinq_operations_ont_un_schema_declare` qui le rattrape.
+
+    `servers` est l'autre perte, et c'est celle que ce test tient. Ne pas se
+    fier au `root_path` pour la rattraper : deux mécanismes distincts s'y
+    croisent. `FastAPI.openapi()` passe `servers=self.servers` à `get_openapi`,
+    et la route `/openapi.json` se contente d'**ajouter** le `root_path` à ce
+    qu'elle reçoit — elle ne restaure jamais ce que le premier a laissé tomber.
+    Mesuré avec `app.servers = [{"url": "https://prod.example.com"}]` et un
+    wrapper amputant : sous `root_path=/api`, la réponse rend `[{"url": "/api"}]`
+    seul, et l'adresse de production a disparu du document dont un client se
+    génère.
+
+    Le test appelle donc `app.openapi()` directement, sans passer par la route :
+    c'est le chemin où `servers` se perd, et celui que le `root_path` ne masque
+    pas. Il est posé avant le premier appel, FastAPI mettant le document en cache
+    dès qu'il l'a calculé une fois.
+    """
+    app = creer_app()
+    app.servers = [{"url": "/api"}]
+
+    schema = app.openapi()
+
+    assert schema["servers"] == [{"url": "/api"}]
+    assert schema["info"]["summary"] == app.summary
+    # Sans quoi le test passerait aussi sur un schéma qui a perdu la sécurité.
+    assert schema["security"] == [{JETON_PORTEUR: []}]
 
 
 # --- Le montage lui-même -----------------------------------------------------
