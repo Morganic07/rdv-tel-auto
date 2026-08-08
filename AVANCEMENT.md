@@ -65,7 +65,7 @@ avant que le précédent soit entièrement coché.
 
 `backend/src/taxi/api.py`
 
-- [ ] **3.1 Les cinq opérations en REST**
+- [x] **3.1 Les cinq opérations en REST**
       Chaque opération répond en JSON avec un schéma déclaré ; les erreurs métier
       rendent un message lisible par un humain, pas une trace technique.
 - [ ] **3.2 Authentification par jeton**
