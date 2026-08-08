@@ -21,7 +21,9 @@ nomment un bug de conception.
 - *le classement des échecs*. `DicibleError` se relaie tel quel, le reste devient
   un 500 dont le corps ne dit rien de la panne. C'est la propriété que
   `erreurs.py` existe pour offrir, et la raison pour laquelle cette façade
-  n'énumère qu'une seule classe d'exception — voir plus bas.
+  n'énumère qu'une seule classe d'exception **du dépôt** — voir plus bas. Les
+  autres qu'elle nomme, `RequestValidationError` et `StarletteHTTPException`,
+  sont des mécanismes du cadre et ne disent rien du métier.
 
 **Un seul code pour tous les refus dicibles : 409.** Répartir 404, 409 et 422
 entre eux redonnerait à la façade la taxonomie que `erreurs.py` a refusé de
@@ -40,18 +42,21 @@ rendue en 422, comme les autres demandes mal formées.
 """
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from functools import partial
+from secrets import compare_digest
+from typing import Annotated, Any
 
 import httpx
-from fastapi import Depends, FastAPI, Request, status
+from fastapi import Depends, FastAPI, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.base import RequestResponseEndpoint
 
 from taxi import operations
 from taxi.adresses import Adresse, rechercher_adresse
@@ -97,12 +102,42 @@ MESSAGE_CLE_REEMPLOYEE = (
 # où `reserver` relira ce champ, c'est ce nom qui dira que la valeur est fausse.
 DUREE_IGNOREE = timedelta(seconds=1)
 
+# Ce que lit un appelant sans jeton valable. Il ne dit ni « jeton absent », ni
+# « jeton faux » : les deux se corrigent au même endroit — la configuration de
+# l'agent — et les distinguer n'apprendrait rien à celui qui a le droit
+# d'appeler, tout à celui qui essaie de deviner.
+MESSAGE_NON_AUTHENTIFIE = "Je ne peux pas traiter cette demande."
+
 # Un refus dicible n'est pas une panne : la requête était recevable, c'est l'état
 # du planning qui la refuse. 409 est le seul code qui dise cela sans prétendre
 # nommer laquelle des situations s'est produite.
 REFUS_DICIBLE = status.HTTP_409_CONFLICT
 DEMANDE_ILLISIBLE = status.HTTP_422_UNPROCESSABLE_CONTENT
+NON_AUTHENTIFIE = status.HTTP_401_UNAUTHORIZED
 PANNE = status.HTTP_500_INTERNAL_SERVER_ERROR
+
+
+def _jeton_presente(entete: str | None) -> str | None:
+    """Extrait le jeton d'un en-tête `Authorization: Bearer <jeton>`.
+
+    Rend `None` dès que l'en-tête manque, porte un autre schéma, ou ne fait
+    suivre le schéma d'aucune valeur — trois absences que l'appelant corrige de
+    la même façon, et qu'il n'y a donc aucune raison de distinguer.
+
+    Le nom du schéma est comparé sans tenir compte de la casse : la RFC 7235 le
+    déclare insensible, et `bearer` en minuscules est ce qu'envoient plusieurs
+    clients HTTP. Le refuser rendrait 401 sur un appel correct.
+
+    **Le jeton ne se lit que dans un en-tête, jamais dans l'URL.** Une chaîne de
+    requête traverse les journaux d'accès, les intermédiaires et l'historique —
+    c'est-à-dire exactement ce que la story interdit.
+    """
+    if not entete:
+        return None
+    schema, _, valeur = entete.partition(" ")
+    if schema.lower() != "bearer":
+        return None
+    return valeur.strip() or None
 
 
 def _nettoyer(valeur: str) -> str:
@@ -406,10 +441,58 @@ Sessions = Annotated[async_sessionmaker[AsyncSession], Depends(_fabrique)]
 ClientHttp = Annotated[httpx.AsyncClient, Depends(_client_http)]
 
 REPONSES_REFUS: dict[int | str, dict[str, object]] = {
+    NON_AUTHENTIFIE: {"model": Refus, "description": "Jeton absent ou invalide"},
     REFUS_DICIBLE: {"model": Refus, "description": "Refus à lire au client"},
     DEMANDE_ILLISIBLE: {"model": Refus, "description": "Demande illisible"},
     PANNE: {"model": Refus, "description": "Panne du backend"},
 }
+
+# Nom du schéma de sécurité dans le document OpenAPI.
+JETON_PORTEUR = "jetonCompagnie"
+
+
+def _declarer_le_jeton(originel: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Document OpenAPI, augmenté du schéma de sécurité que le middleware impose.
+
+    Sans cela le document décrirait une API ouverte, alors que toute requête sans
+    `Authorization: Bearer` rend 401 : un schéma qui ment sur ce qu'il faut pour
+    appeler est pire qu'un schéma absent, puisqu'on le croit.
+
+    La déclaration est ajoutée à la main parce que la garde est un middleware et
+    non une dépendance — FastAPI ne déduit la sécurité que de ces dernières, et
+    une dépendance ne couvrirait pas `/openapi.json` lui-même. Les deux mécanismes
+    restent donc à tenir alignés : c'est le prix de la couverture totale, et
+    `test_api.py` le vérifie plutôt que d'y faire confiance.
+
+    **On enveloppe `app.openapi`, on ne le réécrit pas.** Rappeler `get_openapi`
+    à la main oblige à reproduire la liste d'arguments que FastAPI lui passe, et
+    tout ce qu'on oublie disparaît du document — à commencer par `routes`, dont
+    l'oubli vide `paths` sans rien dire.
+
+    `servers` est l'autre perte, et elle ne se rattrape pas. Deux mécanismes s'y
+    croisent, qu'il ne faut pas confondre : `FastAPI.openapi()` passe
+    `servers=self.servers` à `get_openapi`, tandis que la route `/openapi.json`
+    **ajoute** le `root_path` à ce qu'elle reçoit. Le second ne restaure jamais
+    ce que le premier a laissé tomber. Mesuré, wrapper amputant et
+    `app.servers = [{"url": "https://prod.example.com"}]` : la réponse sous
+    `root_path=/api` rend `[{"url": "/api"}]` seul, et l'adresse de production a
+    disparu du document dont un client se génère.
+
+    `test_declarer_le_jeton_n_ampute_pas_le_reste_du_schema` tient cette
+    garantie, et `test_les_cinq_operations_ont_un_schema_declare` celle de
+    `paths` : les deux tombent sur un wrapper qui reconstruit au lieu d'envelopper.
+
+    La mise en cache reste celle de FastAPI, et le dict rendu est celui qu'il a
+    mis en cache — les appels suivants réécrivent les deux mêmes clés sur le même
+    objet.
+    """
+    schema = originel()
+    composants = schema.setdefault("components", {})
+    composants["securitySchemes"] = {
+        JETON_PORTEUR: {"type": "http", "scheme": "bearer"}
+    }
+    schema["security"] = [{JETON_PORTEUR: []}]
+    return schema
 
 
 async def _sur_refus_dicible(request: Request, exc: Exception) -> JSONResponse:
@@ -518,6 +601,64 @@ def creer_app(
         version="0.1.0",
         lifespan=cycle,
     )
+
+    @app.middleware("http")
+    async def exiger_le_jeton(
+        request: Request, suite: RequestResponseEndpoint
+    ) -> Response:
+        """Aucune requête n'atteint le routage sans le jeton de la compagnie.
+
+        **Un middleware et non une dépendance**, parce que la story dit « toute
+        route ». Une dépendance globale ne couvre que les routes déclarées :
+        `/openapi.json` et `/docs`, que FastAPI monte de son côté, resteraient
+        ouverts et publieraient la surface entière de l'API. Posé ici, le
+        contrôle précède le routage, donc une URL inconnue rend 401 et non 404 —
+        un attaquant sans jeton n'apprend même pas quelles routes existent.
+
+        **La comparaison est à temps constant.** Un `==` sur des chaînes
+        s'arrête au premier octet qui diffère : la durée de la réponse trahit
+        alors la longueur du préfixe correct, et le jeton se devine caractère par
+        caractère. `compare_digest` est écrit pour ne pas avoir cette fuite.
+
+        **Et elle porte sur des octets, pas sur des chaînes.** `compare_digest`
+        lève `TypeError` dès qu'une chaîne sort de l'ASCII : un `Authorization:
+        Bearer é` rendait alors 500, c'est-à-dire une panne annoncée à quiconque
+        frappe à la porte avec un accent — sans jeton, et sans rien connaître.
+        Encoder d'abord referme ce chemin, et ne change rien au cas nominal.
+
+        **En latin-1, et c'est le seul encodage juste.** Starlette décode les
+        en-têtes en latin-1 : chaque caractère de `presente` est donc un octet
+        reçu sur le fil, et le ré-encoder en latin-1 restitue ces octets à
+        l'identique. En UTF-8 — le défaut de `str.encode` —, un jeton configuré
+        `clé` produisait `b'cl\\xc3\\xa9'` côté attendu et `b'cl\\xc3\\x83\\xc2\\xa9'`
+        côté présenté, à partir des mêmes octets : un client parfaitement correct
+        se voyait refuser pour toujours, et le message étant muet par
+        construction, l'exploitant n'avait rien pour comprendre. Le miroir exact
+        du trou fermé juste au-dessus, du côté du jeton configuré cette fois.
+
+        `presente` venant d'un décodage latin-1, tous ses points de code tiennent
+        sur un octet : ce ré-encodage ne peut pas lever, donc il ne rouvre pas le
+        chemin du 500.
+
+        **Rien de ce qui est journalisé ne contient le jeton** — ni celui qui est
+        attendu, ni celui qui est présenté. La ligne d'avertissement nomme le
+        chemin, et c'est tout ce dont l'exploitant a besoin pour voir qu'on
+        frappe à la porte.
+        """
+        attendu = _reglages(request).backend_token.get_secret_value().encode()
+        presente = _jeton_presente(request.headers.get("authorization"))
+        if presente is None or not compare_digest(presente.encode("latin-1"), attendu):
+            _journal.warning("Appel sans jeton valable sur %s", request.url.path)
+            return JSONResponse(
+                status_code=NON_AUTHENTIFIE,
+                content=Refus(message=MESSAGE_NON_AUTHENTIFIE).model_dump(),
+                # Exigé par la RFC 7235 sur tout 401 : il dit au client comment
+                # s'authentifier plutôt que de le laisser deviner.
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return await suite(request)
+
+    app.openapi = partial(_declarer_le_jeton, app.openapi)  # type: ignore[method-assign]
     app.add_exception_handler(DicibleError, _sur_refus_dicible)
     app.add_exception_handler(RequestValidationError, _sur_demande_illisible)
     app.add_exception_handler(CleReutiliseeError, _sur_cle_reemployee)

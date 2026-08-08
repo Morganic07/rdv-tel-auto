@@ -26,6 +26,24 @@ def test_jeton_vide_refuse_le_demarrage(monkeypatch: pytest.MonkeyPatch) -> None
     assert "BACKEND_TOKEN est vide" in str(echec.value)
 
 
+def test_un_jeton_borde_d_espaces_est_nettoye(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sans ce nettoyage, l'API devenait inaccessible à tout le monde.
+
+    La façade compare une valeur tirée d'un en-tête `Authorization: Bearer …`,
+    où les espaces de bord ne survivent pas au découpage. Un `BACKEND_TOKEN`
+    qui les garde ne peut donc plus jamais coïncider : mesuré sur l'API réelle,
+    401 au jeton exact **comme** au jeton nettoyé — plus aucune valeur n'ouvrait
+    la porte, et le refus muet ne disait pas pourquoi.
+    """
+    monkeypatch.setenv("BACKEND_TOKEN", f"  {JETON}\t")
+
+    settings = charger()
+
+    assert settings.backend_token.get_secret_value() == JETON
+
+
 def test_valeurs_par_defaut(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BACKEND_TOKEN", JETON)
     settings = charger()
