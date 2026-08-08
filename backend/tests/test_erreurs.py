@@ -35,6 +35,7 @@ from taxi.operations import (
     HeurePasseeError,
     HorizonDepasseError,
     OperationError,
+    PropositionInvalideError,
     RejeuPerimeError,
     TropDeDemandesError,
 )
@@ -56,6 +57,7 @@ DICIBLES = (
     CourseIntrouvableError,
     CourseNonDeplacableError,
     CourseNonAnnulableError,
+    PropositionInvalideError,
     CreneauPrisError,
     RejeuPerimeError,
     ConflitCreneauError,
