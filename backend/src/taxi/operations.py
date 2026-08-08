@@ -31,6 +31,7 @@ from sqlalchemy.orm import selectinload
 from taxi.adresses import Adresse
 from taxi.config import Settings, get_settings
 from taxi.db import transaction_ecriture
+from taxi.erreurs import DicibleError
 from taxi.models import (
     Chauffeur,
     Client,
@@ -70,10 +71,15 @@ PROPOSITIONS_MAX = 3
 #
 # Mesuré : un planning saturé où chaque candidat échoue sur la marge — et non sur
 # un chevauchement, qui court-circuite avant tout appel — coûte 28 appels à OSRM,
-# sur 28 couples de points tous distincts. À 0,07 s l'appel, latence relevée sur
-# le service public, cela fait deux secondes : sans conséquence. À une seconde
+# sur 28 couples de points tous distincts. C'est un cas particulier, pas le pire :
+# `verifier_creneau` peut demander deux durées par candidat, ce qui porte le
+# plafond à une cinquantaine. À 0,07 s l'appel, latence relevée sur le service
+# public, les vingt-huit font deux secondes : sans conséquence. À une seconde
 # l'appel, service dégradé mais sous le délai de garde, cela fait vingt-huit
 # secondes, et le client a raccroché.
+#
+# Aucun test ne tient ces chiffres : ils bougeront si `PAS_PROPOSITION`,
+# `FENETRE_RECHERCHE` ou la taille de la flotte changent, et rien ne le dira.
 #
 # Huit secondes laissent quatre fois la marge du cas nominal. Le dépassement se
 # contrôle entre deux candidats et jamais au milieu de l'un d'eux : abandonner en
@@ -89,13 +95,17 @@ BUDGET_RECHERCHE = timedelta(seconds=8)
 # l'horloge, et l'heure demandée est déjà derrière. Mesuré — la recherche levait
 # `HeurePasseeError` sur le cas d'usage le plus courant d'une compagnie de taxi.
 #
-# Le même retard vaut pour `reserver`, où il couvre autre chose : le temps que
-# l'agent lise la proposition et que le client dise oui. Cinq minutes laissent
-# tenir une confirmation téléphonique et restent très loin d'une course d'hier.
+# Le même retard vaut pour `reserver` et `deplacer`, via `_verifier_bornes`, où
+# il couvre autre chose : le temps que l'agent lise la proposition et que le
+# client dise oui. Cinq minutes laissent tenir une confirmation téléphonique et
+# restent très loin d'une course d'hier.
 RETARD_TOLERE = timedelta(minutes=5)
 
 # Ces phrases sont lues à voix haute au client.
 MESSAGE_MEME_ENDROIT = "Le départ et la destination sont au même endroit."
+MESSAGE_TRAJET_INCALCULABLE = (
+    "Je n'arrive pas à calculer le trajet entre ces deux adresses."
+)
 MESSAGE_AUCUN_CHAUFFEUR = "Aucun chauffeur n'est en service en ce moment."
 MESSAGE_HEURE_PASSEE = (
     "Cette heure est déjà passée, je ne peux pas y placer une course."
@@ -107,6 +117,13 @@ MESSAGE_TROP_DE_DEMANDES = (
 )
 MESSAGE_COURSE_INTROUVABLE = "Je ne retrouve pas cette course dans le planning."
 MESSAGE_COURSE_ANNULEE = "Cette course a été annulée, il faut en réserver une nouvelle."
+# Ne nomme aucune cause : la garde se déclenche sur quatre états — course
+# absente, annulée, terminée, ou déplacée depuis. Dire « elle a été annulée »
+# serait juste aujourd'hui et faux le jour où le lot 6 marque les courses
+# terminées, ou dès qu'un déplacement intercalaire survient.
+MESSAGE_REJEU_PERIME = (
+    "Cette course n'est plus au planning telle que je vous l'avais confirmée."
+)
 # Le même état, deux phrases : le client entend ce qu'il ne peut plus faire, pas
 # une constatation générale sur sa course. Une formule commune coûterait le seul
 # mot qui rend la réponse utile.
@@ -118,7 +135,7 @@ MESSAGE_COURSE_TERMINEE_ANNULATION = (
 )
 
 
-class OperationError(RuntimeError):
+class OperationError(DicibleError):
     """Refus métier d'une opération, rédigé pour être lu au client.
 
     Même frontière que dans `planning.py` : ce qui dérive d'ici se dit au
@@ -177,6 +194,24 @@ class CourseNonAnnulableError(OperationError):
     """
 
 
+class RejeuPerimeError(OperationError):
+    """La clé est connue, mais la course qu'elle décrit n'est plus au planning.
+
+    Le rejeu d'une écriture rend le résultat mémorisé sans refaire le travail —
+    c'est tout l'objet de la clé d'idempotence. Encore faut-il que ce résultat
+    décrive encore la réalité : entre l'appel d'origine et son rejeu, la course
+    a pu être annulée, par le client lui-même ou par le pont Google.
+
+    Sans ce refus, l'agent confirmait « votre course est bien réservée » à propos
+    d'une ligne `ANNULEE`. Reproduit — c'est nommément ce que les conventions du
+    projet interdisent : il ne confirme jamais une course qu'il n'a pas obtenue.
+
+    D9 dit « un second appel identique rend le même résultat », pas « quel que
+    soit l'état du planning ». Rendre le cache périmé serait respecter la lettre
+    de la règle contre son objet.
+    """
+
+
 class CreneauPrisError(OperationError):
     """Le créneau a été pris entre la vérification et l'écriture.
 
@@ -190,11 +225,11 @@ class CreneauPrisError(OperationError):
 class _Intervalle:
     """Ce qui a un début et une durée sait dire sa fin.
 
-    Quatre résultats du module portent le même couple d'instants, et écrivaient
-    la même propriété à l'identique. La quatrième aurait été celle de
-    `deplacer` : une divergence de sémantique y serait passée inaperçue, la
-    classe portant deux instants de début dont un seul compte pour la fin. Les
-    champs restent déclarés dans chaque classe — une base sans `@dataclass` ne
+    Les résultats du module portent tous le même couple d'instants, et
+    écrivaient la même propriété à l'identique. Celle de `Deplacement` est la
+    seule où une divergence de sémantique serait passée inaperçue : la classe
+    porte deux instants de début, dont un seul compte pour la fin. Les champs
+    restent déclarés dans chaque classe — une base sans `@dataclass` ne
     contribue pas ses annotations, ce qui préserve l'ordre des paramètres.
 
     `Course.fin` reste à part : elle se calcule depuis `duree_trajet_s`, un
@@ -361,17 +396,25 @@ async def chercher_disponibilite(
     serait absurde de chercher un créneau vers une adresse qu'on s'apprête à
     faire corriger.
 
-    **Trois refus, qui se disent au téléphone.** `HorizonDepasseError` au-delà de
-    la limite de réservation, `HeurePasseeError` en arrière, et `OperationError`
-    si les deux points sont confondus — une course de durée nulle n'existe pas.
-    Cette dernière règle est ici et pas dans `trajets.py`, qui rend zéro sans
+    **Les refus, qui se disent au téléphone.** `HorizonDepasseError` au-delà de
+    la limite de réservation, `HeurePasseeError` en arrière, et deux
+    `OperationError` qu'il ne faut pas confondre : `MESSAGE_MEME_ENDROIT` quand
+    les deux points sont identiques — une course de durée nulle n'existe pas —,
+    `MESSAGE_TRAJET_INCALCULABLE` quand ils sont au contraire **distincts** et
+    qu'OSRM rend zéro, ce qui n'est pas la faute du client et se journalise.
+
+    La règle du même endroit est ici et pas dans `trajets.py`, qui rend zéro sans
     broncher : zéro y est le cas nominal du repositionnement, quand le chauffeur
     dépose un client et le reprend au même endroit. La refuser là-bas a été
     essayée, et refusait les allers-retours.
 
-    `budget` borne le temps passé dans cet appel — l'appel à OSRM pour la durée
-    de la course y compris, parce que c'est là qu'un service lent se signale en
-    premier ; à défaut, `BUDGET_RECHERCHE`. Le contrôle se fait entre deux
+    `budget` **compte** le temps passé dans cet appel — l'appel à OSRM pour la
+    durée de la course y compris, parce que c'est là qu'un service lent se
+    signale en premier ; à défaut, `BUDGET_RECHERCHE`. Il ne le borne pas : le
+    contrôle ne se déclenche jamais avant le premier candidat, et rien
+    n'interrompt un appel en cours. Un OSRM à cinq secondes dépasse donc un
+    budget d'une seconde, à chaque fois. Ce qui est borné, c'est le nombre de
+    candidats essayés après le premier. Le contrôle se fait entre deux
     candidats, jamais au milieu de l'un d'eux :
     s'arrêter après avoir vérifié deux chauffeurs sur trois ferait répondre
     « aucun chauffeur n'est libre » sans les avoir tous regardés, soit un refus
@@ -395,12 +438,16 @@ async def chercher_disponibilite(
     C'est la traduction, ici, de la séquence en deux passes du contrat de
     concurrence : chercher sur une session, écrire sur une autre.
 
-    **Ce que coûte un appel, mesuré.** Jusqu'à neuf créneaux candidats fois le
-    nombre de chauffeurs. Sur un planning saturé, cela fait **28 appels à OSRM
-    sur 28 couples de points tous distincts** : le cache de `trajets.py` ne sert
-    rien d'un candidat à l'autre, contrairement à ce que ce commentaire affirmait
-    avant d'être mesuré. La raison est que la course voisine précédente change
-    quand le candidat glisse, donc le couple de points aussi — seul le départ
+    **Ce que coûte un appel.** Jusqu'à neuf créneaux candidats fois le nombre de
+    chauffeurs, et `verifier_creneau` peut demander deux durées par candidat —
+    celle du repositionnement d'avant et celle d'après. Le pire cas est donc de
+    l'ordre de la cinquantaine d'appels, pas de la trentaine. Le cas mesuré ci-
+    dessus, vingt-huit, est celui où seule la marge sur la course précédente
+    échoue.
+
+    Le cache de `trajets.py` n'y sert à rien d'un candidat à l'autre : la course
+    voisine précédente change quand le candidat glisse, donc le couple de points
+    aussi — seul le départ
     demandé est fixe, et il ne fait qu'une moitié du couple.
 
     À 0,07 s l'appel — latence relevée sur le service public — le balayage complet
@@ -422,9 +469,9 @@ async def chercher_disponibilite(
 
     # Ramenés en UTC tout de suite, et pas seulement « avec fuseau ». Ajouter un
     # timedelta à un instant porté par un fuseau à heure d'été fait de
-    # l'arithmétique en heure MURALE : dans la nuit du 29 mars 2026, les candidats
-    # partaient de 01 h 45 +01:00 et arrivaient à 03 h 00 +02:00, qui vaut
-    # 01 h 00 UTC — un recul d'une heure, et quatre candidats rejouant des
+    # l'arithmétique en heure MURALE : dans la nuit du 29 mars 2026, le candidat
+    # 02 h 45 +01:00 valait 01 h 45 UTC et le suivant, 03 h 00 +02:00, valait
+    # 01 h 00 UTC — un recul de 45 minutes, et quatre candidats rejouant des
     # instants déjà proposés. Mesuré. En UTC, où aucun décalage ne change, le pas
     # de quinze minutes est absolu.
     heure_souhaitee = heure_souhaitee.astimezone(UTC)
@@ -450,9 +497,28 @@ async def chercher_disponibilite(
     # Avant toute lecture du planning : sans durée de course, aucun créneau ne se
     # construit, et une panne d'OSRM ici doit se dire tout de suite plutôt qu'au
     # bout de trois chauffeurs vérifiés.
+    # « Même endroit » se tranche sur les coordonnées, jamais sur la durée. OSRM
+    # rattache chaque point au nœud routier le plus proche : deux adresses
+    # distinctes de la même rue peuvent s'y confondre et rendre zéro. `trajets.py`
+    # documente ce faux positif comme déjà observé — « le client qui rappelait
+    # pour son retour s'entendait dire "le départ et la destination sont au même
+    # endroit", à propos d'une course dont les deux bouts sont distants de
+    # 900 mètres ». Le contrôle a migré ici ; sans cette ligne, le faux positif
+    # aurait migré avec lui.
+    if depart == destination:
+        raise OperationError(MESSAGE_MEME_ENDROIT)
+
     duree = await duree_trajet(depart, destination, settings=reglages, client=client)
     if duree < timedelta(seconds=1):
-        raise OperationError(MESSAGE_MEME_ENDROIT)
+        # Points distincts, durée nulle : c'est OSRM qui ne sait pas répondre,
+        # pas le client qui se trompe. Deux causes, deux phrases — et un
+        # avertissement, sans quoi l'exploitant ne verrait jamais passer le cas.
+        _journal.warning(
+            "OSRM rend une durée nulle entre deux points distincts (%r → %r)",
+            depart,
+            destination,
+        )
+        raise OperationError(MESSAGE_TRAJET_INCALCULABLE)
 
     chauffeurs = list(
         (
@@ -575,6 +641,19 @@ async def _premier_disponible(
     ceux qu'on n'a pas retenus, pendant que le client patiente. L'ordre est
     stable pour que deux appels identiques rendent la même réponse.
 
+    **Cette stabilité-là n'est tenue par aucun test, et elle ne peut pas
+    l'être.** `retrouver_courses` a rencontré le même piège — un `ORDER BY`
+    retiré par mutation sans qu'un seul test bronche — et l'a fermé en triant en
+    Python. Ici la parade ne s'applique pas : `Chauffeur.id` est un
+    `INTEGER PRIMARY KEY`, donc un alias de `rowid`, et l'ordre naturel de SQLite
+    est déjà celui des identifiants. Vérifié en insérant trois chauffeurs dans le
+    désordre : avec ou sans `order_by`, la requête rend la même liste.
+
+    Un test écrit ici passerait donc quoi qu'il arrive, y compris sur un code qui
+    aurait perdu sa garantie — le faux test que ce projet traque ailleurs.
+    L'`order_by` reste, parce qu'il documente l'intention et protège d'un moteur
+    qui ne se comporterait pas comme SQLite.
+
     `ChauffeurIndisponibleError` n'est délibérément pas rattrapée. Elle ne peut
     pas survenir ici — la liste vient d'une requête filtrée sur `actif`, et rien
     ne modifie la colonne entre les deux —, donc l'attraper serait écrire une
@@ -588,7 +667,21 @@ async def _premier_disponible(
             await verifier_creneau(
                 session, chauffeur, creneau, settings=reglages, client=client
             )
-        except ConflitCreneauError:
+        except ConflitCreneauError as refus:
+            # Chemin nominal, donc `debug` et non `warning` : un chauffeur occupé
+            # n'est pas une anomalie. Mais sans cette trace, c'est le seul refus
+            # du module dont la cause est détruite — quand « aucun chauffeur
+            # n'est libre entre 16 h et 18 h » remonte, rien ne distingue un
+            # planning saturé d'une `MARGE_REPOSITIONNEMENT_MIN` mal réglée à
+            # quatre heures, qui refuserait tous les candidats pour tous les
+            # chauffeurs avec exactement la même sortie visible.
+            _journal.debug(
+                "Créneau de %s refusé pour %s : course %d, manque %s",
+                creneau.debut.isoformat(),
+                chauffeur.nom,
+                refus.course_id,
+                refus.manque,
+            )
             continue
         except ItineraireIntrouvableError as erreur:
             # Aucune route entre la course précédente de ce chauffeur et le
@@ -604,7 +697,7 @@ async def _premier_disponible(
             # chaque chauffeur ait une course précédente à destination injoignable,
             # ce que `reserver` ne pourra pas écrire puisqu'il validera par le même
             # OSRM ; il y faudrait une donnée corrompue ou le pont Google du lot 6.
-            # Les avertissements ci-dessous en gardent la trace.
+            # L'avertissement ci-dessous en garde la trace.
             _journal.warning(
                 "Repositionnement impossible pour %s vers le créneau de %s (%s)",
                 chauffeur.nom,
@@ -647,7 +740,8 @@ async def reserver(
     et en écrire une autre. La troncature raccourcit la course, donc elle ne peut
     pas créer un conflit que la vérification aurait manqué.
 
-    **Quatre refus, tous dicibles.** `ConflitCreneauError` si le créneau n'est
+    **Les refus, tous dicibles.** `RejeuPerimeError` si la clé est connue mais
+    que la course a changé depuis, `ConflitCreneauError` si le créneau n'est
     plus tenable — c'est le cas nominal quand un autre appel a gagné la course —,
     `ChauffeurIndisponibleError` si le chauffeur a été retiré du service entre la
     recherche et l'accord du client, `CreneauPrisError` quand la collision est
@@ -682,6 +776,7 @@ async def reserver(
     entre deux rejeux simultanés.
     """
     reglages = settings or get_settings()
+    cle_idempotence = _cle_valide(cle_idempotence)
 
     numero = telephone.strip()
     nom = prenom.strip()
@@ -728,28 +823,28 @@ async def reserver(
     #
     # C'est aussi ce qui évite les deux appels à OSRM de la passe 1 — mais ce
     # n'est que le bénéfice secondaire, pas la raison de l'ordre.
-    empreinte = ""
+    # Calculée sans condition, comme dans `deplacer` et `annuler`. Une garde
+    # évitait un sha256 sur les appels sans clé, au prix d'une chaîne vide qui ne
+    # voulait rien dire et d'une structure différente des deux autres opérations
+    # — pour un coût invisible à côté des deux appels à OSRM qui suivent.
+    empreinte = _empreinte(
+        {
+            "telephone": numero,
+            "prenom": nom,
+            "depart": depart.libelle,
+            "destination": destination.libelle,
+            "debut": creneau.debut,
+            "chauffeur_id": proposition.chauffeur_id,
+        }
+    )
     if cle_idempotence is not None:
-        # Calculée sous la garde : deux `asdict` et un sha256 pour rien à chaque
-        # réservation sans clé, c'est-à-dire sur tout le chemin nominal du lot 2.
-        # La chaîne vide n'est jamais lue — les trois usages sont gardés par la
-        # même condition que celle-ci.
-        empreinte = _empreinte(
-            {
-                "telephone": numero,
-                "prenom": nom,
-                "depart": depart.libelle,
-                "destination": destination.libelle,
-                "debut": creneau.debut,
-                "chauffeur_id": proposition.chauffeur_id,
-            }
-        )
         async with fabrique() as relecture:
             connu = await _resultat_memorise(
                 relecture, cle_idempotence, "reserver", empreinte, Reservation
             )
-        if connu is not None:
-            return connu
+            if connu is not None:
+                await _refuser_si_rejeu_perime(relecture, connu)
+                return connu
 
     _verifier_bornes(creneau, instant, reglages)
 
@@ -782,6 +877,7 @@ async def reserver(
                     ecriture, cle_idempotence, "reserver", empreinte, Reservation
                 )
                 if connu is not None:
+                    await _refuser_si_rejeu_perime(ecriture, connu)
                     return connu
             chauffeur = await _chauffeur(ecriture, proposition.chauffeur_id)
             await verifier_creneau(
@@ -885,7 +981,8 @@ async def deplacer(
     serait refusé au motif que le chauffeur conduit déjà, à savoir cette
     course-là.
 
-    **Cinq refus, tous dicibles.** `CourseIntrouvableError`,
+    **Les refus, tous dicibles.** `RejeuPerimeError` si la clé est connue mais
+    que la course a changé depuis ; `CourseIntrouvableError`,
     `CourseNonDeplacableError`, `HeurePasseeError` et `HorizonDepasseError` avant
     toute lecture du planning ; puis `ConflitCreneauError` ou
     `ChauffeurIndisponibleError`, `CreneauPrisError` si la collision est
@@ -910,6 +1007,7 @@ async def deplacer(
     rend le résultat d'origine, celui qui oppose les deux horaires.
     """
     reglages = settings or get_settings()
+    cle_idempotence = _cle_valide(cle_idempotence)
 
     # Avant tout `astimezone`, qui sur un instant naïf suppose silencieusement
     # l'heure locale de la machine — deux heures d'écart en été, sur les deux
@@ -937,8 +1035,9 @@ async def deplacer(
             connu = await _resultat_memorise(
                 relecture, cle_idempotence, "deplacer", empreinte, Deplacement
             )
-        if connu is not None:
-            return connu
+            if connu is not None:
+                await _refuser_si_rejeu_perime(relecture, connu)
+                return connu
 
     # Passe 1, hors transaction : c'est celle qui parle à OSRM. Elle refuse tôt,
     # avant d'avoir pris le moindre verrou, et remplit le cache pour la seconde.
@@ -970,6 +1069,7 @@ async def deplacer(
                     ecriture, cle_idempotence, "deplacer", empreinte, Deplacement
                 )
                 if connu is not None:
+                    await _refuser_si_rejeu_perime(ecriture, connu)
                     return connu
             # Relue et non transportée depuis la passe 1 : entre les deux, elle a
             # pu être annulée, ou déplacée par le pont Google du lot 6. Un objet
@@ -1068,11 +1168,11 @@ async def annuler(
     créneau, avec `deja_annulee` à vrai. Le cas est celui d'une ligne coupée : le
     client rappelle et redemande la même chose, et lui répondre par une erreur
     ferait traiter à l'agent un faux échec là où le monde est déjà dans l'état
-    voulu. C'est l'idempotence naturelle de l'opération, distincte de celle de la
-    story 2.6, qui portera sur des clés fournies par l'appelant et couvrira les
+    voulu. C'est l'idempotence naturelle de l'opération, distincte de celle de
+    `cle_idempotence`, qui porte sur une clé fournie par l'appelant et couvre les
     écritures qui, elles, créeraient un doublon.
 
-    **Deux refus, tous deux dicibles.** `CourseIntrouvableError` sur un
+    **Les refus, tous dicibles.** `CourseIntrouvableError` sur un
     identifiant inconnu, `CourseNonAnnulableError` sur une course déjà terminée —
     l'annuler ne rendrait aucun créneau, le trajet ayant eu lieu. Et
     `TropDeDemandesError` si le verrou reste inaccessible, ce qui peut arriver
@@ -1100,6 +1200,8 @@ async def annuler(
     les cinq signatures ferait deux paramètres morts, que le lot 3 croirait
     utiles.
     """
+    cle_idempotence = _cle_valide(cle_idempotence)
+
     # Avant tout `astimezone`, qui sur un naïf suppose l'heure locale de la
     # machine : la garde « déjà terminée » porterait deux heures à côté en été.
     if instant_reference is not None and instant_reference.tzinfo is None:
@@ -1267,7 +1369,21 @@ async def _chauffeur(session: AsyncSession, chauffeur_id: int) -> Chauffeur:
     """Charge le chauffeur d'une proposition, ou dit que la proposition ment.
 
     Un identifiant inconnu est une faute de programmation, pas un refus métier :
-    il vient d'une `Proposition` que ce module a lui-même construite.
+    la `Proposition` qui le porte vient de ce module, `chercher_disponibilite`
+    étant aujourd'hui son seul producteur.
+
+    **Ce raisonnement a une date de péremption, et c'est le lot 3.** Dès que
+    `reserver` est exposé en HTTP, la `Proposition` est reconstruite depuis du
+    JSON entre la recherche et la réservation — elle ne survit pas autrement à un
+    aller-retour réseau. Un `chauffeur_id` périmé devient alors une donnée
+    d'appelant, et cette `ValueError` un 500 sur ce qui devrait être un refus
+    dicible, comme `CourseIntrouvableError` l'est déjà pour `course_id` avec
+    exactement le même raisonnement.
+
+    La docstring de `reserver` anticipe ce moment en se disant « frontière
+    publique » ; les deux ne peuvent pas être vraies en même temps. Celle-ci
+    décrit ce qui est, la sienne ce qui vient. À rouvrir en 3.2, avec la
+    validation des coordonnées d'`Adresse`, qui souffre du même défaut.
     """
     chauffeur = await session.get(Chauffeur, chauffeur_id)
     if chauffeur is None:
@@ -1296,6 +1412,70 @@ async def _course_deplacable(
     if course.statut is StatutCourse.TERMINEE or course.fin <= instant:
         raise CourseNonDeplacableError(MESSAGE_COURSE_TERMINEE_DEPLACEMENT)
     return course
+
+
+def _cle_valide(cle_idempotence: str | None) -> str | None:
+    """Refuse une clé vide et rend la clé nettoyée, jamais la brute.
+
+    Deux défauts fermés d'un coup, et le second est le plus vicieux :
+
+    1. la chaîne vide n'est pas une absence de clé. Les trois opérations testent
+       `is not None`, donc `""` passait et devenait clé primaire — deux appels
+       sans rapport que le lot 3 transmettrait avec un en-tête vide auraient
+       partagé la même ;
+    2. `"appel-42"` et `"appel-42 "` sont deux clés distinctes. Rendre la valeur
+       nettoyée au lieu de la seule décision évite qu'un espace de bord, dans un
+       en-tête HTTP recopié à la main, pose la deuxième course que la clé existe
+       pour empêcher. `reserver` normalise déjà `telephone` et `prenom` de la
+       même façon, vingt lignes plus bas.
+
+    `ValueError` et non refus dicible : c'est l'appelant qui a un bug, et le
+    client n'a rien à entendre là-dessus.
+    """
+    if cle_idempotence is None:
+        return None
+    nettoyee = cle_idempotence.strip()
+    if not nettoyee:
+        raise ValueError(
+            "clé d'idempotence vide : elle deviendrait une clé partagée entre "
+            "deux demandes sans rapport"
+        )
+    return nettoyee
+
+
+async def _refuser_si_rejeu_perime(
+    session: AsyncSession, memorise: Reservation | Deplacement
+) -> None:
+    """Vérifie que le résultat mémorisé décrit encore la course qu'il nomme.
+
+    Pas seulement qu'elle existe : **qu'elle est toujours celle qu'on a
+    confirmée**. Le premier jet ne contrôlait que le statut, et laissait donc
+    passer le cas mesuré suivant — course réservée à 14 h avec la clé, décalée à
+    16 h par un appel ultérieur, puis rejeu de la réservation : la course est
+    bien `PREVUE`, la garde passait, et l'agent lisait « votre course de
+    14 heures est bien réservée » sur un planning qui disait 16 h. La fausse
+    confirmation revenait par la porte que la garde était censée fermer.
+
+    Le créneau est donc comparé lui aussi. `deplacer` et le pont Google du lot 6
+    écrivent tous deux sur ces colonnes ; ce sont les deux seules qui décident de
+    ce que l'agent prononce.
+
+    Appelée aux deux endroits où `reserver` et `deplacer` rendent leur cache :
+    avant la passe 1, et de nouveau sous le verrou. La seconde n'est pas une
+    redite — c'est la seule qui exclut qu'une écriture concurrente se glisse
+    entre la lecture de clé et la réponse.
+
+    `annuler` n'en a pas besoin : son résultat mémorisé décrit une course
+    annulée, et elle le reste. Le rejeu y est vrai par nature.
+    """
+    course = await session.get(Course, memorise.course_id)
+    if (
+        course is None
+        or course.statut is not StatutCourse.PREVUE
+        or course.debut != memorise.debut
+        or course.duree_trajet_s != int(memorise.duree.total_seconds())
+    ):
+        raise RejeuPerimeError(MESSAGE_REJEU_PERIME)
 
 
 async def _course(session: AsyncSession, course_id: int) -> Course:
@@ -1391,8 +1571,11 @@ async def _memoriser(
 def _empreinte(charge: dict[str, Any]) -> str:
     """Résume les arguments d'une demande, pour reconnaître qu'elle a changé.
 
-    Les clés sont triées : deux appels identiques doivent produire la même
-    empreinte quel que soit l'ordre de construction du dictionnaire. Les instants
+    `sort_keys` ne change rien aujourd'hui — les trois charges sont des
+    littéraux, donc d'ordre fixe — et n'est donc tenu par aucun test. Il reste
+    parce qu'une charge construite dynamiquement le jour où une opération
+    d'écriture s'ajoute cesserait sinon de produire la même empreinte d'un appel
+    à l'autre, sans que rien ne le signale. Les instants
     sont ramenés en UTC avant d'être écrits, sans quoi la même heure exprimée
     dans deux fuseaux donnerait deux empreintes et ferait passer un rejeu
     légitime pour un réemploi.
@@ -1437,8 +1620,10 @@ def _texte_stable(valeur: Any) -> str:
     """
     if isinstance(valeur, datetime):
         return valeur.astimezone(UTC).isoformat()
-    if isinstance(valeur, timedelta):
-        return f"{valeur.total_seconds()}s"
+    # Pas de branche `timedelta` : aucune charge n'en porte, la durée ayant été
+    # délibérément écartée de l'empreinte. En ajouter une « au cas où » serait du
+    # code que rien n'exécute — et qui masquerait, le jour où une durée entrerait
+    # dans une charge, la question de savoir si elle doit y entrer.
     raise TypeError(f"valeur non sérialisable dans une empreinte : {valeur!r}")
 
 

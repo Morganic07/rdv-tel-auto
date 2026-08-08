@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 
 from taxi.config import Settings, get_settings
+from taxi.erreurs import DicibleError
 
 _journal = logging.getLogger(__name__)
 
@@ -87,18 +88,53 @@ ROLES = ("du départ", "de la destination")
 
 
 class TrajetError(RuntimeError):
-    """Échec d'un calcul de durée de trajet."""
+    """Échec d'un calcul de durée de trajet.
+
+    Famille technique : elle dit d'où vient l'échec, pas ce qu'on en fait. La
+    dicibilité est portée séparément par `DicibleError`, parce que les deux
+    axes sont indépendants — et que cette famille-ci est justement la seule du
+    dépôt où ils ne coïncident pas.
+    """
 
 
 class DemandeTrajetInvalideError(TrajetError):
-    """Les points fournis ne sont pas des coordonnées exploitables."""
+    """Les points fournis ne sont pas des coordonnées exploitables.
+
+    **Seule de sa famille à n'être pas dicible**, et c'est délibéré : son
+    message nomme une coordonnée — « La latitude (999.0) n'est pas une
+    coordonnée valable » — à propos d'un point qui peut appartenir à la jambe de
+    repositionnement d'un autre client. Elle signale une donnée corrompue, pas
+    un refus métier, et se traite comme une `ValueError` : elle se corrige.
+
+    **Trois chemins la lèvent, et deux viennent de l'appelant.** `adresses.py`
+    la rattrape à l'entrée des données de la BAN et la convertit en
+    `ServiceAdressesIndisponibleError` ; ce chemin-là est fermé. Les deux autres
+    ne le sont pas :
+
+    1. `reserver` construit ses `Point` depuis les `Adresse` qu'on lui tend, et
+       `Adresse` n'a pas de `__post_init__` : ses coordonnées ne sont validées
+       nulle part. Vérifié — une `Adresse` de latitude 999 se construit sans un
+       mot, et le `Point` lève ensuite.
+    2. La façade construit elle-même les `Point` de `chercher_disponibilite`,
+       donc l'erreur y naît avant même d'entrer dans `operations.py`.
+    3. La reconstruction d'un `Point` depuis une course en base, que les
+       `CheckConstraint` de `models.py` ferment — sauf sur une base antérieure à
+       leur ajout, faute de migrations.
+
+    Le classement en indicible reste juste : une coordonnée hors bornes est une
+    donnée corrompue, pas un refus à prononcer. Mais il a une conséquence que le
+    lot 3 doit connaître — **une saisie client aberrante rendra 500 s'il ne
+    valide pas ses coordonnées à l'entrée**. C'est le même angle que le contrat
+    de provenance de `Proposition` : la frontière publique ne fait pas confiance
+    à ce qu'on lui tend, et il faut l'écrire là où elle est, pas ici.
+    """
 
 
-class ItineraireIntrouvableError(TrajetError):
+class ItineraireIntrouvableError(TrajetError, DicibleError):
     """OSRM ne relie pas ces deux points par la route."""
 
 
-class ServiceTrajetsIndisponibleError(TrajetError):
+class ServiceTrajetsIndisponibleError(TrajetError, DicibleError):
     """OSRM n'a pas répondu, ou a répondu quelque chose d'inexploitable."""
 
 

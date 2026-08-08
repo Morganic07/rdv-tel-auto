@@ -11,10 +11,9 @@ l'horloge et qu'aucun chauffeur ne peut enchaîner. C'est la seule règle du
 projet dont une erreur ne se voit pas en test unitaire mais sur le trottoir, un
 client qui attend.
 
-Elle vit ici et nulle part ailleurs. `operations.py`, `api.py` et le pont Google
-n'existent pas encore ; quand ils viendront, ils appelleront `verifier_creneau`
-sans la réécrire. Une deuxième implémentation, fût-elle identique le jour où on
-l'écrit, divergera.
+Elle vit ici et nulle part ailleurs. `operations.py` l'appelle sans la
+réécrire, et `api.py` comme le pont Google feront de même quand ils viendront.
+Une deuxième implémentation, fût-elle identique le jour où on l'écrit, divergera.
 """
 
 import math
@@ -27,6 +26,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from taxi.config import Settings, get_settings
+from taxi.erreurs import DicibleError
 from taxi.models import DUREE_COURSE_MAX_S, Chauffeur, Course, StatutCourse
 from taxi.trajets import DUREE_MAX_S, Point, duree_trajet
 
@@ -93,7 +93,7 @@ class Creneau:
         return self.debut + self.duree
 
 
-class ChauffeurIndisponibleError(RuntimeError):
+class ChauffeurIndisponibleError(DicibleError):
     """Le chauffeur ne prend pas de course, quel que soit le créneau.
 
     Distincte du conflit : aucun décalage n'y changera rien, et il n'y a pas de
@@ -103,7 +103,7 @@ class ChauffeurIndisponibleError(RuntimeError):
     """
 
 
-class ConflitCreneauError(RuntimeError):
+class ConflitCreneauError(DicibleError):
     """Le créneau demandé n'est pas tenable pour ce chauffeur.
 
     Le message est rédigé pour être lu à voix haute au client : il nomme le
@@ -122,6 +122,14 @@ class ConflitCreneauError(RuntimeError):
     def __init__(
         self, message: str, *, course_id: int, manque: timedelta | None
     ) -> None:
+        # L'invariant que le paragraphe ci-dessus énonce, tenu ici plutôt que
+        # laissé à la bonne volonté des trois sites d'appel. Il a un bug nommé en
+        # aval — « `deplacer` aurait proposé un décalage nul » —, et `manque` est
+        # calculé par une soustraction d'instants : rien ne garantit sa stricte
+        # positivité si les gardes en amont évoluent. `Creneau` applique déjà la
+        # même discipline à sa durée.
+        if manque is not None and manque <= timedelta():
+            raise ValueError(f"temps manquant nul ou négatif : {manque}")
         super().__init__(message)
         self.course_id = course_id
         self.manque = manque
@@ -151,13 +159,16 @@ async def verifier_creneau(
     téléphone. Le contrat est donc : `ConflitCreneauError` et ses voisines se
     disent, `ValueError` se corrige.
 
-    Une exception à cette frontière, et elle ne se déduit pas de la classe :
-    `DemandeTrajetInvalideError` levée en reconstruisant un `Point` depuis une
-    course déjà en base. C'est une `TrajetError`, donc du côté « se dit » — mais
-    son message nomme une coordonnée, à propos d'une course qui n'est pas celle
-    du client au téléphone. Elle signale une donnée corrompue, pas un refus
-    métier, et se traite comme une `ValueError` : elle se corrige. Les
-    `CheckConstraint` sur les colonnes la rendent impossible sur une base créée
+    Cette frontière se déduit désormais de la classe : ce qui dérive de
+    `DicibleError` se dit, le reste se corrige. Un appelant n'a plus à connaître
+    la liste — c'est tout l'objet de `taxi/erreurs.py`.
+
+    Le cas qui faisait exception y est rangé du bon côté :
+    `DemandeTrajetInvalideError`, levée en reconstruisant un `Point` depuis une
+    course en base, est une `TrajetError` sans être dicible — son message nomme
+    une coordonnée, à propos d'une course qui n'est pas celle du client au
+    téléphone. Elle signale une donnée corrompue, pas un refus métier. Les
+    `CheckConstraint` sur les colonnes ferment ce chemin-ci sur une base créée
     après leur ajout ; sur une base antérieure, faute de migrations, non.
 
     `course_ignoree` sert au déplacement : la course qu'on décale ne doit pas se
