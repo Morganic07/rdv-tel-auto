@@ -43,3 +43,12 @@ select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "RUF"]
 python_version = "3.12"
 files = ["backend/src"]
 strict = true
+
+[tool.coverage.run]
+# SQLAlchemy en asynchrone exécute le code ORM à travers un pont greenlet. Sans
+# cette ligne, coverage n'y voit pas les frames et déclare non couvertes des
+# lignes que les tests traversent — mesuré sur la traduction IntegrityError →
+# CreneauPrisError de `deplacer`, exercée par un test et pourtant rapportée
+# manquante. Un rapport qui invente des trous en cache de vrais.
+concurrency = ["greenlet", "thread"]
+source = ["backend/src/taxi"]

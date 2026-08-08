@@ -8,7 +8,14 @@ from sqlalchemy.exc import IntegrityError, InvalidRequestError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from taxi.models import Chauffeur, Client, Course, EntreeJournal, StatutCourse
+from taxi.models import (
+    Chauffeur,
+    Client,
+    Course,
+    EntreeJournal,
+    OperationIdempotente,
+    StatutCourse,
+)
 
 PARIS = ZoneInfo("Europe/Paris")
 _compteur = itertools.count(1)
@@ -128,11 +135,32 @@ async def test_un_telephone_client_est_unique(session: AsyncSession) -> None:
 
 
 async def test_une_cle_d_idempotence_ne_sert_qu_une_fois(session: AsyncSession) -> None:
-    await poser_course(session, cle_idempotence="appel-42")
+    """C'est la base qui tranche entre deux rejeux, pas le code applicatif.
+
+    La clé porte la clé primaire de `idempotence` : deux appels simultanés
+    passent forcément l'un après l'autre sous le verrou d'écriture, et le second
+    se heurte à la contrainte plutôt que de mémoriser un second résultat pour la
+    même demande.
+
+    La colonne portait autrefois sur `course`. Elle ne pouvait retenir qu'une clé
+    par course, alors qu'une même course est réservée, déplacée puis annulée —
+    trois écritures, trois clés.
+    """
+    session.add(
+        OperationIdempotente(
+            cle="appel-42", operation="reserver", empreinte="abc", resultat="{}"
+        )
+    )
+    await session.flush()
+    session.add(
+        OperationIdempotente(
+            cle="appel-42", operation="reserver", empreinte="abc", resultat="{}"
+        )
+    )
     # La contrainte est nommée dans l'assertion : sans cela le test passerait
     # aussi bien sur n'importe quelle autre violation d'unicité.
-    with pytest.raises(IntegrityError, match="cle_idempotence"):
-        await poser_course(session, cle_idempotence="appel-42")
+    with pytest.raises(IntegrityError, match=r"idempotence\.cle"):
+        await session.flush()
 
 
 async def test_la_base_refuse_un_statut_inconnu(session: AsyncSession) -> None:

@@ -11,10 +11,9 @@ l'horloge et qu'aucun chauffeur ne peut enchaîner. C'est la seule règle du
 projet dont une erreur ne se voit pas en test unitaire mais sur le trottoir, un
 client qui attend.
 
-Elle vit ici et nulle part ailleurs. `operations.py`, `api.py` et le pont Google
-n'existent pas encore ; quand ils viendront, ils appelleront `verifier_creneau`
-sans la réécrire. Une deuxième implémentation, fût-elle identique le jour où on
-l'écrit, divergera.
+Elle vit ici et nulle part ailleurs. `operations.py` l'appelle sans la
+réécrire, et `api.py` comme le pont Google feront de même quand ils viendront.
+Une deuxième implémentation, fût-elle identique le jour où on l'écrit, divergera.
 """
 
 import math
@@ -27,6 +26,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from taxi.config import Settings, get_settings
+from taxi.erreurs import DicibleError
 from taxi.models import DUREE_COURSE_MAX_S, Chauffeur, Course, StatutCourse
 from taxi.trajets import DUREE_MAX_S, Point, duree_trajet
 
@@ -93,7 +93,7 @@ class Creneau:
         return self.debut + self.duree
 
 
-class ChauffeurIndisponibleError(RuntimeError):
+class ChauffeurIndisponibleError(DicibleError):
     """Le chauffeur ne prend pas de course, quel que soit le créneau.
 
     Distincte du conflit : aucun décalage n'y changera rien, et il n'y a pas de
@@ -103,13 +103,15 @@ class ChauffeurIndisponibleError(RuntimeError):
     """
 
 
-class ConflitCreneauError(RuntimeError):
+class ConflitCreneauError(DicibleError):
     """Le créneau demandé n'est pas tenable pour ce chauffeur.
 
     Le message est rédigé pour être lu à voix haute au client : il nomme le
-    chauffeur, la course qui bloque et le temps qui manque. `course_id` et
-    `manque` sont là pour l'appelant — `deplacer` proposera une alternative à
-    partir du temps manquant, il ne va pas le relire dans une phrase.
+    chauffeur, la course qui bloque et le temps qui manque. `deplacer` le laisse
+    traverser tel quel — c'est lui que l'agent lit. `course_id` et `manque`
+    restent pour l'appelant qui voudrait en faire autre chose qu'une phrase :
+    proposer un décalage du temps manquant, ou désigner la course en cause. Les
+    relire dans le message serait analyser ce qu'on vient d'écrire.
 
     `manque` vaut `None` sur un chevauchement, et jamais zéro : un recouvrement
     ne se répare pas en décalant du temps manquant, puisqu'il n'en manque pas.
@@ -120,6 +122,14 @@ class ConflitCreneauError(RuntimeError):
     def __init__(
         self, message: str, *, course_id: int, manque: timedelta | None
     ) -> None:
+        # L'invariant que le paragraphe ci-dessus énonce, tenu ici plutôt que
+        # laissé à la bonne volonté des trois sites d'appel. Il a un bug nommé en
+        # aval — « `deplacer` aurait proposé un décalage nul » —, et `manque` est
+        # calculé par une soustraction d'instants : rien ne garantit sa stricte
+        # positivité si les gardes en amont évoluent. `Creneau` applique déjà la
+        # même discipline à sa durée.
+        if manque is not None and manque <= timedelta():
+            raise ValueError(f"temps manquant nul ou négatif : {manque}")
         super().__init__(message)
         self.course_id = course_id
         self.manque = manque
@@ -149,13 +159,16 @@ async def verifier_creneau(
     téléphone. Le contrat est donc : `ConflitCreneauError` et ses voisines se
     disent, `ValueError` se corrige.
 
-    Une exception à cette frontière, et elle ne se déduit pas de la classe :
-    `DemandeTrajetInvalideError` levée en reconstruisant un `Point` depuis une
-    course déjà en base. C'est une `TrajetError`, donc du côté « se dit » — mais
-    son message nomme une coordonnée, à propos d'une course qui n'est pas celle
-    du client au téléphone. Elle signale une donnée corrompue, pas un refus
-    métier, et se traite comme une `ValueError` : elle se corrige. Les
-    `CheckConstraint` sur les colonnes la rendent impossible sur une base créée
+    Cette frontière se déduit désormais de la classe : ce qui dérive de
+    `DicibleError` se dit, le reste se corrige. Un appelant n'a plus à connaître
+    la liste — c'est tout l'objet de `taxi/erreurs.py`.
+
+    Le cas qui faisait exception y est rangé du bon côté :
+    `DemandeTrajetInvalideError`, levée en reconstruisant un `Point` depuis une
+    course en base, est une `TrajetError` sans être dicible — son message nomme
+    une coordonnée, à propos d'une course qui n'est pas celle du client au
+    téléphone. Elle signale une donnée corrompue, pas un refus métier. Les
+    `CheckConstraint` sur les colonnes ferment ce chemin-ci sur une base créée
     après leur ajout ; sur une base antérieure, faute de migrations, non.
 
     `course_ignoree` sert au déplacement : la course qu'on décale ne doit pas se
@@ -219,8 +232,8 @@ async def verifier_creneau(
         if course.debut < creneau.fin and creneau.debut < course.fin:
             raise ConflitCreneauError(
                 f"{chauffeur.nom} conduit déjà un client "
-                f"de {_heure_parlee(course.debut, fuseau)} "
-                f"à {_heure_parlee(course.fin, fuseau)}.",
+                f"de {heure_parlee(course.debut, fuseau)} "
+                f"à {heure_parlee(course.fin, fuseau)}.",
                 course_id=course.id,
                 manque=None,
             )
@@ -247,8 +260,8 @@ async def verifier_creneau(
             manque = disponible_a - creneau.debut
             raise ConflitCreneauError(
                 f"{chauffeur.nom} termine une course "
-                f"à {_heure_parlee(precedente.fin, fuseau)} et ne peut pas être "
-                f"sur place avant {_heure_parlee(disponible_a, fuseau)} : "
+                f"à {heure_parlee(precedente.fin, fuseau)} et ne peut pas être "
+                f"sur place avant {heure_parlee(disponible_a, fuseau)} : "
                 f"il lui manque {_minutes_parlees(manque)}.",
                 course_id=precedente.id,
                 manque=manque,
@@ -271,7 +284,7 @@ async def verifier_creneau(
             manque = pret_a - suivante.debut
             raise ConflitCreneauError(
                 f"{chauffeur.nom} doit prendre en charge un autre client "
-                f"à {_heure_parlee(suivante.debut, fuseau)}, "
+                f"à {heure_parlee(suivante.debut, fuseau)}, "
                 f"il lui manque {_minutes_parlees(manque)}.",
                 course_id=suivante.id,
                 manque=manque,
@@ -321,7 +334,7 @@ def _destination(course: Course) -> Point:
     )
 
 
-def _heure_parlee(instant: datetime, fuseau: ZoneInfo) -> str:
+def heure_parlee(instant: datetime, fuseau: ZoneInfo) -> str:
     """Heure locale telle qu'on la dit — c'est la frontière, les instants sont en UTC.
 
     « 15 heures » et non « 15 h 00 » : la phrase est lue à voix haute, et un

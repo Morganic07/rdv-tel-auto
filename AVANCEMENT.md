@@ -40,24 +40,24 @@ avant que le précédent soit entièrement coché.
 
 `backend/src/taxi/operations.py`
 
-- [ ] **2.1 `chercher_disponibilite`**
+- [x] **2.1 `chercher_disponibilite`**
       Rend les créneaux possibles avec le chauffeur pressenti, ou une liste vide
       motivée ; refuse une demande au-delà de l'horizon J+7.
-- [ ] **2.2 `reserver`**
+- [x] **2.2 `reserver`**
       Crée la course dans une transaction en écriture immédiate ; deux réservations
       lancées en parallèle sur le même créneau donnent une réussite et un refus,
       jamais deux réussites. Test de concurrence réel exigé.
-- [ ] **2.3 `retrouver_courses`**
+- [x] **2.3 `retrouver_courses`**
       Rend les courses à venir d'un numéro, triées ; un numéro inconnu rend une
       liste vide sans erreur.
-- [ ] **2.4 `deplacer` avec refus motivé**
+- [x] **2.4 `deplacer` avec refus motivé**
       Un décalage compatible passe ; un décalage qui mord sur la course suivante est
       refusé avec le nom du chauffeur, l'heure de la course suivante et les minutes
       manquantes. C'est ce message que l'agent lira au client.
-- [ ] **2.5 `annuler`**
+- [x] **2.5 `annuler`**
       La course passe en annulée et son créneau redevient immédiatement disponible,
       vérifié par une recherche de disponibilité qui le propose à nouveau.
-- [ ] **2.6 Idempotence**
+- [x] **2.6 Idempotence**
       Deux appels d'écriture portant la même clé d'idempotence rendent le même
       résultat sans créer de doublon.
 
@@ -154,6 +154,42 @@ avant que le précédent soit entièrement coché.
 - [ ] **7.5 Recette des quatre situations**
       Un scénario écrit par situation, rejoué de bout en bout, avec le résultat
       attendu en base et dans les agendas.
+- [ ] **7.6 Lieu nommé par son usage**
+      « gare de lyon paris » rend « Rue de Lyon 75012 Paris », score 0,74, donc
+      `douteuse=False` sur une adresse fausse — « gare du nord » (0,45) et « tour
+      eiffel » (0,41) sont eux signalés. La relecture de 4.3 est inconditionnelle
+      mais ne dit pas ce qu'elle restitue : l'agent relit le libellé de la BAN —
+      voie, code postal, commune —, jamais l'adresse dictée, et lève l'ambiguïté
+      par une question. Rejoué sur les trois requêtes.
+- [ ] **7.7 Les gardes qu'aucun test ne casse**
+      Le seuil de rattachement n'est éprouvé nulle part entre 2 km et 900 km : le
+      porter à 100 km laisse la suite verte, mesuré. Ajouter un test qui refuse
+      2 500 m écrits en clair — avec la constante, la valeur glisserait avec la
+      mutation. Et `heure_parlee`, seul chemin de `planning.py` qui convertit un
+      fuseau, dit « 2 h 30 » pour 00 h 30 comme pour 01 h 30 UTC le 25 octobre
+      2026 : figer ces deux phrases par un test.
+      Deux affirmations d'`operations.py` que rien ne tient non plus. Le coût
+      annoncé — « 28 appels à OSRM » sur un planning saturé, plafond de l'ordre
+      de la cinquantaine — n'est établi par aucune assertion sur
+      `route.call_count` : il glissera si `PAS_PROPOSITION`, `FENETRE_RECHERCHE`
+      ou la taille de la flotte changent, sans que rien ne le dise. Et le
+      `sort_keys` de `_empreinte` est inerte tant que les trois charges sont des
+      littéraux d'ordre fixe : il ne protégera qu'une charge construite
+      dynamiquement, et cette protection-là n'est pas observable aujourd'hui.
+      `TropDeDemandesError` n'a aucune preuve de bout en bout : sept tests
+      remplacent `transaction_ecriture` par un talon qui lève à l'entrée, donc
+      `_verrou_occupe` ne voit jamais qu'une exception synthétique. Ils prouvent
+      la traduction, pas le déclencheur — ne pas les compter comme couverture
+      d'un vrai `database is locked`.
+      Troisième garde, ajoutée à la revue de fin du lot 2, et celle-ci n'est
+      **pas** à corriger : l'`order_by(Chauffeur.id)` de `_premier_disponible`
+      survit à sa suppression et y survivra toujours. `Chauffeur.id` est un
+      `INTEGER PRIMARY KEY`, donc un alias de `rowid` — vérifié en insérant trois
+      chauffeurs dans le désordre (3, 1, 2), la requête rend (1, 2, 3) avec ou
+      sans le tri. Un test écrit là passerait quoi qu'il arrive, y compris sur un
+      code ayant perdu sa garantie. La limite est documentée dans la docstring de
+      `_premier_disponible` ; ne pas la « couvrir » par un test qui ne prouverait
+      rien.
 
 ## Lot 8 — Téléphonie et mise en ligne
 
@@ -167,3 +203,99 @@ avant que le précédent soit entièrement coché.
 - [ ] **8.3 Recette téléphonique**
       Les quatre situations rejouées depuis un vrai téléphone, agendas Google à jour.
       **La v1 est finie ici.**
+
+---
+
+## Dette relevée à la revue de fin du lot 2
+
+Quinze constats que les revues de fin du lot 2 ont établis — quatorze par la revue
+de qualité, un par le scan de sécurité — et qui ne relèvent pas du lot 2 : aucun
+n'est atteignable aujourd'hui, chacun le devient dans un lot précis.
+**Volontairement sans case à cocher** — ce ne sont pas des stories, et les compter
+comme telles ferait mentir l'avancement.
+
+Rattachés au lot qui les rend atteignables, à lire au moment d'y entrer.
+
+**Lot 3 — Exposition REST**
+
+- `_chauffeur` lève une `ValueError` sur un identifiant inconnu, en se justifiant
+  par la provenance : « la `Proposition` vient de ce module ». Faux dès que
+  `reserver` est exposé en HTTP — elle sera reconstruite depuis du JSON.
+  `CourseIntrouvableError` existe pour exactement ce raisonnement sur `course_id`.
+- `Adresse` n'a pas de `__post_init__` : ses coordonnées ne sont validées nulle
+  part. Une latitude de 999 se construit, puis `Point` lève
+  `DemandeTrajetInvalideError`, qui n'est pas dicible — donc 500 sur une saisie
+  client. Un `__post_init__` sur `Adresse` ferme les deux chemins d'un coup.
+- Téléphone et prénom vides sont des `ValueError`, alors qu'ils viennent d'une
+  transcription vocale — plus « extérieurs » qu'un `course_id`, que le module
+  classe pourtant en refus dicible. Le lot 3 les traduira en 500, et l'agent
+  n'aura rien à dire là où « pouvez-vous répéter votre prénom ? » suffirait.
+- `operation` est une chaîne libre répétée huit fois dans `operations.py`, et le
+  couple `(operation, classe de résultat)` passe en deux paramètres indépendants :
+  rien n'interdit `("annuler", Reservation)`. Une faute de frappe sur un seul des
+  huit littéraux désactive l'idempotence **en silence**. Un `StrEnum` et un
+  dictionnaire vers la classe ferment les deux — `StatutCourse` a déjà l'idiome.
+- `CourseNonDeplacableError` porte deux causes — annulée, terminée — que seule la
+  chaîne du message sépare. `ConflitCreneauError` fait l'inverse et bien, avec
+  `course_id` et `manque` en attributs.
+- `CleReutiliseeError` porte deux causes de nature opposée : clé réemployée d'une
+  opération à l'autre (bug de l'appelant) et arguments changés (client qui se
+  ravise en cours d'appel, comportement métier ordinaire). Le second n'a
+  aujourd'hui aucune phrase dicible.
+- **Aucune opération ne lie l'appelant au client.** `annuler` et `deplacer`
+  prennent un `course_id` nu, `retrouver_courses` un téléphone simplement affirmé,
+  et `_course` charge la ligne par clé primaire sans prédicat sur `client_id`.
+  Quatorze des trente candidats du scan de sécurité disaient cela ; tous ont été
+  rejetés faute de source contrôlable par un attaquant — la forme est réelle, le
+  chemin d'attaque n'ouvre qu'avec `api.py`. **La story 3.2 ne le couvre pas** :
+  un jeton de service authentifie l'agent, pas le client, et les identifiants de
+  course sont des entiers séquentiels — celui qui détient le jeton énumère les
+  courses des autres. Le lot 3 doit trancher sur quoi repose la propriété d'une
+  course : le téléphone de l'appelant vérifié par la téléphonie, ou rien.
+
+**Lot 4 — Agent vocal**
+
+- `Deplacement` n'a pas d'équivalent à `deja_annulee`. Sans clé d'idempotence, un
+  déplacement rejoué rend `ancien_debut == debut`, et l'agent lit « votre course
+  de 15 heures est décalée à 15 heures » — le seul résultat du module qu'il ne
+  peut pas énoncer.
+- `Adresse.douteuse` est calculé par `adresses.py` et lu par personne. Le
+  consommateur prévu est l'agent, qui appelle la BAN avant de chercher un créneau.
+  Mais `reserver`, qui se dit « frontière qui ne fait pas confiance », accepte une
+  adresse douteuse sans un mot ni une ligne de journal.
+
+**Lot 6 — Pont Google**
+
+- `Creneau` exige un fuseau mais pas UTC, et `fin` calcule `debut + duree` — de
+  l'arithmétique en heure murale, soit le bug de changement d'heure que
+  `chercher_disponibilite` documente comme mesuré. L'invariant est tenu par les
+  appelants, pas par le type ; le pont lira des événements datés en Europe/Paris.
+- `_decoder` reconstruit les résultats mémorisés depuis du JSON écrit par un
+  déploiement antérieur, sans garde : `JSONDecodeError`, `KeyError` sur un champ
+  retiré, `TypeError` sur un champ ajouté. Ces trois erreurs tombent
+  exclusivement sur le chemin de rejeu — le client qui rappelle après une ligne
+  coupée, c'est-à-dire la situation que l'idempotence existe pour adoucir.
+  Toute évolution des dataclasses de résultat déclenche le cas.
+
+**Lot 7 — Résistance aux erreurs**
+
+- `except IntegrityError` traduit **toutes** les contraintes de `Course` en « ce
+  créneau vient d'être pris » — six `CheckConstraint` et deux clés étrangères
+  comprises — pendant que le journal annonce une collision d'index jamais
+  constatée. Non atteignable aujourd'hui, les invariants amont fermant le chemin,
+  mais la garantie repose sur trois autres fichiers et aucun test ne la tient.
+  `_verrou_occupe` fait la discrimination symétrique trois lignes plus bas.
+- Un balayage tronqué par le budget est indiscernable d'un planning plein :
+  `Disponibilites` ne porte aucun marqueur, et le motif rendu est la phrase exacte
+  qu'un balayage complet aurait produite. OSRM dégradé, et le client s'entend
+  répondre un « non » définitif sur un créneau peut-être libre. Un champ
+  `balayage_tronque` et un motif distinct.
+- `_Intervalle` ne tient aucun invariant : les cinq dataclasses de résultat
+  acceptent une durée négative et un début naïf. C'est l'endroit unique et gratuit
+  où poser « durée ≥ 1 s et début aware », partagé par cinq types — et le seul
+  rempart sur le chemin de `_decoder`, qui les construit sans validation.
+
+**Lot 8 — Mise en ligne**
+
+- La table `idempotence` n'est jamais purgée : ni TTL ni ménage, et `cree_le`
+  n'est lu nulle part. Volume négligeable en v1, à ne pas oublier au déploiement.

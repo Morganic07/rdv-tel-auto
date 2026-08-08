@@ -163,6 +163,16 @@ Un agent vocal réessaie : il perd le fil, le client répète, la transcription
 bafouille. Chaque opération d'écriture accepte une clé d'idempotence ; un second
 appel identique rend le même résultat au lieu de créer une deuxième course.
 
+### D10 — Les suggestions de forme de la revue du lot 1 sont abandonnées
+
+Nommage, découpage de modules, commentaires à retoucher : la revue croisée de fin de
+lot 1 en a rendu quatorze, dont aucune ne décrivait un défaut observable. **Leur
+liste n'a pas été conservée** — cette décision ne se rouvre donc pas depuis le dépôt,
+et relancer une revue coûtera toujours moins cher que d'entretenir un inventaire
+qu'on ne traite jamais. Les deux constats de couverture rendus par la même revue,
+eux, sont retenus et vivent en 7.7 ; la story 7.6 vient d'ailleurs, du lancement réel
+de la story 2.1.
+
 ## Stack
 
 | Couche | Choix |

@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 from taxi.config import Settings, get_settings
+from taxi.erreurs import DicibleError
 from taxi.trajets import DemandeTrajetInvalideError, Point
 
 _journal = logging.getLogger(__name__)
@@ -51,7 +52,7 @@ MESSAGE_REPONSE_ILLISIBLE = (
 )
 
 
-class AdresseError(RuntimeError):
+class AdresseError(DicibleError):
     """Échec d'une recherche d'adresse."""
 
 

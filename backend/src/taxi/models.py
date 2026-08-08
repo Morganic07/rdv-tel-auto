@@ -222,10 +222,6 @@ class Course(Base):
         default=StatutCourse.PREVUE,
     )
 
-    # Une même demande rejouée par l'agent vocal ne doit poser qu'une course (D9).
-    cle_idempotence: Mapped[str | None] = mapped_column(
-        String(80), unique=True, default=None
-    )
     # Pont Google (lot 6) : identifiant de l'événement et empreinte de la
     # dernière version poussée, qui permet d'ignorer l'écho de nos propres écritures.
     evenement_google: Mapped[str | None] = mapped_column(String(200), default=None)
@@ -248,6 +244,57 @@ class Course(Base):
 
     def __repr__(self) -> str:
         return f"Course(id={self.id!r}, debut={self.debut!r}, statut={self.statut!r})"
+
+
+class OperationIdempotente(Base):
+    """Ce qu'une clé a déjà rendu, pour qu'un rejeu ne réécrive rien (D9).
+
+    Un agent vocal réessaie : il perd le fil, la ligne coupe, la transcription
+    bafouille. Sans registre, le second appel de `reserver` ne crée pas seulement
+    une deuxième course — il s'entend refuser « ce créneau vient d'être pris »,
+    à propos du créneau que le premier appel venait de lui donner. C'est la
+    réponse la plus trompeuse que l'agent puisse lire au client.
+
+    **Une table plutôt qu'une colonne sur `course`.** C'est ce qui a été essayé
+    d'abord, et ça ne tient pas : une même course est réservée, puis déplacée,
+    puis annulée, chacun de ces appels portant sa propre clé. Une colonne n'en
+    retient qu'une, et la deuxième écriture écraserait la trace de la première —
+    un rejeu de la réservation créerait alors le doublon que la colonne existait
+    pour empêcher.
+
+    La clé est la clé primaire : c'est SQLite qui garantit l'unicité, sous le
+    même verrou que l'écriture qu'elle protège. Deux rejeux simultanés ne peuvent
+    pas mémoriser deux résultats.
+
+    `operation` n'est pas décoratif. Une clé réutilisée d'une opération à l'autre
+    est une faute de l'appelant, et rendre le résultat d'une réservation à un
+    appel d'annulation ferait confirmer une course que le client vient de
+    décommander.
+
+    `empreinte` étend cette protection à la même opération. L'appelant du lot 3
+    dérivera naturellement la clé de l'identifiant d'appel téléphonique — et un
+    client qui se ravise en cours d'appel déclenche alors deux `reserver` de même
+    clé et de destinations différentes. Sans empreinte, le second rendrait
+    silencieusement la première réservation : aucune course vers la nouvelle
+    destination, et une confirmation qui ne porte ni départ ni arrivée pour
+    trahir l'écart. La clé vaut par demande, jamais par appel.
+
+    `resultat` porte le JSON du `dataclass` rendu à l'appel d'origine. Le
+    reconstruire depuis la course serait plus économe et faux : `ancien_debut`
+    d'un déplacement et `deja_annulee` d'une annulation ne se relisent nulle part
+    une fois l'écriture faite.
+    """
+
+    __tablename__ = "idempotence"
+
+    cle: Mapped[str] = mapped_column(String(80), primary_key=True)
+    operation: Mapped[str] = mapped_column(String(60))
+    empreinte: Mapped[str] = mapped_column(String(64))
+    resultat: Mapped[str] = mapped_column(Text)
+    cree_le: Mapped[datetime] = mapped_column(InstantUTC, default=maintenant)
+
+    def __repr__(self) -> str:
+        return f"OperationIdempotente(cle={self.cle!r}, operation={self.operation!r})"
 
 
 class EntreeJournal(Base):
