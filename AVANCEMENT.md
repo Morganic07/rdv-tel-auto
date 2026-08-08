@@ -208,10 +208,11 @@ avant que le précédent soit entièrement coché.
 
 ## Dette relevée à la revue de fin du lot 2
 
-Onze constats que la revue a établis et qui ne relèvent pas du lot 2 : aucun n'est
-atteignable aujourd'hui, chacun le devient dans un lot précis. **Volontairement
-sans case à cocher** — ce ne sont pas des stories, et les compter comme telles
-ferait mentir l'avancement.
+Quinze constats que les revues de fin du lot 2 ont établis — quatorze par la revue
+de qualité, un par le scan de sécurité — et qui ne relèvent pas du lot 2 : aucun
+n'est atteignable aujourd'hui, chacun le devient dans un lot précis.
+**Volontairement sans case à cocher** — ce ne sont pas des stories, et les compter
+comme telles ferait mentir l'avancement.
 
 Rattachés au lot qui les rend atteignables, à lire au moment d'y entrer.
 
@@ -241,6 +242,16 @@ Rattachés au lot qui les rend atteignables, à lire au moment d'y entrer.
   opération à l'autre (bug de l'appelant) et arguments changés (client qui se
   ravise en cours d'appel, comportement métier ordinaire). Le second n'a
   aujourd'hui aucune phrase dicible.
+- **Aucune opération ne lie l'appelant au client.** `annuler` et `deplacer`
+  prennent un `course_id` nu, `retrouver_courses` un téléphone simplement affirmé,
+  et `_course` charge la ligne par clé primaire sans prédicat sur `client_id`.
+  Quatorze des trente candidats du scan de sécurité disaient cela ; tous ont été
+  rejetés faute de source contrôlable par un attaquant — la forme est réelle, le
+  chemin d'attaque n'ouvre qu'avec `api.py`. **La story 3.2 ne le couvre pas** :
+  un jeton de service authentifie l'agent, pas le client, et les identifiants de
+  course sont des entiers séquentiels — celui qui détient le jeton énumère les
+  courses des autres. Le lot 3 doit trancher sur quoi repose la propriété d'une
+  course : le téléphone de l'appelant vérifié par la téléphonie, ou rien.
 
 **Lot 4 — Agent vocal**
 
