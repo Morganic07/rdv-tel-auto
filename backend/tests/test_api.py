@@ -14,7 +14,7 @@ muette.
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from time import monotonic
@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 import pytest
 import respx
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -119,21 +119,52 @@ ARMAND = correspondance(
 )
 
 
-def _reponse_ban(requete: httpx.Request) -> httpx.Response:
+# Le même départ que `FAUBOURG`, au même endroit et sous le même libellé : seul
+# le score change, et il passe sous le `ban_score_minimum` de 0,6. C'est la
+# variable unique du test qui s'en sert.
+FAUBOURG_DOUTEUX = correspondance(
+    label="12 Rue du Faubourg Saint-Antoine 75012 Paris",
+    longitude=2.3757,
+    latitude=48.8517,
+    score=0.45,
+)
+
+
+def _ban_rendant(depart: dict[str, Any]) -> Callable[[httpx.Request], httpx.Response]:
     """Deux adresses distinctes, choisies sur le libellé demandé.
 
     Une réponse unique ferait tomber toutes les recherches sur
     `MESSAGE_MEME_ENDROIT` : le départ et la destination seraient au même point.
+
+    Le départ est paramétré parce qu'un test fait varier sa qualité. Recopier
+    l'aiguillage pour en changer un champ ferait deux versions à tenir, et la
+    seconde divergerait au premier libellé ajouté ici.
     """
-    demande = requete.url.params["q"].lower()
-    trouvee = ARMAND if "armand" in demande else FAUBOURG
-    return httpx.Response(
-        200, json={"type": "FeatureCollection", "features": [trouvee]}
-    )
+
+    def repondre(requete: httpx.Request) -> httpx.Response:
+        demande = requete.url.params["q"].lower()
+        trouvee = ARMAND if "armand" in demande else depart
+        return httpx.Response(
+            200, json={"type": "FeatureCollection", "features": [trouvee]}
+        )
+
+    return repondre
 
 
-def simuler_services(duree_s: float = 600.0) -> respx.Route:
+_reponse_ban = _ban_rendant(FAUBOURG)
+
+
+def simuler_services(
+    duree_s: float = 600.0,
+    *,
+    reponse_ban: Callable[[httpx.Request], httpx.Response] = _reponse_ban,
+) -> respx.Route:
     """BAN et OSRM simulés, et l'application laissée joignable.
+
+    `reponse_ban` se remplace plutôt que de se doubler par un second
+    `respx.get` : une route posée après celle-ci sur la même URL prendrait le
+    pas en restant vide, et le test échouerait sur une réponse illisible au lieu
+    de ce qu'il interroge — le même piège que celui décrit ci-dessous pour OSRM.
 
     `assert_all_mocked` reste actif : une URL sortante que ces routes ne couvrent
     pas fait échouer le test au lieu de partir sur le réseau. L'hôte de l'API est
@@ -145,7 +176,7 @@ def simuler_services(duree_s: float = 600.0) -> respx.Route:
     sur celle-ci : le test échouerait alors sur une réponse illisible au lieu du
     compteur qu'il interroge.
     """
-    respx.get(url__startswith=RECHERCHE).mock(side_effect=_reponse_ban)
+    respx.get(url__startswith=RECHERCHE).mock(side_effect=reponse_ban)
     itineraires = respx.get(url__startswith=DEBUT_ROUTE).mock(
         return_value=httpx.Response(
             200,
@@ -329,6 +360,50 @@ async def test_la_recherche_rend_les_creneaux_et_les_adresses_normalisees(
     # Les coordonnées ne sortent pas : l'agent n'en fait rien, et aucune route
     # n'en accepte en retour.
     assert "latitude" not in charge["depart"]
+
+
+@respx.mock
+async def test_une_adresse_sous_le_seuil_est_rendue_douteuse(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """`douteuse`, `score` et `code_postal` n'étaient tuables par rien.
+
+    La seule assertion qui les concernait était `douteuse is False`, qui passe
+    aussi bien sur un `douteuse=False` écrit en dur ; `score` et `code_postal`
+    n'étaient assertés nulle part. Or `douteuse` est le champ dont la story 4.3
+    fait sa condition — sous le seuil, l'agent doit réclamer le code postal au
+    lieu de faire répéter la même phrase.
+
+    Une seule variable : le score du départ, 0,45 contre le `ban_score_minimum`
+    de 0,6. Le libellé et les coordonnées sont ceux de `FAUBOURG`, et la
+    destination reste au score nominal — c'est elle qui établit que le verdict
+    suit le score de chaque adresse et non un état partagé par la réponse.
+
+    Sans `flotte` : la recherche rend ses adresses normalisées qu'il y ait un
+    chauffeur ou non, et poser la fixture laisserait croire que le verdict
+    dépend du planning. Vérifié en la retirant — le test passe à l'identique.
+    """
+    simuler_services(reponse_ban=_ban_rendant(FAUBOURG_DOUTEUX))
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/disponibilites",
+            json={
+                "depart": BASTILLE,
+                "destination": GARE_DE_LYON,
+                "heure_souhaitee": "2026-06-03T16:00:00",
+            },
+        )
+
+    assert reponse.status_code == 200, reponse.text
+    charge = reponse.json()
+    assert charge["depart"]["douteuse"] is True
+    assert charge["depart"]["score"] == 0.45
+    # Distinct de `ville`, qui vaut « Paris » : une inversion des deux champs
+    # ferait tomber cette ligne.
+    assert charge["depart"]["code_postal"] == "75012"
+    assert charge["destination"]["douteuse"] is False
+    assert charge["destination"]["score"] == 0.96
 
 
 @respx.mock
@@ -1476,6 +1551,18 @@ async def test_chaque_operation_laisse_sa_trace(
 
     L'opération est nommée du vocabulaire métier et non du chemin HTTP : c'est
     ce nom que la façade MCP emploiera pour le même appel.
+
+    Les trois champs que la story nomme sont assertés **sur les cinq**, pas sur
+    une seule. Mesuré : ce test ne regardait que `operation` et `succes`, et
+    `test_une_trace_porte_ses_arguments_sa_reponse_et_sa_duree` ne lit
+    `reponse` que sur `deplacer` — supprimer `trace.reponse = rendu` des quatre
+    autres routes laissait la suite verte, alors que « sa réponse » est un des
+    trois champs du critère.
+
+    Même trou sur la colonne `course_id` : seul `deplacer` l'éprouvait. Elle est
+    ici confrontée aux deux autres opérations qui nomment une course, et à sa
+    valeur nulle sur les deux qui n'en nomment aucune — c'est cette dernière qui
+    dit que la colonne suit l'opération et non l'ordre d'écriture.
     """
     simuler_services()
 
@@ -1498,6 +1585,19 @@ async def test_chaque_operation_laisse_sa_trace(
         "annuler",
     ]
     assert all(trace.succes for trace in traces)
+
+    # `is not None` est ici le discriminant exact : `_consigner` écrit `None`
+    # quand la route n'a pas posé `trace.reponse`. Un `assert all(...)` sur la
+    # valeur brute passerait sur une chaîne vide.
+    assert all(trace.reponse is not None for trace in traces)
+    assert all(json.loads(trace.arguments) for trace in traces)
+
+    par_operation = {trace.operation: trace for trace in traces}
+    assert par_operation["reserver"].course_id == posee["course_id"]
+    assert par_operation["deplacer"].course_id == posee["course_id"]
+    assert par_operation["annuler"].course_id == posee["course_id"]
+    assert par_operation["chercher_disponibilite"].course_id is None
+    assert par_operation["retrouver_courses"].course_id is None
 
 
 @respx.mock
@@ -1580,7 +1680,10 @@ async def test_les_bornes_de_longueur_sont_celles_des_colonnes(
     Sans cette borne, un téléphone de mille caractères s'écrirait tel quel dans
     une colonne déclarée à vingt, et la ligne deviendrait irretrouvable pour tous
     les appels suivants — qui chercheront le numéro réel. Mesuré : supprimer les
-    cinq `Field(max_length=…)` laissait les 458 tests verts.
+    cinq `Field(max_length=…)` laissait les 458 tests verts. Ce n'est plus vrai
+    des quatre autres bornes, que `test_chaque_alias_refuse_ce_qui_depasse_sa_borne`
+    tue désormais une par une ; celle-ci reste la seule éprouvée **à travers une
+    route**, c'est-à-dire avec la traduction en 422 que la façade en fait.
 
     Le test porte sur la **frontière** et non sur la démesure : un corps de mille
     caractères survivrait à une mutation qui remplacerait 20 par 500.
@@ -1592,6 +1695,73 @@ async def test_les_bornes_de_longueur_sont_celles_des_colonnes(
         reponse = await appelant.post("/courses/recherche", json={champ: valeur})
 
     assert reponse.status_code == code, reponse.text
+
+
+# Les cinq validateurs de chaîne de la façade, chacun avec la borne qu'il
+# déclare. La liste est écrite à la main, et c'est voulu : elle dit ce que le
+# test croit protéger, et un alias ajouté sans y figurer se voit à la lecture.
+ALIAS_ET_BORNES: list[tuple[Any, int]] = [
+    (api.Telephone, 20),
+    (api.Prenom, 80),
+    (api.Libelle, 300),
+    (api.NomChauffeur, 80),
+    (api.CleIdempotence, 80),
+]
+NOMS_D_ALIAS = ["telephone", "prenom", "libelle", "chauffeur_nom", "cle_idempotence"]
+
+
+@pytest.mark.parametrize(("alias", "borne"), ALIAS_ET_BORNES, ids=NOMS_D_ALIAS)
+def test_chaque_alias_refuse_ce_qui_depasse_sa_borne(alias: Any, borne: int) -> None:
+    """Les cinq bornes, pas seulement celle du téléphone.
+
+    Le test HTTP ci-dessus est paramétré sur `telephone` seul, alors que sa
+    docstring parle des cinq : retirer le `max_length` de `Prenom`, `Libelle`,
+    `NomChauffeur` ou `CleIdempotence` laissait la suite entière verte. La
+    conséquence est celle que l'autre décrit — une écriture hors gabarit dans une
+    colonne déclarée, et une ligne irretrouvable pour les appels suivants.
+
+    Éprouvé sur l'alias plutôt qu'à travers une route : chacun sert dans un corps
+    différent, et monter cinq requêtes complètes ferait varier la route en même
+    temps que la borne. `TypeAdapter` valide l'annotation seule, donc une
+    variable par cas.
+
+    La valeur est faite d'un seul caractère : `max_length` compte les caractères,
+    et un accent ou un espace y ajouterait une question à laquelle ce test ne
+    répond pas.
+
+    Les cinq bornes sont écrites en dur ici, et devront le rester : le jour où
+    `api.py` les importera d'un endroit unique — c'est le constat I11 —, les
+    importer ici aussi ferait comparer une valeur à elle-même. Ce test doit dire
+    ce que les bornes **valent**, pas d'où elles viennent.
+    """
+    adaptateur = TypeAdapter(alias)
+
+    assert adaptateur.validate_python("x" * borne) == "x" * borne
+    with pytest.raises(ValidationError):
+        adaptateur.validate_python("x" * (borne + 1))
+
+
+@pytest.mark.parametrize(
+    "alias", [alias for alias, _ in ALIAS_ET_BORNES], ids=NOMS_D_ALIAS
+)
+def test_chaque_alias_nettoie_ses_bords_et_refuse_le_vide(alias: Any) -> None:
+    """`_nettoyer` n'était tué que sur `Telephone` et `CleIdempotence`.
+
+    Le retirer de `Prenom`, `Libelle` ou `NomChauffeur` ne faisait rien tomber.
+    Or les deux moitiés comptent : sans le `strip`, `" Karim "` et `"Karim"`
+    deviennent deux chauffeurs pour `_chauffeur_propose`, qui tranche par égalité
+    stricte ; sans le refus du vide, `" "` descend jusqu'aux opérations, qui
+    lèvent une `ValueError` — indicible, donc 500 sur une demande simplement mal
+    remplie.
+
+    La valeur reste courte : la borne haute juge la chaîne **avant** nettoyage,
+    et l'éprouver ici mêlerait les deux gardes.
+    """
+    adaptateur = TypeAdapter(alias)
+
+    assert adaptateur.validate_python("  valeur  ") == "valeur"
+    with pytest.raises(ValidationError):
+        adaptateur.validate_python("   ")
 
 
 @respx.mock
