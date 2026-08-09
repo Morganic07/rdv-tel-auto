@@ -32,7 +32,8 @@ def test_un_jeton_borde_d_espaces_est_nettoye(
     """Sans ce nettoyage, l'API devenait inaccessible à tout le monde.
 
     La façade compare une valeur tirée d'un en-tête `Authorization: Bearer …`,
-    où les espaces de bord ne survivent pas au découpage. Un `BACKEND_TOKEN`
+    que `_jeton_presente` nettoie par un `.strip()` explicite — le découpage, lui,
+    laisse passer un espace de fin. Un `BACKEND_TOKEN`
     qui les garde ne peut donc plus jamais coïncider : mesuré sur l'API réelle,
     401 au jeton exact **comme** au jeton nettoyé — plus aucune valeur n'ouvrait
     la porte, et le refus muet ne disait pas pourquoi.

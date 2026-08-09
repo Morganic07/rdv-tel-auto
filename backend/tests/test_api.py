@@ -1135,11 +1135,24 @@ async def test_deux_reservations_simultanees_donnent_une_reussite_et_un_refus(
     soi-même. Un rendez-vous qui ne discrimine rien vaut moins que pas de
     rendez-vous : il donne l'apparence de la rigueur.
 
-    Ce qui est mesuré maintenant est ce que ce test peut réellement établir : les
-    bornes d'ouverture et de fermeture des deux passes d'écriture se
-    **chevauchent**, donc la façade traite les deux requêtes de front au lieu de
-    les mettre en file — ce qu'un partage mal fait du client HTTP ou de la
-    fabrique produirait.
+    **Ce qui est mesuré : la portée totale de chaque tâche**, de sa première
+    session ouverte à sa dernière fermée, et le fait que les deux se recouvrent.
+    C'est la seule forme de concurrence que ce test puisse établir, et elle suffit
+    à son objet — la façade mène les deux requêtes de front au lieu de les mettre
+    en file, ce qu'un partage mal fait du client HTTP ou de la fabrique
+    produirait.
+
+    Une version précédente mesurait le chevauchement des deux **passes
+    d'écriture**, et il a fallu un échec intermittent pour voir qu'elle ne le
+    pouvait pas : une exécution sur huit tombait, sur du code parfaitement
+    correct. Deux raisons, et la seconde est la vraie. D'abord la course : OSRM et
+    la BAN étant simulés, la passe d'écriture dure quelques millisecondes, et rien
+    ne force la seconde tâche à y arriver avant que la première en sorte — quand
+    l'ordonnanceur la faisait arriver une demi-milliseconde trop tard, le test
+    échouait. Ensuite le fond : deux transactions d'écriture **ne peuvent pas** se
+    chevaucher, `transaction_ecriture` ouvrant en `BEGIN IMMEDIATE`. Ce qui se
+    chevauchait n'était donc pas les écritures mais les objets `AsyncSession`,
+    dont l'un passait son temps à attendre le verrou.
 
     **Ce que ce test n'établit pas**, et qu'il ne faut pas lui prêter : aucune
     garde prise isolément, ni la collision au point exact du verrou. Mesuré par
@@ -1159,15 +1172,14 @@ async def test_deux_reservations_simultanees_donnent_une_reussite_et_un_refus(
         await session.commit()
 
     rangs: dict[Any, int] = {}
-    # Bornes d'ouverture et de fermeture de chaque session, rangées par rang.
-    # C'est la seule preuve de concurrence que ce test puisse produire, et elle
-    # est mesurée, pas mise en scène.
-    intervalles: dict[int, list[tuple[float, float]]] = {}
+    # Bornes d'ouverture et de fermeture de chaque session, rangées **par tâche**
+    # et non par rang. C'est la seule preuve de concurrence que ce test puisse
+    # produire, et elle est mesurée, pas mise en scène.
+    intervalles: dict[Any, list[tuple[float, float]]] = {}
 
     def fabrique_suivie() -> Any:
         tache = asyncio.current_task()
         rangs[tache] = rangs.get(tache, 0) + 1
-        rang = rangs[tache]
         session = sessions_independantes()
 
         @asynccontextmanager
@@ -1177,7 +1189,7 @@ async def test_deux_reservations_simultanees_donnent_une_reussite_et_un_refus(
                 async with session as ouverte:
                     yield ouverte
             finally:
-                intervalles.setdefault(rang, []).append((entree, monotonic()))
+                intervalles.setdefault(tache, []).append((entree, monotonic()))
 
         return suivie()
 
@@ -1193,23 +1205,28 @@ async def test_deux_reservations_simultanees_donnent_une_reussite_et_un_refus(
                 reserver_le_creneau(appelant, creneau, telephone="+33600000002"),
             )
 
-    # Montage : le rang 2 n'est la passe d'écriture que tant que `reserver` ouvre
-    # exactement trois sessions — vérification, écriture, trace. Une quatrième en
-    # tête, comme la relecture de clé d'idempotence qu'un `cle=` ajouterait,
-    # décalerait tout et ferait porter la mesure sur la mauvaise passe.
+    # Montage : chaque tâche ouvre exactement trois sessions — vérification,
+    # écriture, trace. La mesure ci-dessous les agrège, donc elle survivrait à une
+    # quatrième ; ce que cette assertion tient, c'est que les deux tâches sont
+    # bien allées au bout du même chemin. Deux tâches dont l'une aurait échoué tôt
+    # se recouvriraient aussi, et le test passerait sur un demi-parcours.
     assert set(rangs.values()) == {3}, (
-        f"séquence de sessions changée : {rangs.values()} au lieu de 3 par tâche ; "
-        "le rang 2 ne désigne plus la passe d'écriture"
+        f"parcours incomplet ou chemin changé : {rangs.values()} sessions "
+        "par tâche au lieu de 3"
     )
-    # Les deux passes d'écriture sont ouvertes en même temps : la façade traite
-    # les deux requêtes de front, elle ne les met pas en file.
-    ecritures = intervalles.get(2, [])
-    assert len(ecritures) == 2, (
-        f"deux passes d'écriture attendues, {len(ecritures)} vues"
-    )
-    (debut_a, fin_a), (debut_b, fin_b) = ecritures
+    # Les deux traitements se recouvrent : la façade mène les requêtes de front,
+    # elle ne les met pas en file. La mesure porte sur la durée de vie **totale**
+    # de chaque tâche — de sa première session ouverte à sa dernière fermée — et
+    # non sur ses passes d'écriture prises isolément : celles-là sont sérialisées
+    # par construction, `transaction_ecriture` ouvrant en `BEGIN IMMEDIATE`.
+    assert len(intervalles) == 2, f"deux tâches attendues, {len(intervalles)} vues"
+    portees = [
+        (min(d for d, _ in bornes), max(f for _, f in bornes))
+        for bornes in intervalles.values()
+    ]
+    (debut_a, fin_a), (debut_b, fin_b) = portees
     assert debut_b < fin_a and debut_a < fin_b, (
-        f"les deux passes d'écriture ne se chevauchent pas : {ecritures} — "
+        f"les deux traitements ne se recouvrent pas : {portees} — "
         "la façade a sérialisé les deux requêtes"
     )
 

@@ -1311,39 +1311,48 @@ async def test_un_appelant_sans_identite_est_une_faute_de_programmation(
     assert await compter(sessions_independantes, Course) == 0
 
 
-@respx.mock
-async def test_un_debut_de_proposition_naif_est_refuse_avant_tout_appel(
-    sessions_independantes: async_sessionmaker[AsyncSession],
-) -> None:
-    """Le refus tombe avant OSRM, et c'est le seul point que ce test établit.
+def test_une_proposition_a_l_instant_naif_ne_se_construit_pas() -> None:
+    """Le refus est celui du type, et il n'y a plus rien à appeler.
 
-    `Creneau` refuse déjà l'instant naïf, mais il ne se construit plus qu'après
-    la mesure de durée : sans la garde explicite de `reserver`, un appel réseau
-    partirait sur une demande qu'on sait déjà mauvaise. Un test qui se
-    contenterait d'attendre `ValueError` passerait dans les deux cas — c'est le
-    compteur d'appels qui discrimine.
+    Il vivait dans `reserver`, et ce test s'appelait « refusé avant tout appel » :
+    il montait une base, simulait OSRM et comptait ses appels pour établir que le
+    refus tombait tôt. La garde est montée dans `Proposition.__post_init__` — elle
+    porte sur le type, donc sur toutes les façades —, et la construction elle-même
+    échoue désormais.
+
+    **Tout l'échafaudage est parti avec le compteur.** Celui-ci resterait à zéro
+    même sans aucune garde, puisqu'il n'y a plus d'appel à `reserver` du tout ; le
+    garder aurait donné l'apparence d'une mesure. Le double d'OSRM et la base
+    n'avaient plus rien à servir, et le nom promettait une propriété que le corps
+    n'établit plus. Reste ce qui est vrai : la construction refuse, et le refus
+    est une faute d'appelant, pas une panne.
     """
-    route = osrm(600.0)
-    karim = (await poser_la_flotte(sessions_independantes))[0]
-
     with pytest.raises(FauteAppelantError, match="naïf"):
-        await reserver(
-            sessions_independantes,
-            "+33600000001",
-            "Léa",
-            FAUBOURG_DIT,
-            REPUBLIQUE_DITE,
-            Proposition(
-                debut=datetime(2026, 6, 3, 14, 0),
-                duree=timedelta(minutes=10),
-                chauffeur_id=karim,
-                chauffeur_nom="Karim",
-            ),
-            settings=reglages(),
-            instant_reference=MAINTENANT,
+        Proposition(
+            debut=datetime(2026, 6, 3, 14, 0),
+            duree=timedelta(minutes=10),
+            chauffeur_id=1,
+            chauffeur_nom="Karim",
         )
 
-    assert route.call_count == 0
+
+def test_une_proposition_au_chauffeur_absurde_ne_se_construit_pas() -> None:
+    """La seconde garde du type, celle que la façade REST tenait seule.
+
+    `Field(ge=1)` de `api.py` refuse déjà `chauffeur_id: 0` en 422, et il reste —
+    mais c'est un `Field` de modèle Pydantic, donc une garde de route. La façade
+    MCP du lot 5 n'en aura pas, et sans cette garde-ci un identifiant absurde
+    partirait jusqu'à la base pour en revenir en « je ne retrouve pas ce chauffeur
+    au planning » : une phrase dicible, lue au client, sur un appel que l'agent a
+    mal formé.
+    """
+    with pytest.raises(FauteAppelantError, match="absurde"):
+        Proposition(
+            debut=a(14),
+            duree=timedelta(minutes=10),
+            chauffeur_id=0,
+            chauffeur_nom="Karim",
+        )
 
 
 @respx.mock

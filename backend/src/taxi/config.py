@@ -64,8 +64,10 @@ class Settings(BaseSettings):
         """Refuse un jeton vide, et rend la valeur **nettoyée**, jamais la brute.
 
         Le nettoyage n'est pas cosmétique. La façade lit le jeton d'un en-tête
-        `Authorization: Bearer <jeton>`, où les espaces de bord ne survivent pas
-        au découpage — elle compare donc une valeur nettoyée. Garder ici les
+        `Authorization: Bearer <jeton>` et le nettoie **explicitement** — c'est le
+        `.strip()` de `_jeton_presente`, pas le découpage, qui s'en charge : un
+        `partition(" ")` ne retire ni un espace de fin ni le second d'un double
+        espace. Elle compare donc une valeur nettoyée. Garder ici les
         espaces d'un `BACKEND_TOKEN=" abc "` rendait les deux à jamais
         incomparables : mesuré, l'API répondait 401 au jeton exact **comme** au
         jeton nettoyé, c'est-à-dire à tout. Personne ne pouvait plus l'ouvrir, et

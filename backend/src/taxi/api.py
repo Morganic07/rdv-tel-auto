@@ -322,12 +322,36 @@ class DemandeReservation(BaseModel):
 
 
 class CourseReservee(BaseModel):
+    """La course posée, telle que l'agent la confirme au client.
+
+    Comme les quatre autres réponses porteuses d'un intervalle, elle se construit
+    par `depuis` et jamais champ par champ dans une route : `_intervalle_dit` rend
+    un triplet dont les deux premiers membres sont du même type, donc
+    interchangeables sans que `mypy` ni Pydantic ne voient rien. Un début rendu à
+    la place d'une fin, ou un instant UTC oublié à la frontière, se lit « 16 h »
+    au lieu de « 18 h » — deux heures d'écart en été, invisibles dans la réponse.
+    """
+
     course_id: int
     debut: datetime
     fin: datetime
     duree_s: int
     chauffeur_id: int
     chauffeur_nom: str
+
+    @classmethod
+    def depuis(cls, reservation: Reservation, reglages: Settings) -> "CourseReservee":
+        debut, fin, duree_s = _intervalle_dit(
+            reservation.debut, reservation.duree, reglages
+        )
+        return cls(
+            course_id=reservation.course_id,
+            debut=debut,
+            fin=fin,
+            duree_s=duree_s,
+            chauffeur_id=reservation.chauffeur_id,
+            chauffeur_nom=reservation.chauffeur_nom,
+        )
 
 
 class DemandeRecherche(BaseModel):
@@ -382,6 +406,24 @@ class CourseDeplacee(BaseModel):
     chauffeur_id: int
     chauffeur_nom: str
 
+    @classmethod
+    def depuis(cls, deplacement: Deplacement, reglages: Settings) -> "CourseDeplacee":
+        debut, fin, duree_s = _intervalle_dit(
+            deplacement.debut, deplacement.duree, reglages
+        )
+        return cls(
+            course_id=deplacement.course_id,
+            # Pas de durée, donc pas d'intervalle : `_a_dire` seul. C'est le champ
+            # d'instant qui échappait entièrement au dispositif quand les routes
+            # construisaient ce modèle à la main.
+            ancien_debut=_a_dire(deplacement.ancien_debut, reglages),
+            debut=debut,
+            fin=fin,
+            duree_s=duree_s,
+            chauffeur_id=deplacement.chauffeur_id,
+            chauffeur_nom=deplacement.chauffeur_nom,
+        )
+
 
 class DemandeAnnulation(BaseModel):
     cle_idempotence: CleIdempotence | None = None
@@ -402,6 +444,21 @@ class CourseAnnulee(BaseModel):
     chauffeur_id: int
     chauffeur_nom: str
     deja_annulee: bool
+
+    @classmethod
+    def depuis(cls, annulation: Annulation, reglages: Settings) -> "CourseAnnulee":
+        debut, fin, duree_s = _intervalle_dit(
+            annulation.debut, annulation.duree, reglages
+        )
+        return cls(
+            course_id=annulation.course_id,
+            debut=debut,
+            fin=fin,
+            duree_s=duree_s,
+            chauffeur_id=annulation.chauffeur_id,
+            chauffeur_nom=annulation.chauffeur_nom,
+            deja_annulee=annulation.deja_annulee,
+        )
 
 
 def _en_utc(instant: datetime, reglages: Settings) -> datetime:
@@ -448,6 +505,12 @@ def _intervalle_dit(
     colonne entière, et se fier à cette propriété serait tenir la cohérence d'une
     réponse pour acquise d'un invariant écrit ailleurs. C'est ainsi que le défaut
     est né.
+
+    **Et les cinq y passent par un `depuis`**, jamais depuis le corps d'une route.
+    Trois d'entre elles déballaient ce triplet à la main, dont les deux premiers
+    membres sont du même type : les intervertir ne réveille ni `mypy` ni Pydantic,
+    et rend une fin là où l'agent lit un début. Le seul point de contrôle est la
+    construction ; il était disponible et à moitié employé.
     """
     secondes = _secondes(duree)
     return (
@@ -712,7 +775,13 @@ async def _sur_faute_appelant(request: Request, exc: Exception) -> JSONResponse:
 
 
 async def _sur_erreur_http(request: Request, exc: Exception) -> JSONResponse:
-    """Uniformise ce que Starlette rend de lui-même : 404, 405, corps mal formé.
+    """Uniformise ce que Starlette rend de lui-même : une URL ou une méthode.
+
+    404 et 405, et rien d'autre aujourd'hui. Un corps JSON invalide **ne passe
+    pas ici** : FastAPI en fait une `RequestValidationError` de type
+    `json_invalid`, que `_sur_demande_illisible` traite. Les deux gestionnaires
+    rendent le même message mais pas le même code, et confondre leurs domaines
+    envoie chercher au mauvais endroit.
 
     Sans lui, une URL ou une méthode fautive rend `{"detail": "Not Found"}` —
     anglais, et sous un autre nom de champ que toutes les autres réponses
@@ -935,17 +1004,7 @@ def creer_app(
                 client=client_http,
                 cle_idempotence=demande.cle_idempotence,
             )
-            debut, fin, duree_s = _intervalle_dit(
-                reservation.debut, reservation.duree, reglages
-            )
-            rendu = CourseReservee(
-                course_id=reservation.course_id,
-                debut=debut,
-                fin=fin,
-                duree_s=duree_s,
-                chauffeur_id=reservation.chauffeur_id,
-                chauffeur_nom=reservation.chauffeur_nom,
-            )
+            rendu = CourseReservee.depuis(reservation, reglages)
             trace.reponse = rendu
             trace.course_id = reservation.course_id
             return rendu
@@ -1004,18 +1063,7 @@ def creer_app(
                 client=client_http,
                 cle_idempotence=demande.cle_idempotence,
             )
-            debut, fin, duree_s = _intervalle_dit(
-                deplacement.debut, deplacement.duree, reglages
-            )
-            rendu = CourseDeplacee(
-                course_id=deplacement.course_id,
-                ancien_debut=_a_dire(deplacement.ancien_debut, reglages),
-                debut=debut,
-                fin=fin,
-                duree_s=duree_s,
-                chauffeur_id=deplacement.chauffeur_id,
-                chauffeur_nom=deplacement.chauffeur_nom,
-            )
+            rendu = CourseDeplacee.depuis(deplacement, reglages)
             trace.reponse = rendu
             trace.course_id = deplacement.course_id
             return rendu
@@ -1037,18 +1085,7 @@ def creer_app(
             annulation: Annulation = await operations.annuler(
                 sessions, course_id, cle_idempotence=demande.cle_idempotence
             )
-            debut, fin, duree_s = _intervalle_dit(
-                annulation.debut, annulation.duree, reglages
-            )
-            rendu = CourseAnnulee(
-                course_id=annulation.course_id,
-                debut=debut,
-                fin=fin,
-                duree_s=duree_s,
-                chauffeur_id=annulation.chauffeur_id,
-                chauffeur_nom=annulation.chauffeur_nom,
-                deja_annulee=annulation.deja_annulee,
-            )
+            rendu = CourseAnnulee.depuis(annulation, reglages)
             trace.reponse = rendu
             trace.course_id = annulation.course_id
             return rendu

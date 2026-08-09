@@ -198,11 +198,16 @@ class PropositionInvalideError(OperationError):
 class CourseIntrouvableError(OperationError):
     """Aucune course ne porte cet identifiant.
 
-    Un refus, et non une `ValueError` comme l'est un chauffeur inconnu dans
-    `reserver` : la proposition y venait de ce module, alors qu'un `course_id`
-    vient de l'extérieur — l'agent le tient de `retrouver_courses`, et l'API du
-    lot 3 le recevra d'un appelant qui n'a rien à prouver. Un identifiant faux
-    est donc une réponse à formuler, pas un bug à corriger.
+    Un refus **dicible**, parce qu'un `course_id` vient de l'extérieur : l'agent
+    le tient de `retrouver_courses`, et la façade REST le reçoit d'un appelant qui
+    n'a rien à prouver. Un identifiant faux est donc une réponse à formuler, pas
+    un bug à corriger, et le client peut l'entendre.
+
+    Sœur de `PropositionInvalideError`, qui dit la même chose du chauffeur d'une
+    proposition — et non de `FauteAppelantError`, qui range ce dont le client n'a
+    rien à savoir. La frontière n'est pas « d'où vient la donnée » mais « le
+    client peut-il y faire quelque chose » : une course qu'il ne retrouve pas,
+    oui ; un instant sans fuseau, non.
     """
 
 
@@ -286,12 +291,42 @@ class Proposition(_Intervalle):
     Le chauffeur est rendu par identifiant et par nom, pas par son objet ORM :
     l'agent vocal a besoin du nom pour le dire, `reserver` de l'identifiant pour
     écrire, et un objet détaché de sa session ne survit ni à l'un ni à l'autre.
+
+    **C'est aussi un type d'entrée**, et c'est ce qui justifie les gardes
+    ci-dessous. Elle sert de résultat à `chercher_disponibilite`, mais depuis le
+    lot 3 elle ne survit pas à l'aller-retour réseau : la façade la reconstruit
+    depuis du JSON avant de la tendre à `reserver`. Son contenu est donc une
+    donnée d'appelant, et les invariants qui la rendent utilisable vivaient
+    ailleurs — un dans `reserver`, un dans un `Field` de la façade REST. Le lot 5
+    aurait dû redéclarer le second.
+
+    Ce que ces gardes ne remplacent pas : « ce chauffeur existe » demande la base
+    et reste dans `_chauffeur_propose`. Un `__post_init__` n'a pas de session, et
+    l'existence n'est pas un invariant du type mais un fait du monde.
     """
 
     debut: datetime
     duree: timedelta
     chauffeur_id: int
     chauffeur_nom: str
+
+    def __post_init__(self) -> None:
+        # Même idiome que `Disponibilites` et `Point`, autre classement : ces
+        # deux-là ne sont construits que par le dépôt, celle-ci l'est par un
+        # appelant. D'où `FauteAppelantError` — indicible, mais pas une panne.
+        if self.debut.tzinfo is None:
+            raise FauteAppelantError(
+                f"instant naïf refusé : {self.debut!r} ; "
+                "fournir un datetime avec fuseau"
+            )
+        # `Field(ge=1)` de la façade REST dit déjà la même chose et doit rester :
+        # il rend 422 sur une demande mal formée, là où cette garde-ci rend le
+        # même code par la famille d'erreurs. Le doublon n'en est pas un — l'un
+        # protège une route, l'autre le type, et le lot 5 n'aura que le second.
+        if self.chauffeur_id < 1:
+            raise FauteAppelantError(
+                f"identifiant de chauffeur absurde : {self.chauffeur_id!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,12 +449,17 @@ async def duree_de_course(
 ) -> timedelta:
     """Combien de temps dure la course entre ces deux points, ou pourquoi non.
 
-    Publique parce que la façade REST en a besoin autant que
-    `chercher_disponibilite` : la durée décide de l'occupation du chauffeur, donc
-    de la règle de conflit, et une façade qui la reprendrait de son appelant
-    ferait écrire une course qui ment sur sa propre durée. Les deux refus
-    ci-dessous étaient écrits dans `chercher_disponibilite` ; les y laisser en
-    aurait fait une seconde version dans `api.py`, puis une troisième au lot 5.
+    Extraite parce que `reserver` en a besoin autant que `chercher_disponibilite`
+    — et il en a besoin parce qu'il ne reprend pas la durée de son appelant : elle
+    décide de l'occupation du chauffeur, donc de la règle de conflit, et reprise
+    d'un appelant elle ferait écrire une course qui ment sur sa propre durée. Les
+    deux refus ci-dessous étaient écrits dans `chercher_disponibilite` ; les y
+    laisser en aurait fait une seconde version dans `reserver`.
+
+    Aucune façade ne l'appelle, ni ne devrait : elles n'ont pas de durée à
+    mesurer, seulement une demande à transmettre. Le nom reste sans souligné
+    parce qu'il nomme une opération du domaine et non un détail d'implémentation
+    — mais il n'a, à ce jour, aucun appelant hors de ce module.
 
     **« Même endroit » se tranche sur les coordonnées, jamais sur la durée.**
     OSRM rattache chaque point au nœud routier le plus proche : deux adresses
@@ -882,15 +922,11 @@ async def reserver(
     depart_dit = depart.strip()
     destination_dit = destination.strip()
 
-    # Portée par `Creneau` jusqu'au lot 3, où le créneau se construisait ici même.
-    # Il se construit maintenant après le contrôle de rejeu, ce qui laisserait
-    # `_empreinte` puis un appel à OSRM s'exécuter sur un instant naïf avant que
-    # quiconque s'en aperçoive.
-    if proposition.debut.tzinfo is None:
-        raise FauteAppelantError(
-            f"instant naïf refusé : {proposition.debut!r} ; "
-            "fournir un datetime avec fuseau"
-        )
+    # Le fuseau de `proposition.debut` était vérifié ici, parce que le créneau se
+    # construit après le contrôle de rejeu et laisserait `_empreinte` puis un
+    # appel à OSRM s'exécuter sur un instant naïf. La garde est montée dans
+    # `Proposition.__post_init__` : elle porte sur le type, donc sur toutes les
+    # façades, et une proposition naïve ne se construit plus du tout.
 
     # Les bornes de `chercher_disponibilite`, rejouées ici parce qu'une
     # proposition rancit : l'agent en propose une à 14 h 10, le client hésite six
@@ -1672,16 +1708,19 @@ def _cle_valide(cle_idempotence: str | None) -> str | None:
 
     1. la chaîne vide n'est pas une absence de clé. Les trois opérations testent
        `is not None`, donc `""` passait et devenait clé primaire — deux appels
-       sans rapport que le lot 3 transmettrait avec un en-tête vide auraient
-       partagé la même ;
+       sans rapport l'auraient partagée ;
     2. `"appel-42"` et `"appel-42 "` sont deux clés distinctes. Rendre la valeur
-       nettoyée au lieu de la seule décision évite qu'un espace de bord, dans un
-       en-tête HTTP recopié à la main, pose la deuxième course que la clé existe
-       pour empêcher. `reserver` normalise déjà `telephone` et `prenom` de la
-       même façon, vingt lignes plus bas.
+       nettoyée au lieu de la seule décision évite qu'un espace de bord pose la
+       deuxième course que la clé existe pour empêcher. `reserver` normalise déjà
+       `telephone`, `prenom` et les deux libellés d'adresse de la même façon.
 
-    `ValueError` et non refus dicible : c'est l'appelant qui a un bug, et le
-    client n'a rien à entendre là-dessus.
+    La clé voyage dans le **corps** de la demande, pas dans un en-tête : les
+    façades la reçoivent comme un champ ordinaire, et c'est aussi bien — un
+    en-tête recopié à la main est précisément ce qui produit les espaces de bord
+    du point 2.
+
+    `FauteAppelantError` et non refus dicible : c'est l'appelant qui a un bug, et
+    le client n'a rien à entendre là-dessus.
     """
     if cle_idempotence is None:
         return None
