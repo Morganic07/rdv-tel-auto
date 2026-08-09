@@ -71,7 +71,7 @@ avant que le précédent soit entièrement coché.
 - [x] **3.2 Authentification par jeton**
       Sans `Authorization: Bearer`, toute route rend 401 ; le jeton n'apparaît dans
       aucun journal.
-- [ ] **3.3 Journal des appels d'outils**
+- [x] **3.3 Journal des appels d'outils**
       Chaque invocation est tracée avec ses arguments, sa réponse et sa durée, ce qui
       permet de rejouer une conversation après coup.
 
