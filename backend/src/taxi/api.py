@@ -41,12 +41,16 @@ planning va parfaitement bien, c'est-à-dire inventer une cause. Elle est donc
 rendue en 422, comme les autres demandes mal formées.
 """
 
+import json
 import logging
+from asyncio import CancelledError
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from secrets import compare_digest
+from time import monotonic
 from typing import Annotated, Any
 
 import httpx
@@ -63,6 +67,7 @@ from taxi.adresses import Adresse, rechercher_adresse
 from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
 from taxi.erreurs import DicibleError
+from taxi.models import EntreeJournal
 from taxi.operations import (
     Annulation,
     CleReutiliseeError,
@@ -421,6 +426,131 @@ def _intervalle_dit(
     )
 
 
+@dataclass(slots=True)
+class Trace:
+    """Ce qu'une route ajoute à sa propre trace pendant qu'elle s'exécute.
+
+    `course_id` ne se pose qu'une fois la course obtenue, jamais depuis la
+    demande : la colonne porte une clé étrangère et les pragmas activent
+    `foreign_keys`, si bien qu'un identifiant inventé ferait échouer l'écriture
+    de la trace — c'est-à-dire perdre la trace de l'appel qui l'intéresse le
+    plus. L'identifiant demandé, lui, figure dans les arguments, qui sont du
+    texte libre.
+    """
+
+    reponse: BaseModel | None = None
+    course_id: int | None = None
+
+
+async def _consigner(
+    sessions: async_sessionmaker[AsyncSession],
+    operation: str,
+    arguments: dict[str, Any],
+    trace: Trace,
+    *,
+    debut: float,
+    echec: BaseException | None,
+) -> None:
+    """Écrit une ligne de journal, et n'empêche jamais la réponse de partir.
+
+    **Sa propre session, hors de la transaction métier.** Un refus annule celle
+    de l'opération ; y attacher la trace la ferait disparaître avec, et le
+    journal ne garderait que les appels qui ont réussi — soit l'inverse de ce
+    qu'on relit après coup.
+
+    **Un échec d'écriture ne remonte pas** — sauf l'annulation, qui n'est pas un
+    échec mais un client qui a raccroché, et qui doit continuer de se propager.
+    Pour tout le reste : le client a obtenu sa réponse, la lui retirer parce que
+    le disque est plein serait aggraver une panne d'exploitation en panne de
+    service. L'échec part au journal applicatif, jamais en silence : c'est
+    l'exception que les conventions du projet tolèrent, et elle est nommée ici.
+
+    **Un commit ordinaire, et surtout pas `transaction_ecriture`.** Ce dernier
+    ouvre en `BEGIN IMMEDIATE`, c'est-à-dire qu'il prend le verrou exclusif dès
+    l'entrée — utile aux séquences lire-décider-écrire, inutile à un seul INSERT
+    qui n'a rien à re-vérifier. Le poser ici ferait passer `/disponibilites` et
+    `/courses/recherche`, qui ne modifient rien, par le verrou d'écriture à
+    chaque appel : sous rafale, un `reserver` concurrent y épuiserait son
+    `busy_timeout` et le client s'entendrait dire « trop de demandes arrivent en
+    même temps » à cause de la journalisation. La transaction différée prend le
+    verrou au commit, le temps de l'insertion.
+    """
+    duree_ms = int((monotonic() - debut) * 1000)
+    try:
+        if echec is None:
+            # Sérialisé **dans** le `try`, au même titre que l'insertion : hors
+            # de lui, un modèle que pydantic ne saurait pas rendre ferait tomber
+            # un appel qui a réussi, et la promesse ci-dessus avec.
+            rendu = trace.reponse.model_dump_json() if trace.reponse else None
+        else:
+            # La classe autant que le message : « ConflitCreneauError » dit d'où
+            # vient le refus, là où sa phrase ne dit que ce que le client a
+            # entendu.
+            rendu = f"{type(echec).__name__}: {echec}"
+        async with sessions() as session:
+            session.add(
+                EntreeJournal(
+                    operation=operation,
+                    arguments=json.dumps(arguments, ensure_ascii=False),
+                    reponse=rendu,
+                    duree_ms=duree_ms,
+                    succes=echec is None,
+                    course_id=trace.course_id,
+                )
+            )
+            await session.commit()
+    except CancelledError:
+        # Le client a raccroché pendant l'insertion. La garde de `_tracer` ne
+        # couvre que le corps de l'opération : les deux appels d'ici sont hors de
+        # son `try`, et sans cette branche l'annulation traverserait le
+        # `except Exception` ci-dessous — qui ne voit pas les `BaseException` —
+        # pour repartir sans laisser ni ligne en base, ni ligne au journal. Le
+        # même silence, à un `await` près.
+        _journal.warning("Trace de %s abandonnée : appel annulé", operation)
+        raise
+    except Exception:
+        _journal.exception("Trace de %s non écrite", operation)
+
+
+@asynccontextmanager
+async def _tracer(
+    sessions: async_sessionmaker[AsyncSession],
+    operation: str,
+    arguments: dict[str, Any],
+) -> AsyncIterator[Trace]:
+    """Mesure un appel d'opération et en consigne l'issue, réussie ou non.
+
+    L'opération est nommée du vocabulaire métier — `reserver`, `deplacer` — et
+    non du chemin HTTP : c'est ce nom que la façade MCP du lot 5 emploiera pour
+    les mêmes appels, et un journal qui mélangerait `POST /courses` et
+    `reserver` ne se relirait pas d'une traite.
+
+    La durée est prise au monotone : l'horloge murale peut reculer, et une durée
+    négative dans un journal est pire qu'une durée absente.
+    """
+    trace = Trace()
+    debut = monotonic()
+    try:
+        yield trace
+    except CancelledError:
+        # **Le seul échec qu'on ne tente pas de tracer, et c'est délibéré.** Le
+        # client a raccroché : anyio re-livre l'annulation à chaque point
+        # d'attente tant que le scope n'est pas quitté, donc le premier `await`
+        # d'une écriture en base la relèverait aussitôt. Elle passerait alors à
+        # travers le `except Exception` de `_consigner`, qui ne voit pas les
+        # `BaseException` — ni trace, ni ligne d'échec, c'est-à-dire le silence
+        # que sa docstring promet de ne jamais produire. Le silence est ici un
+        # choix nommé, et il laisse quand même une ligne.
+        _journal.warning("Appel de %s annulé : aucune trace écrite", operation)
+        raise
+    except BaseException as echec:
+        await _consigner(
+            sessions, operation, arguments, trace, debut=debut, echec=echec
+        )
+        raise
+    await _consigner(sessions, operation, arguments, trace, debut=debut, echec=None)
+
+
 def _reglages(request: Request) -> Settings:
     valeur: Settings = request.app.state.reglages
     return valeur
@@ -677,32 +807,40 @@ def creer_app(
         sessions: Sessions,
         client_http: ClientHttp,
     ) -> DisponibilitesRendues:
-        depart = await rechercher_adresse(
-            demande.depart, settings=reglages, client=client_http
-        )
-        destination = await rechercher_adresse(
-            demande.destination, settings=reglages, client=client_http
-        )
-        # La session ressort en transaction ouverte — `chercher_disponibilite` le
-        # dit. La refermer est le rôle du bloc, et il n'y a rien à commiter.
-        async with sessions() as session:
-            trouvees: Disponibilites = await operations.chercher_disponibilite(
-                session,
-                Point(latitude=depart.latitude, longitude=depart.longitude),
-                Point(latitude=destination.latitude, longitude=destination.longitude),
-                _en_utc(demande.heure_souhaitee, reglages),
-                settings=reglages,
-                client=client_http,
+        async with _tracer(
+            sessions, "chercher_disponibilite", demande.model_dump(mode="json")
+        ) as trace:
+            depart = await rechercher_adresse(
+                demande.depart, settings=reglages, client=client_http
             )
-        return DisponibilitesRendues(
-            depart=AdresseNormalisee.depuis(depart),
-            destination=AdresseNormalisee.depuis(destination),
-            propositions=[
-                CreneauPropose.depuis(proposition, reglages)
-                for proposition in trouvees.propositions
-            ],
-            motif=trouvees.motif,
-        )
+            destination = await rechercher_adresse(
+                demande.destination, settings=reglages, client=client_http
+            )
+            # La session ressort en transaction ouverte —
+            # `chercher_disponibilite` le dit. La refermer est le rôle du bloc,
+            # et il n'y a rien à commiter.
+            async with sessions() as session:
+                trouvees: Disponibilites = await operations.chercher_disponibilite(
+                    session,
+                    Point(latitude=depart.latitude, longitude=depart.longitude),
+                    Point(
+                        latitude=destination.latitude, longitude=destination.longitude
+                    ),
+                    _en_utc(demande.heure_souhaitee, reglages),
+                    settings=reglages,
+                    client=client_http,
+                )
+            rendu = DisponibilitesRendues(
+                depart=AdresseNormalisee.depuis(depart),
+                destination=AdresseNormalisee.depuis(destination),
+                propositions=[
+                    CreneauPropose.depuis(proposition, reglages)
+                    for proposition in trouvees.propositions
+                ],
+                motif=trouvees.motif,
+            )
+            trace.reponse = rendu
+            return rendu
 
     @app.post(
         "/courses",
@@ -717,48 +855,54 @@ def creer_app(
         sessions: Sessions,
         client_http: ClientHttp,
     ) -> CourseReservee:
-        # Les libellés sont ceux que le client vient de confirmer : la BAN rend
-        # sur eux l'adresse qu'elle a déjà rendue à la recherche. C'est un appel
-        # de plus, et c'est le prix de ne jamais accepter de coordonnées d'un
-        # appelant — une course posée à côté de l'adresse annoncée ne se verrait
-        # ni dans la réponse, ni dans le planning.
-        depart = await rechercher_adresse(
-            demande.depart, settings=reglages, client=client_http
-        )
-        destination = await rechercher_adresse(
-            demande.destination, settings=reglages, client=client_http
-        )
-        reservation: Reservation = await operations.reserver(
-            sessions,
-            demande.telephone,
-            demande.prenom,
-            depart,
-            destination,
-            # `duree` est la seule valeur que la façade fabrique : `reserver`
-            # l'ignore et mesure la sienne, après son contrôle de rejeu. La
-            # `Proposition` l'exige parce qu'elle sert aussi de résultat à la
-            # recherche, où la durée est ce que l'agent annonce au client.
-            Proposition(
-                debut=_en_utc(demande.creneau.debut, reglages),
-                duree=DUREE_IGNOREE,
-                chauffeur_id=demande.creneau.chauffeur_id,
-                chauffeur_nom=demande.creneau.chauffeur_nom,
-            ),
-            settings=reglages,
-            client=client_http,
-            cle_idempotence=demande.cle_idempotence,
-        )
-        debut, fin, duree_s = _intervalle_dit(
-            reservation.debut, reservation.duree, reglages
-        )
-        return CourseReservee(
-            course_id=reservation.course_id,
-            debut=debut,
-            fin=fin,
-            duree_s=duree_s,
-            chauffeur_id=reservation.chauffeur_id,
-            chauffeur_nom=reservation.chauffeur_nom,
-        )
+        async with _tracer(
+            sessions, "reserver", demande.model_dump(mode="json")
+        ) as trace:
+            # Les libellés sont ceux que le client vient de confirmer : la BAN
+            # rend sur eux l'adresse qu'elle a déjà rendue à la recherche. C'est
+            # un appel de plus, et c'est le prix de ne jamais accepter de
+            # coordonnées d'un appelant — une course posée à côté de l'adresse
+            # annoncée ne se verrait ni dans la réponse, ni dans le planning.
+            depart = await rechercher_adresse(
+                demande.depart, settings=reglages, client=client_http
+            )
+            destination = await rechercher_adresse(
+                demande.destination, settings=reglages, client=client_http
+            )
+            reservation: Reservation = await operations.reserver(
+                sessions,
+                demande.telephone,
+                demande.prenom,
+                depart,
+                destination,
+                # `duree` est la seule valeur que la façade fabrique : `reserver`
+                # l'ignore et mesure la sienne, après son contrôle de rejeu. La
+                # `Proposition` l'exige parce qu'elle sert aussi de résultat à la
+                # recherche, où la durée est ce que l'agent annonce au client.
+                Proposition(
+                    debut=_en_utc(demande.creneau.debut, reglages),
+                    duree=DUREE_IGNOREE,
+                    chauffeur_id=demande.creneau.chauffeur_id,
+                    chauffeur_nom=demande.creneau.chauffeur_nom,
+                ),
+                settings=reglages,
+                client=client_http,
+                cle_idempotence=demande.cle_idempotence,
+            )
+            debut, fin, duree_s = _intervalle_dit(
+                reservation.debut, reservation.duree, reglages
+            )
+            rendu = CourseReservee(
+                course_id=reservation.course_id,
+                debut=debut,
+                fin=fin,
+                duree_s=duree_s,
+                chauffeur_id=reservation.chauffeur_id,
+                chauffeur_nom=reservation.chauffeur_nom,
+            )
+            trace.reponse = rendu
+            trace.course_id = reservation.course_id
+            return rendu
 
     @app.post(
         "/courses/recherche",
@@ -771,17 +915,23 @@ def creer_app(
         reglages: Reglages,
         sessions: Sessions,
     ) -> CoursesTrouvees:
-        # Le numéro est dans le corps et non dans l'URL : une chaîne de requête
-        # se retrouve dans les journaux d'accès, chez les intermédiaires et dans
-        # l'historique, ce qu'un numéro de téléphone n'a pas à faire. La route
-        # est donc un POST bien qu'elle ne modifie rien.
-        async with sessions() as session:
-            courses: tuple[CourseTrouvee, ...] = await operations.retrouver_courses(
-                session, demande.telephone
+        async with _tracer(
+            sessions, "retrouver_courses", demande.model_dump(mode="json")
+        ) as trace:
+            # Le numéro est dans le corps et non dans l'URL : une chaîne de
+            # requête se retrouve dans les journaux d'accès, chez les
+            # intermédiaires et dans l'historique, ce qu'un numéro de téléphone
+            # n'a pas à faire. La route est donc un POST bien qu'elle ne modifie
+            # rien.
+            async with sessions() as session:
+                courses: tuple[CourseTrouvee, ...] = await operations.retrouver_courses(
+                    session, demande.telephone
+                )
+            rendu = CoursesTrouvees(
+                courses=[CourseAVenir.depuis(course, reglages) for course in courses]
             )
-        return CoursesTrouvees(
-            courses=[CourseAVenir.depuis(course, reglages) for course in courses]
-        )
+            trace.reponse = rendu
+            return rendu
 
     @app.post(
         "/courses/{course_id}/deplacement",
@@ -796,26 +946,33 @@ def creer_app(
         sessions: Sessions,
         client_http: ClientHttp,
     ) -> CourseDeplacee:
-        deplacement: Deplacement = await operations.deplacer(
-            sessions,
-            course_id,
-            _en_utc(demande.nouvelle_heure, reglages),
-            settings=reglages,
-            client=client_http,
-            cle_idempotence=demande.cle_idempotence,
-        )
-        debut, fin, duree_s = _intervalle_dit(
-            deplacement.debut, deplacement.duree, reglages
-        )
-        return CourseDeplacee(
-            course_id=deplacement.course_id,
-            ancien_debut=_a_dire(deplacement.ancien_debut, reglages),
-            debut=debut,
-            fin=fin,
-            duree_s=duree_s,
-            chauffeur_id=deplacement.chauffeur_id,
-            chauffeur_nom=deplacement.chauffeur_nom,
-        )
+        # Le `course_id` vient du chemin, pas du corps : sans lui, les arguments
+        # journalisés ne diraient pas quelle course on a voulu déplacer.
+        arguments = {"course_id": course_id, **demande.model_dump(mode="json")}
+        async with _tracer(sessions, "deplacer", arguments) as trace:
+            deplacement: Deplacement = await operations.deplacer(
+                sessions,
+                course_id,
+                _en_utc(demande.nouvelle_heure, reglages),
+                settings=reglages,
+                client=client_http,
+                cle_idempotence=demande.cle_idempotence,
+            )
+            debut, fin, duree_s = _intervalle_dit(
+                deplacement.debut, deplacement.duree, reglages
+            )
+            rendu = CourseDeplacee(
+                course_id=deplacement.course_id,
+                ancien_debut=_a_dire(deplacement.ancien_debut, reglages),
+                debut=debut,
+                fin=fin,
+                duree_s=duree_s,
+                chauffeur_id=deplacement.chauffeur_id,
+                chauffeur_nom=deplacement.chauffeur_nom,
+            )
+            trace.reponse = rendu
+            trace.course_id = deplacement.course_id
+            return rendu
 
     @app.post(
         "/courses/{course_id}/annulation",
@@ -829,21 +986,26 @@ def creer_app(
         reglages: Reglages,
         sessions: Sessions,
     ) -> CourseAnnulee:
-        annulation: Annulation = await operations.annuler(
-            sessions, course_id, cle_idempotence=demande.cle_idempotence
-        )
-        debut, fin, duree_s = _intervalle_dit(
-            annulation.debut, annulation.duree, reglages
-        )
-        return CourseAnnulee(
-            course_id=annulation.course_id,
-            debut=debut,
-            fin=fin,
-            duree_s=duree_s,
-            chauffeur_id=annulation.chauffeur_id,
-            chauffeur_nom=annulation.chauffeur_nom,
-            deja_annulee=annulation.deja_annulee,
-        )
+        arguments = {"course_id": course_id, **demande.model_dump(mode="json")}
+        async with _tracer(sessions, "annuler", arguments) as trace:
+            annulation: Annulation = await operations.annuler(
+                sessions, course_id, cle_idempotence=demande.cle_idempotence
+            )
+            debut, fin, duree_s = _intervalle_dit(
+                annulation.debut, annulation.duree, reglages
+            )
+            rendu = CourseAnnulee(
+                course_id=annulation.course_id,
+                debut=debut,
+                fin=fin,
+                duree_s=duree_s,
+                chauffeur_id=annulation.chauffeur_id,
+                chauffeur_nom=annulation.chauffeur_nom,
+                deja_annulee=annulation.deja_annulee,
+            )
+            trace.reponse = rendu
+            trace.course_id = annulation.course_id
+            return rendu
 
     return app
 
