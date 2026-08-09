@@ -1162,6 +1162,50 @@ async def test_un_debut_de_proposition_naif_est_refuse_avant_tout_appel(
 
 
 @respx.mock
+@pytest.mark.parametrize(
+    ("heure", "refus"),
+    [
+        (MAINTENANT + timedelta(days=7, seconds=1), HorizonDepasseError),
+        (MAINTENANT - timedelta(hours=2), HeurePasseeError),
+    ],
+    ids=["horizon", "passe"],
+)
+async def test_une_demande_hors_bornes_est_refusee_sans_appeler_osrm(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    heure: datetime,
+    refus: type[Exception],
+) -> None:
+    """Deux bornes qui ne regardent que l'heure de départ, donc aucun réseau.
+
+    Les juger après la mesure de durée ferait entendre « le service de calcul
+    d'itinéraire ne répond pas » à un client dont la demande n'était de toute
+    façon pas recevable — une cause inventée, lue à voix haute — et paierait un
+    aller-retour à chaque demande absurde.
+
+    C'est `route.call_count` qui l'établit : `pytest.raises(HorizonDepasseError)`
+    seul passerait aussi bien avec les bornes posées après OSRM, puisque le refus
+    finirait par tomber.
+    """
+    route = osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    with pytest.raises(refus):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(heure, karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert route.call_count == 0
+    assert await compter(sessions_independantes, Course) == 0
+
+
+@respx.mock
 async def test_une_proposition_qui_nomme_un_chauffeur_inconnu_est_refusee(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1174,13 +1218,13 @@ async def test_une_proposition_qui_nomme_un_chauffeur_inconnu_est_refusee(
     depuis du JSON, et le `chauffeur_id` devient une donnée d'appelant. Un 500
     annoncerait une panne là où le planning va très bien.
 
-    OSRM est simulé bien qu'aucun créneau ne soit vérifié : la durée se mesure
-    avant la lecture du chauffeur, parce qu'elle est le seul endroit où
-    `_verifier_bornes` peut juger la fin d'une course. Sans ce simulacre, le test
-    échouerait sur un appel réseau et non sur le refus qu'il décrit.
+    **Et le refus tombe avant OSRM.** Une proposition qui ne désigne personne n'a
+    pas à coûter un appel réseau, ni à s'entendre répondre une panne
+    d'itinéraire à la place de son vrai motif. Le simulacre est posé pour que le
+    compteur ait un sens, pas parce que le code en aurait besoin.
     """
     await poser_la_flotte(sessions_independantes)
-    osrm(600.0)
+    route = osrm(600.0)
 
     with pytest.raises(PropositionInvalideError, match=MESSAGE_CHAUFFEUR_INCONNU):
         await reserver(
@@ -1193,6 +1237,8 @@ async def test_une_proposition_qui_nomme_un_chauffeur_inconnu_est_refusee(
             settings=reglages(),
             instant_reference=MAINTENANT,
         )
+
+    assert route.call_count == 0
 
 
 @respx.mock

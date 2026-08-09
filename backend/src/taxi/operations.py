@@ -920,46 +920,58 @@ async def reserver(
                 await _refuser_si_rejeu_perime(relecture, connu)
                 return connu
 
-    # **La durée est mesurée ici, et `proposition.duree` est ignorée.** Elle
-    # décide de l'occupation du chauffeur, donc de la règle de conflit : reprise
-    # de l'appelant, un « 60 » recopié à la place de « 600 » ferait écrire une
-    # course réputée finie à 16 h 01 quand le chauffeur roule jusqu'à 16 h 10, et
-    # le créneau suivant serait accordé sans que rien ne le trahisse — le
-    # chevauchement même que `transaction_ecriture` et l'index unique existent
-    # pour empêcher, et qu'aucun des deux ne voit puisque la ligne écrite ment
-    # sur sa propre durée. Depuis le lot 3, la proposition revient d'un
-    # aller-retour réseau : sa durée est une donnée d'appelant.
-    #
-    # **Après le contrôle de rejeu, et c'est tout l'objet de sa place ici.**
-    # Posée dans la façade, elle payait un appel à OSRM sur chaque rejeu, cache
-    # froid compris — et rendait « le service d'itinéraire ne répond pas » à
-    # propos d'une course déjà au planning. Exactement la réponse trompeuse que
-    # les deux paragraphes ci-dessus décrivent.
-    #
-    # Une révision d'OSRM entre la recherche et la réservation est admise sans
-    # rien refuser : le créneau est vérifié sur la durée mesurée, et la
-    # `Reservation` rendue la porte. La proposition dit ce qui a été proposé,
-    # cette ligne écrit ce qui est vrai au moment d'écrire.
-    duree = await duree_de_course(
-        depart_point, destination_point, settings=reglages, client=client
-    )
-    # Tronquée à la seconde avant tout : `duree_trajet_s` est un entier, et
-    # garder les microsecondes d'OSRM ferait vérifier une durée puis en écrire
-    # une autre. La troncature raccourcit la course, donc elle ne peut pas créer
-    # un conflit que la vérification aurait manqué.
-    creneau = Creneau(
-        debut=proposition.debut,
-        duree=timedelta(seconds=int(duree.total_seconds())),
-        depart=depart_point,
-        destination=destination_point,
-    )
-
-    _verifier_bornes(creneau, instant, reglages)
+    # **Les deux bornes qui ne demandent que l'heure de départ, avant OSRM.**
+    # Une course d'hier ou à J+40 se refuse sans rien mesurer. Les juger après la
+    # durée ferait entendre « le service de calcul d'itinéraire ne répond pas » à
+    # un client dont la demande n'était de toute façon pas recevable — une cause
+    # inventée, lue à voix haute — et paierait un aller-retour réseau à chaque
+    # demande absurde. La troisième borne, celle qui compare la **fin** à
+    # maintenant, a besoin de la durée et reste plus bas.
+    _verifier_bornes_du_depart(proposition.debut, instant, reglages)
 
     # Passe 1, hors transaction : c'est celle qui parle à OSRM. Elle refuse tôt,
     # avant d'avoir pris le moindre verrou, et remplit le cache pour la seconde.
+    #
+    # Le chauffeur se lit **avant** la mesure, pour la même raison que les bornes
+    # : une proposition qui ne désigne personne n'a pas à coûter un appel réseau,
+    # ni à se voir répondre une panne d'itinéraire à la place de son vrai motif.
     async with fabrique() as lecture:
         chauffeur = await _chauffeur_propose(lecture, proposition)
+
+        # **La durée est mesurée ici, et `proposition.duree` est ignorée.** Elle
+        # décide de l'occupation du chauffeur, donc de la règle de conflit :
+        # reprise de l'appelant, un « 60 » recopié à la place de « 600 » ferait
+        # écrire une course réputée finie à 16 h 01 quand le chauffeur roule
+        # jusqu'à 16 h 10, et le créneau suivant serait accordé sans que rien ne
+        # le trahisse — le chevauchement même que `transaction_ecriture` et
+        # l'index unique existent pour empêcher, et qu'aucun des deux ne voit
+        # puisque la ligne écrite ment sur sa propre durée. Depuis le lot 3, la
+        # proposition revient d'un aller-retour réseau : sa durée est une donnée
+        # d'appelant.
+        #
+        # **Après le contrôle de rejeu**, qui reste plus haut : posée dans la
+        # façade, la mesure payait un appel à OSRM sur chaque rejeu, cache froid
+        # compris — et rendait « le service d'itinéraire ne répond pas » à propos
+        # d'une course déjà au planning.
+        #
+        # Une révision d'OSRM entre la recherche et la réservation est admise
+        # sans rien refuser : le créneau est vérifié sur la durée mesurée, et la
+        # `Reservation` rendue la porte. La proposition dit ce qui a été proposé,
+        # cette ligne écrit ce qui est vrai au moment d'écrire.
+        duree = await duree_de_course(
+            depart_point, destination_point, settings=reglages, client=client
+        )
+        # Tronquée à la seconde avant tout : `duree_trajet_s` est un entier, et
+        # garder les microsecondes d'OSRM ferait vérifier une durée puis en
+        # écrire une autre. La troncature raccourcit la course, donc elle ne peut
+        # pas créer un conflit que la vérification aurait manqué.
+        creneau = Creneau(
+            debut=proposition.debut,
+            duree=timedelta(seconds=int(duree.total_seconds())),
+            depart=depart_point,
+            destination=destination_point,
+        )
+        _verifier_bornes(creneau, instant, reglages)
         await verifier_creneau(
             lecture, chauffeur, creneau, settings=reglages, client=client
         )
@@ -1798,6 +1810,26 @@ def _decoder[Resultat](classe: type[Resultat], brut: str) -> Resultat:
     return classe(**arguments)
 
 
+def _verifier_bornes_du_depart(
+    debut: datetime, instant: datetime, reglages: Settings
+) -> None:
+    """Les deux bornes qui ne regardent que l'heure de départ.
+
+    Extraites pour qu'elles puissent se poser **avant** toute mesure de durée.
+    Une course d'hier ou à J+40 est refusable sans rien demander à OSRM : la
+    juger après ferait dire « le service de calcul d'itinéraire ne répond pas »
+    à un client dont la demande n'a jamais été recevable, c'est-à-dire inventer
+    une cause — et ferait payer un aller-retour réseau à chaque demande absurde.
+
+    Elles restent appelées par `_verifier_bornes`, qui garde la garde entière :
+    les rejouer ne coûte rien et évite d'avoir deux endroits où la règle vit.
+    """
+    if debut < instant - RETARD_TOLERE:
+        raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
+    if debut > instant + reglages.horizon_reservation:
+        raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
+
+
 def _verifier_bornes(creneau: Creneau, instant: datetime, reglages: Settings) -> None:
     """Les bornes commerciales d'un créneau qu'on s'apprête à écrire.
 
@@ -1811,13 +1843,13 @@ def _verifier_bornes(creneau: Creneau, instant: datetime, reglages: Settings) ->
     confirmer un trajet achevé avant qu'il ne l'ait demandé. La borne de fin ne
     se règle donc pas : une course finie est finie, quel que soit le retard qu'on
     accepte par ailleurs.
+
+    La borne de fin est la seule des trois qui ait besoin de la durée ; les deux
+    autres vivent dans `_verifier_bornes_du_depart`, que `reserver` pose plus tôt.
     """
-    if creneau.debut < instant - RETARD_TOLERE:
-        raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
+    _verifier_bornes_du_depart(creneau.debut, instant, reglages)
     if creneau.fin <= instant:
         raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
-    if creneau.debut > instant + reglages.horizon_reservation:
-        raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
 
 
 async def _client(session: AsyncSession, telephone: str, prenom: str) -> Client:

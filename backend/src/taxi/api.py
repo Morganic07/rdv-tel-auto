@@ -506,10 +506,23 @@ async def _consigner(
         # `except Exception` ci-dessous — qui ne voit pas les `BaseException` —
         # pour repartir sans laisser ni ligne en base, ni ligne au journal. Le
         # même silence, à un `await` près.
-        _journal.warning("Trace de %s abandonnée : appel annulé", operation)
+        #
+        # `exc_info=echec` parce que l'annulation **remplace** l'exception qu'on
+        # était en train de tracer : elle repart à sa place, et l'échec d'origine
+        # n'atteint alors ni la table, ni les gestionnaires de la façade. Sans
+        # cette trace, un défaut du backend concomitant d'un raccroché ne
+        # laisserait qu'une ligne disant qu'on a raccroché.
+        _journal.warning(
+            "Trace de %s abandonnée : appel annulé", operation, exc_info=echec
+        )
         raise
     except Exception:
-        _journal.exception("Trace de %s non écrite", operation)
+        # `echec` est nommé pour la même raison : la trace qui part ici est celle
+        # de l'écriture ratée, et sans lui rien ne relierait cette ligne à
+        # l'échec métier qu'elle devait consigner.
+        _journal.exception(
+            "Trace de %s non écrite (échec tracé : %r)", operation, echec
+        )
 
 
 @asynccontextmanager

@@ -17,6 +17,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Any
 
 import httpx
@@ -970,23 +971,31 @@ async def test_deux_reservations_simultanees_donnent_une_reussite_et_un_refus(
     fabrique et le même client HTTP, et aucun de ces partages n'est visible à la
     lecture de la route.
 
-    **La barrière n'est pas une commodité, c'est le test**, exactement comme dans
-    `test_deux_reservations_en_parallele_sur_le_meme_creneau`. Mesuré ici : sans
-    elle, `asyncio.gather` sur deux requêtes HTTP laisse la première finir avant
-    que la seconde n'atteigne sa passe d'écriture — le test rejouait alors le cas
-    séquentiel sous un nom qui promettait la concurrence. Elle est posée sur
-    l'ouverture de la deuxième session d'une tâche, et non autour de
-    `transaction_ecriture` : une mutation qui remplacerait cette dernière
-    emporterait la barrière avec elle.
+    **Il n'y a pas de barrière ici, et c'est le fruit d'une mesure.** Une version
+    précédente en posait une sur la deuxième session de chaque tâche et comptait
+    ses passages, en annonçant que les deux écritures se croisaient à l'instant
+    précis du verrou. Trois mutations l'ont démentie : barrière déplacée sur la
+    passe de lecture, sur celle du journal, puis **retirée entièrement** — le test
+    restait vert à chaque fois. Il ne prouvait donc rien de plus que sans elle, et
+    son compteur `franchies` ne tombait que si l'on désactivait l'échafaudage
+    soi-même. Un rendez-vous qui ne discrimine rien vaut moins que pas de
+    rendez-vous : il donne l'apparence de la rigueur.
+
+    Ce qui est mesuré maintenant est ce que ce test peut réellement établir : les
+    bornes d'ouverture et de fermeture des deux passes d'écriture se
+    **chevauchent**, donc la façade traite les deux requêtes de front au lieu de
+    les mettre en file — ce qu'un partage mal fait du client HTTP ou de la
+    fabrique produirait.
 
     **Ce que ce test n'établit pas**, et qu'il ne faut pas lui prêter : aucune
-    garde prise isolément. Mesuré par mutation — retirer `BEGIN IMMEDIATE`, ou la
-    re-vérification sous verrou, ou la traduction de l'`IntegrityError` le laisse
-    vert, parce que chacune rattrape ce que l'autre laisse passer. Il ne tombe
-    que si plus aucune ne tient. C'est `test_operations.py` qui isole chaque
-    garde ; ici on vérifie le contrat observable de la façade — une réussite, un
-    refus **dicible**, une seule course — et le fait que deux requêtes HTTP se
-    croisent réellement à la passe d'écriture.
+    garde prise isolément, ni la collision au point exact du verrou. Mesuré par
+    mutation — retirer `BEGIN IMMEDIATE`, ou la re-vérification sous verrou, ou la
+    traduction de l'`IntegrityError` le laisse vert, parce que chacune rattrape ce
+    que l'autre laisse passer. Il ne tombe que si plus aucune ne tient. C'est
+    `test_deux_reservations_en_parallele_sur_le_meme_creneau`, dans
+    `test_operations.py`, qui isole chaque garde avec la barrière qu'il faut ;
+    ici on vérifie le contrat observable de la façade — une réussite, un refus
+    **dicible**, une seule course, et deux traces.
 
     Un seul chauffeur, pour que le second appel n'ait aucun repli.
     """
@@ -995,60 +1004,59 @@ async def test_deux_reservations_simultanees_donnent_une_reussite_et_un_refus(
         await session.execute(delete(Chauffeur).where(Chauffeur.id != flotte[0]))
         await session.commit()
 
-    barriere = asyncio.Barrier(2)
     rangs: dict[Any, int] = {}
-    franchies = 0
+    # Bornes d'ouverture et de fermeture de chaque session, rangées par rang.
+    # C'est la seule preuve de concurrence que ce test puisse produire, et elle
+    # est mesurée, pas mise en scène.
+    intervalles: dict[int, list[tuple[float, float]]] = {}
 
-    def fabrique_synchronisee() -> Any:
+    def fabrique_suivie() -> Any:
         tache = asyncio.current_task()
         rangs[tache] = rangs.get(tache, 0) + 1
+        rang = rangs[tache]
         session = sessions_independantes()
-        # La **deuxième** session d'une tâche, et elle seule : c'est la passe
-        # d'écriture. La première est la passe de vérification, la troisième
-        # l'écriture de la trace au journal — synchroniser celle-là ferait
-        # franchir la barrière quatre fois et bloquerait les deux tâches sur un
-        # rendez-vous que plus personne n'attend. Mesuré à l'arrivée de la
-        # story 3.3, et rattrapé par l'assertion de montage plus bas.
-        if rangs[tache] != 2:
-            return session
 
         @asynccontextmanager
-        async def au_signal() -> AsyncIterator[AsyncSession]:
-            nonlocal franchies
-            await barriere.wait()
-            franchies += 1
-            async with session as ouverte:
-                yield ouverte
+        async def suivie() -> AsyncIterator[AsyncSession]:
+            entree = monotonic()
+            try:
+                async with session as ouverte:
+                    yield ouverte
+            finally:
+                intervalles.setdefault(rang, []).append((entree, monotonic()))
 
-        return au_signal()
+        return suivie()
 
     async with ouvrir_api(sessions_independantes) as recherche:
         creneau = await chercher_un_creneau(recherche)
 
-    async with ouvrir_api(fabrique_synchronisee) as appelant:
-        premiere, seconde = await asyncio.gather(
-            reserver_le_creneau(appelant, creneau, telephone="+33600000001"),
-            reserver_le_creneau(appelant, creneau, telephone="+33600000002"),
-        )
+    async with ouvrir_api(fabrique_suivie) as appelant:
+        # Le délai fait échouer bruyamment plutôt que suspendre la suite si une
+        # tâche reste bloquée sur le verrou d'écriture.
+        async with asyncio.timeout(15):
+            premiere, seconde = await asyncio.gather(
+                reserver_le_creneau(appelant, creneau, telephone="+33600000001"),
+                reserver_le_creneau(appelant, creneau, telephone="+33600000002"),
+            )
 
-    # Montage, en deux temps. **La séquence d'abord** : le rang 2 n'est la passe
-    # d'écriture que tant que `reserver` ouvre exactement trois sessions —
-    # vérification, écriture, trace. Une quatrième en tête, comme la relecture de
-    # clé d'idempotence qu'un `cle=` ajouterait, décalerait tout et poserait la
-    # barrière sur la passe de *lecture* : les deux tâches se croiseraient avant
-    # d'avoir rien écrit, `franchies` vaudrait toujours 2, et le test redeviendrait
-    # séquentiel sans un mot. C'est ce que la garde ci-dessous refuse.
+    # Montage : le rang 2 n'est la passe d'écriture que tant que `reserver` ouvre
+    # exactement trois sessions — vérification, écriture, trace. Une quatrième en
+    # tête, comme la relecture de clé d'idempotence qu'un `cle=` ajouterait,
+    # décalerait tout et ferait porter la mesure sur la mauvaise passe.
     assert set(rangs.values()) == {3}, (
         f"séquence de sessions changée : {rangs.values()} au lieu de 3 par tâche ; "
-        "le rang 2 ne désigne plus la passe d'écriture, la barrière est mal posée"
+        "le rang 2 ne désigne plus la passe d'écriture"
     )
-    # **Puis le rendez-vous** : une barrière jamais atteinte — deux tâches asyncio
-    # que `current_task` ne reconnaîtrait pas d'un appel à l'autre, par exemple —
-    # rendrait le test séquentiel en silence, et son nom promettrait une
-    # couverture qui n'existe pas.
-    assert franchies == 2, (
-        f"la barrière n'a été franchie que {franchies} fois : les deux passes "
-        "d'écriture ne se sont pas croisées, le test est séquentiel"
+    # Les deux passes d'écriture sont ouvertes en même temps : la façade traite
+    # les deux requêtes de front, elle ne les met pas en file.
+    ecritures = intervalles.get(2, [])
+    assert len(ecritures) == 2, (
+        f"deux passes d'écriture attendues, {len(ecritures)} vues"
+    )
+    (debut_a, fin_a), (debut_b, fin_b) = ecritures
+    assert debut_b < fin_a and debut_a < fin_b, (
+        f"les deux passes d'écriture ne se chevauchent pas : {ecritures} — "
+        "la façade a sérialisé les deux requêtes"
     )
 
     codes = sorted([premiere.status_code, seconde.status_code])
@@ -1526,6 +1534,66 @@ async def test_une_trace_porte_ses_arguments_sa_reponse_et_sa_duree(
     assert trace.horodatage.tzinfo is not None
 
 
+async def test_la_duree_tracee_est_une_duree_en_millisecondes(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """La durée est l'un des trois champs que la story nomme, et le seul non pincé.
+
+    `assert duree_ms >= 0` se contentait de n'importe quelle formule positive :
+    une constante, un compte en secondes, une lecture d'horloge absolue. Mesuré —
+    remplacer le calcul par `duree_ms = 0` laissait la suite entière verte.
+
+    L'horloge du module est remplacée par deux instants connus : c'est la seule
+    façon d'asserter une valeur exacte plutôt qu'un encadrement, et de faire
+    porter le test sur une seule variable.
+    """
+    instants = iter([0.0, 0.25])
+    monkeypatch.setattr(api, "monotonic", lambda: next(instants))
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/courses/recherche", json={"telephone": "+33600000001"}
+        )
+
+    assert reponse.status_code == 200, reponse.text
+    trace = (await lire_journal(sessions_independantes))[0]
+    assert trace.duree_ms == 250
+
+
+@pytest.mark.parametrize(
+    ("champ", "longueur", "code"),
+    [
+        # `Client.telephone` est un `String(20)` unique et indexé.
+        ("telephone", 20, 200),
+        ("telephone", 21, 422),
+    ],
+)
+async def test_les_bornes_de_longueur_sont_celles_des_colonnes(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    champ: str,
+    longueur: int,
+    code: int,
+) -> None:
+    """SQLite ne fait rien respecter d'un `String(20)`, la validation si.
+
+    Sans cette borne, un téléphone de mille caractères s'écrirait tel quel dans
+    une colonne déclarée à vingt, et la ligne deviendrait irretrouvable pour tous
+    les appels suivants — qui chercheront le numéro réel. Mesuré : supprimer les
+    cinq `Field(max_length=…)` laissait les 458 tests verts.
+
+    Le test porte sur la **frontière** et non sur la démesure : un corps de mille
+    caractères survivrait à une mutation qui remplacerait 20 par 500.
+    """
+    valeur = "+" + "3" * (longueur - 1)
+    assert len(valeur) == longueur
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post("/courses/recherche", json={champ: valeur})
+
+    assert reponse.status_code == code, reponse.text
+
+
 @respx.mock
 async def test_un_refus_laisse_une_trace_qui_nomme_sa_cause(
     sessions_independantes: async_sessionmaker[AsyncSession],
@@ -1742,6 +1810,35 @@ async def test_une_annulation_pendant_l_ecriture_de_la_trace_laisse_une_ligne(
 
     assert await lire_journal(sessions_independantes) == []
     assert "Trace de annuler abandonnée : appel annulé" in caplog.text
+
+
+async def test_une_annulation_qui_efface_un_echec_le_laisse_au_journal(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """L'annulation **remplace** l'exception qu'on était en train de tracer.
+
+    Sur le chemin d'échec, `_tracer` attrape l'erreur métier puis appelle
+    `_consigner` ; si le client raccroche à cet instant, la `CancelledError`
+    repart à la place de l'erreur d'origine — qui n'atteint alors ni la table, ni
+    les gestionnaires de la façade. Sans `exc_info`, le seul témoin de l'appel
+    serait une ligne disant qu'on a raccroché, et un défaut du backend
+    concomitant d'un raccroché disparaîtrait sans laisser de trace.
+    """
+
+    def fabrique_annulee() -> AsyncSession:
+        raise asyncio.CancelledError
+
+    with (
+        caplog.at_level(logging.WARNING, logger="taxi.api"),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        async with api._tracer(fabrique_annulee, "reserver", {}):  # type: ignore[arg-type]
+            raise RuntimeError("index ux_course_chauffeur_debut_prevue corrompu")
+
+    assert "Trace de reserver abandonnée" in caplog.text
+    # L'échec d'origine survit à l'annulation qui l'a effacé.
+    assert "ux_course_chauffeur_debut_prevue corrompu" in caplog.text
 
 
 # --- Le montage lui-même -----------------------------------------------------
