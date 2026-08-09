@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from taxi.adresses import Adresse, rechercher_adresse
 from taxi.config import Settings
+from taxi.erreurs import FauteAppelantError
 from taxi.models import (
     Chauffeur,
     Client,
@@ -681,14 +682,14 @@ async def test_un_instant_naif_est_une_faute_de_programmation(
     session: AsyncSession,
 ) -> None:
     """`ValueError`, donc pas rattrapée par l'agent : elle se corrige."""
-    with pytest.raises(ValueError, match="naïf"):
+    with pytest.raises(FauteAppelantError, match="naïf"):
         await chercher(session, datetime(2026, 6, 3, 14, 0))
 
 
 async def test_un_instant_de_reference_naif_est_refuse(
     session: AsyncSession,
 ) -> None:
-    with pytest.raises(ValueError, match="naïf"):
+    with pytest.raises(FauteAppelantError, match="naïf"):
         await chercher(session, a(14), instant_reference=datetime(2026, 6, 2, 12, 0))
 
 
@@ -700,6 +701,10 @@ def test_une_liste_vide_sans_motif_est_irrepresentable(motif: str | None) -> Non
     rien au client, et c'est le fait de n'avoir rien à dire que l'invariant
     interdit — pas l'absence d'un champ.
     """
+    # `ValueError` nue, et le test le dit : `Disponibilites` est construite par
+    # ce module, jamais par un appelant. Un couple incohérent est un bug d'ici,
+    # pas une faute d'appelant — c'est ce que cette assertion sépare, et sans
+    # elle une conversion en masse de la famille passerait inaperçue.
     with pytest.raises(ValueError, match="motif"):
         Disponibilites(propositions=(), motif=motif)
 
@@ -711,6 +716,10 @@ def test_un_motif_avec_des_propositions_est_refuse() -> None:
         chauffeur_id=1,
         chauffeur_nom="Karim",
     )
+    # `ValueError` nue, et le test le dit : `Disponibilites` est construite par
+    # ce module, jamais par un appelant. Un couple incohérent est un bug d'ici,
+    # pas une faute d'appelant — c'est ce que cette assertion sépare, et sans
+    # elle une conversion en masse de la famille passerait inaperçue.
     with pytest.raises(ValueError, match="motif"):
         Disponibilites(propositions=(proposition,), motif="quelque chose")
 
@@ -1287,7 +1296,7 @@ async def test_un_appelant_sans_identite_est_une_faute_de_programmation(
     """`ValueError`, donc jamais lue au client : l'agent tient ces deux champs."""
     karim = (await poser_la_flotte(sessions_independantes))[0]
 
-    with pytest.raises(ValueError, match=motif):
+    with pytest.raises(FauteAppelantError, match=motif):
         await reserver(
             sessions_independantes,
             telephone,
@@ -1317,7 +1326,7 @@ async def test_un_debut_de_proposition_naif_est_refuse_avant_tout_appel(
     route = osrm(600.0)
     karim = (await poser_la_flotte(sessions_independantes))[0]
 
-    with pytest.raises(ValueError, match="naïf"):
+    with pytest.raises(FauteAppelantError, match="naïf"):
         await reserver(
             sessions_independantes,
             "+33600000001",
@@ -1855,7 +1864,7 @@ async def test_un_instant_de_reference_naif_est_refuse_par_reserver(
     """`astimezone` sur un naïf suppose l'heure locale : deux heures d'écart."""
     karim = (await poser_la_flotte(sessions_independantes))[0]
 
-    with pytest.raises(ValueError, match="naïf"):
+    with pytest.raises(FauteAppelantError, match="naïf"):
         await reserver(
             sessions_independantes,
             "+33600000001",
@@ -2253,7 +2262,7 @@ async def test_un_numero_vide_est_une_faute_de_programmation(
     de l'appelant, ce qui est un mensonge.
     """
     async with sessions_independantes() as session:
-        with pytest.raises(ValueError, match="téléphone"):
+        with pytest.raises(FauteAppelantError, match="téléphone"):
             await retrouver_courses(session, numero, instant_reference=MAINTENANT)
 
 
@@ -2261,7 +2270,7 @@ async def test_un_instant_de_reference_naif_est_refuse_par_retrouver(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:
     async with sessions_independantes() as session:
-        with pytest.raises(ValueError, match="naïf"):
+        with pytest.raises(FauteAppelantError, match="naïf"):
             await retrouver_courses(
                 session, "+33600000001", instant_reference=datetime(2026, 6, 2, 12, 0)
             )
@@ -2657,7 +2666,7 @@ async def test_un_instant_naif_est_refuse_par_deplacer(
     heure = naif if champ == "nouvelle_heure" else a(14)
     reference = naif if champ == "instant_reference" else MAINTENANT
 
-    with pytest.raises(ValueError, match="naïf"):
+    with pytest.raises(FauteAppelantError, match="naïf"):
         await deplacer(
             sessions_independantes,
             1,
@@ -3329,7 +3338,7 @@ async def test_un_instant_de_reference_naif_est_refuse_par_annuler(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:
     """`astimezone` sur un naïf suppose l'heure locale : deux heures d'écart."""
-    with pytest.raises(ValueError, match="naïf"):
+    with pytest.raises(FauteAppelantError, match="naïf"):
         await annuler(
             sessions_independantes, 1, instant_reference=datetime(2026, 6, 2, 12, 0)
         )
@@ -3898,7 +3907,7 @@ async def test_une_cle_reemployee_pour_une_autre_operation_est_un_bug(
         cle_idempotence="appel-42",
     )
 
-    with pytest.raises(ValueError, match="réemployée par"):
+    with pytest.raises(FauteAppelantError, match="réemployée par"):
         await annuler(
             sessions_independantes,
             reservation.course_id,
@@ -4046,7 +4055,7 @@ async def test_une_cle_reemployee_avec_d_autres_arguments_est_un_bug(
         cle_idempotence="appel-42",
     )
 
-    with pytest.raises(ValueError, match="idempotence"):
+    with pytest.raises(FauteAppelantError, match="idempotence"):
         await reserver(
             sessions_independantes,
             DEPLACEMENT_TELEPHONE,
@@ -4132,7 +4141,7 @@ async def test_chaque_argument_de_reserver_entre_dans_l_empreinte(
     modifie = {**origine, champ: autre[champ]}
     assert modifie != origine, "le montage doit bien changer quelque chose"
 
-    with pytest.raises(ValueError, match="idempotence"):
+    with pytest.raises(FauteAppelantError, match="idempotence"):
         await poser(modifie)
 
 
@@ -4156,7 +4165,7 @@ async def test_l_heure_visee_par_deplacer_entre_dans_l_empreinte(
         sessions_independantes, course_id, a(14), cle_idempotence="appel-7"
     )
 
-    with pytest.raises(ValueError, match="idempotence"):
+    with pytest.raises(FauteAppelantError, match="idempotence"):
         await deplacer_vers(
             sessions_independantes, course_id, a(16), cle_idempotence="appel-7"
         )
@@ -4188,7 +4197,7 @@ async def test_la_course_visee_par_annuler_entre_dans_l_empreinte(
         cle_idempotence="appel-9",
     )
 
-    with pytest.raises(ValueError, match="idempotence"):
+    with pytest.raises(FauteAppelantError, match="idempotence"):
         await annuler(
             sessions_independantes,
             seconde,
@@ -4847,7 +4856,7 @@ async def test_la_course_visee_par_deplacer_entre_dans_l_empreinte(
         sessions_independantes, premiere, a(14), cle_idempotence="appel-7"
     )
 
-    with pytest.raises(ValueError, match="d'autres arguments"):
+    with pytest.raises(FauteAppelantError, match="d'autres arguments"):
         await deplacer_vers(
             sessions_independantes, seconde, a(14), cle_idempotence="appel-7"
         )
@@ -5091,7 +5100,7 @@ async def test_une_cle_d_idempotence_vide_est_une_faute_de_programmation(
         sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
     )
 
-    with pytest.raises(ValueError, match="idempotence vide"):
+    with pytest.raises(FauteAppelantError, match="idempotence vide"):
         await reserver(
             sessions_independantes,
             DEPLACEMENT_TELEPHONE,
@@ -5103,11 +5112,11 @@ async def test_une_cle_d_idempotence_vide_est_une_faute_de_programmation(
             instant_reference=MAINTENANT,
             cle_idempotence=cle,
         )
-    with pytest.raises(ValueError, match="idempotence vide"):
+    with pytest.raises(FauteAppelantError, match="idempotence vide"):
         await deplacer_vers(
             sessions_independantes, course_id, a(14), cle_idempotence=cle
         )
-    with pytest.raises(ValueError, match="idempotence vide"):
+    with pytest.raises(FauteAppelantError, match="idempotence vide"):
         await annuler(
             sessions_independantes,
             course_id,

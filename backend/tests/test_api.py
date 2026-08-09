@@ -30,8 +30,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from taxi import api, operations
 from taxi.api import (
     JETON_PORTEUR,
-    MESSAGE_CLE_REEMPLOYEE,
     MESSAGE_DEMANDE_ILLISIBLE,
+    MESSAGE_DEMANDE_INEXPLOITABLE,
     MESSAGE_NON_AUTHENTIFIE,
     MESSAGE_PANNE,
     creer_app,
@@ -829,8 +829,11 @@ async def test_une_cle_reemployee_n_annonce_pas_une_panne(
 
     Rien n'est en panne : c'est l'agent qui a un bug, et `CleReutiliseeError`
     reste indicible pour cette raison. Mais la laisser tomber dans le 500
-    générique ferait répondre « je ne parviens pas à joindre le planning », soit
-    une cause inventée — ce que le projet interdit explicitement.
+    générique annoncerait un backend en panne, soit une cause inventée — ce que
+    le projet interdit explicitement. Elle dérive de `FauteAppelantError`, la
+    propriété d'`erreurs.py` sur laquelle la façade enregistre son 422 ; c'est
+    cette famille qui est éprouvée ici, à travers son seul membre que les alias
+    Pydantic laissent passer.
     """
     simuler_services()
 
@@ -842,7 +845,7 @@ async def test_une_cle_reemployee_n_annonce_pas_une_panne(
 
     assert premiere.status_code == 201, premiere.text
     assert seconde.status_code == 422, seconde.text
-    assert seconde.json() == {"message": MESSAGE_CLE_REEMPLOYEE}
+    assert seconde.json() == {"message": MESSAGE_DEMANDE_INEXPLOITABLE}
     assert MESSAGE_PANNE not in seconde.text
     # La première course tient, et la seconde n'a rien écrit.
     assert await compter_courses(sessions_independantes) == 1
@@ -865,7 +868,7 @@ async def test_une_cle_reemployee_d_une_operation_a_l_autre_est_refusee_de_meme(
         )
 
     assert reponse.status_code == 422, reponse.text
-    assert reponse.json() == {"message": MESSAGE_CLE_REEMPLOYEE}
+    assert reponse.json() == {"message": MESSAGE_DEMANDE_INEXPLOITABLE}
 
 
 @respx.mock
@@ -917,6 +920,26 @@ async def test_une_panne_ne_dit_rien_de_la_panne(
     assert "statut_v2" not in reponse.text
     # L'exploitant, lui, doit pouvoir la retrouver.
     assert "statut_v2" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "cause", ["planning", "adresse", "itinéraire", "base de données", "réseau"]
+)
+def test_le_message_de_panne_ne_nomme_aucune_cause(cause: str) -> None:
+    """Le contenu du message, et pas seulement son transport.
+
+    Les tests qui l'emploient importent la constante et la comparent à
+    elle-même : ils passent quelle que soit la phrase. Mesuré — la remplacer par
+    « je ne parviens pas à joindre le planning » laissait les 486 tests verts,
+    et c'est exactement la formulation que la revue E1 a relevée.
+
+    Ce gestionnaire attrape tout ce qui n'est ni dicible ni faute d'appelant :
+    une erreur SQLAlchemy, un bug de la façade, une panne de déploiement.
+    Nommer un sous-système, c'est inventer une cause et la faire lire à voix
+    haute au client dans tous les cas où elle est fausse — ce que le projet
+    interdit sous le nom de repli.
+    """
+    assert cause not in MESSAGE_PANNE.lower()
 
 
 async def test_une_demande_illisible_ne_renvoie_pas_ce_qu_elle_a_recu(

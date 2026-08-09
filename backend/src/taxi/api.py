@@ -22,12 +22,18 @@ nomment un bug de conception.
   à propos d'une course déjà posée. Aucune coordonnée ne traverse le réseau dans
   un sens ni dans l'autre : aucun appelant ne peut poser une course ailleurs qu'à
   l'adresse qu'il nomme, et c'est maintenant la signature qui le tient ;
-- *le classement des échecs*. `DicibleError` se relaie tel quel, le reste devient
-  un 500 dont le corps ne dit rien de la panne. C'est la propriété que
-  `erreurs.py` existe pour offrir, et la raison pour laquelle cette façade
-  n'énumère qu'une seule classe d'exception **du dépôt** — voir plus bas. Les
-  autres qu'elle nomme, `RequestValidationError` et `StarletteHTTPException`,
-  sont des mécanismes du cadre et ne disent rien du métier.
+- *le classement des échecs*. Cette façade n'énumère que les **deux propriétés**
+  d'`erreurs.py`, jamais une classe concrète : `DicibleError` se relaie tel quel
+  en 409, `FauteAppelantError` devient un 422 muet, et tout le reste un 500 dont
+  le corps ne dit rien de la panne. Les autres classes qu'elle nomme,
+  `RequestValidationError` et `StarletteHTTPException`, sont des mécanismes du
+  cadre et ne disent rien du métier.
+
+  C'est ce qui rend la façade MCP du lot 5 sans risque de divergence : elle
+  enregistrera les deux mêmes propriétés, et tout refus ajouté d'ici là y tombera
+  de lui-même. Elle a longtemps énuméré `CleReutiliseeError` par son nom, faute
+  d'une classe portant « faute de l'appelant » — c'était le bug de conception que
+  `erreurs.py` existe pour supprimer, reproduit au niveau du dessous.
 
 **Un seul code pour tous les refus dicibles : 409.** Répartir 404, 409 et 422
 entre eux redonnerait à la façade la taxonomie que `erreurs.py` a refusé de
@@ -35,14 +41,13 @@ créer — dicible est une propriété, pas une famille. L'agent n'a besoin que 
 distinguer « une phrase à lire au client » d'« une panne », et la frontière
 4xx/5xx le dit déjà. Le message porte tout le reste.
 
-**L'exception à cette règle est `CleReutiliseeError`, et elle est nommée ici.**
-C'est la seule classe indicible du dépôt qui décrive une faute de l'appelant et
-non une panne du backend : une clé d'idempotence qui désigne deux demandes
-différentes. Son classement en indicible reste juste — le refus doit remonter à
-l'agent, qui a un bug, et non au client. Mais la laisser tomber dans le 500
-générique ferait dire « je ne parviens pas à joindre le planning » alors que le
-planning va parfaitement bien, c'est-à-dire inventer une cause. Elle est donc
-rendue en 422, comme les autres demandes mal formées.
+**Le 422 des fautes d'appelant n'est pas une troisième taxonomie**, c'est la
+seconde propriété du module d'erreurs. Un champ vide, un instant sans fuseau,
+une clé d'idempotence qui désigne deux demandes : le refus doit remonter à
+l'agent, qui a un bug, et non au client, qui n'y peut rien. Les laisser tomber
+dans le 500 générique annoncerait un backend en panne alors que rien ne l'est —
+inventer une cause. Le message est le même pour toutes : il ne nomme aucun
+sous-système, et le détail part au journal.
 """
 
 import json
@@ -70,7 +75,7 @@ from taxi import operations
 from taxi.adresses import Adresse, rechercher_adresse
 from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
-from taxi.erreurs import DicibleError
+from taxi.erreurs import DicibleError, FauteAppelantError
 from taxi.models import (
     LONGUEUR_CLE_IDEMPOTENCE,
     LONGUEUR_LIBELLE,
@@ -81,7 +86,6 @@ from taxi.models import (
 )
 from taxi.operations import (
     Annulation,
-    CleReutiliseeError,
     CourseTrouvee,
     Deplacement,
     Disponibilites,
@@ -92,23 +96,30 @@ from taxi.trajets import Point
 
 _journal = logging.getLogger(__name__)
 
-# Ce que l'appelant lit quand le backend est en panne. Volontairement muet sur la
-# cause : la trace part au journal, à l'exploitant, et jamais dans la réponse.
-# L'agent vocal n'a rien à en dire au client sinon qu'il ne peut pas répondre —
-# et surtout rien à inventer, conformément à la règle « aucun repli qui invente
-# une réponse ».
-MESSAGE_PANNE = (
-    "Je ne parviens pas à joindre le planning pour le moment, je ne peux pas "
-    "traiter votre demande."
-)
+# Ce que l'appelant lit quand le backend échoue sans savoir dire pourquoi.
+# Volontairement muet sur la cause : la trace part au journal, à l'exploitant, et
+# jamais dans la réponse. L'agent vocal n'a rien à en dire au client sinon qu'il
+# ne peut pas répondre — et surtout rien à inventer, conformément à la règle
+# « aucun repli qui invente une réponse ».
+#
+# Il a longtemps dit « je ne parviens pas à joindre le planning », ce qui
+# contredisait cette phrase-ci : ce gestionnaire attrape **tout** ce qui n'est ni
+# dicible ni faute d'appelant — une erreur SQLAlchemy, un bug de la façade, une
+# panne de déploiement. Nommer le planning était inventer une cause dans les cas
+# où le planning va parfaitement bien.
+MESSAGE_PANNE = "Je ne peux pas traiter votre demande pour le moment."
 
 # Une requête mal formée est un défaut de l'appelant, pas du client : le détail
 # des champs fautifs part au journal, où le développeur de l'agent le lira.
 MESSAGE_DEMANDE_ILLISIBLE = "Je n'ai pas compris la demande."
 
-# Une clé d'idempotence rejouée sur une autre demande. Rien n'a été écrit, et le
-# résultat mémorisé n'est surtout pas rendu : il décrirait la demande précédente.
-MESSAGE_CLE_REEMPLOYEE = (
+# Toute faute de l'appelant que la validation de la façade n'a pas pu attraper :
+# une clé d'idempotence rejouée sur une autre demande, un instant sans fuseau, un
+# champ vide venu d'ailleurs que d'ici. Rien n'a été écrit, et dans le cas de la
+# clé le résultat mémorisé n'est surtout pas rendu — il décrirait la demande
+# précédente. La phrase ne nomme aucune cause : le client n'y est pour rien, et
+# le détail part au journal, où le développeur de l'agent le lira.
+MESSAGE_DEMANDE_INEXPLOITABLE = (
     "Je n'ai pas réussi à enregistrer cette demande, pouvez-vous me la répéter ?"
 )
 
@@ -679,18 +690,24 @@ async def _sur_demande_illisible(request: Request, exc: Exception) -> JSONRespon
     )
 
 
-async def _sur_cle_reemployee(request: Request, exc: Exception) -> JSONResponse:
-    """Une clé qui désigne deux demandes : l'appelant a un bug, pas le planning.
+async def _sur_faute_appelant(request: Request, exc: Exception) -> JSONResponse:
+    """L'appelant a mal formé sa demande : indicible, et pourtant pas une panne.
 
-    Indicible et pourtant pas une panne — le seul cas du dépôt. La laisser tomber
-    dans le 500 générique ferait annoncer un backend injoignable alors que rien
-    n'est en panne, et le détail, qui cite la clé et l'opération, n'a rien à faire
-    dans une réponse.
+    Enregistré sur `FauteAppelantError`, la classe d'`erreurs.py` qui porte cette
+    troisième propriété. Il nommait auparavant `CleReutiliseeError`, seule
+    atteignable à travers la façade REST parce que les alias Pydantic filtrent
+    tout le reste — un instant naïf, un champ vide. La façade MCP du lot 5 n'aura
+    pas ces alias : elle ouvrira les onze autres cas d'un coup, et sans classe
+    commune elle aurait dû réénumérer la même liste à la main.
+
+    Les laisser tomber dans le 500 générique ferait annoncer un backend en panne
+    alors que rien ne l'est. Le détail — la clé, l'opération, la valeur refusée —
+    part au journal et non dans la réponse.
     """
-    _journal.warning("Clé d'idempotence réemployée sur %s : %s", request.url.path, exc)
+    _journal.warning("Faute de l'appelant sur %s : %s", request.url.path, exc)
     return JSONResponse(
         status_code=DEMANDE_ILLISIBLE,
-        content=Refus(message=MESSAGE_CLE_REEMPLOYEE).model_dump(),
+        content=Refus(message=MESSAGE_DEMANDE_INEXPLOITABLE).model_dump(),
     )
 
 
@@ -824,7 +841,7 @@ def creer_app(
     app.openapi = partial(_declarer_le_jeton, app.openapi)  # type: ignore[method-assign]
     app.add_exception_handler(DicibleError, _sur_refus_dicible)
     app.add_exception_handler(RequestValidationError, _sur_demande_illisible)
-    app.add_exception_handler(CleReutiliseeError, _sur_cle_reemployee)
+    app.add_exception_handler(FauteAppelantError, _sur_faute_appelant)
     app.add_exception_handler(StarletteHTTPException, _sur_erreur_http)
     app.add_exception_handler(Exception, _sur_panne)
 

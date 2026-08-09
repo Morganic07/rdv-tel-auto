@@ -31,7 +31,7 @@ from sqlalchemy.orm import selectinload
 from taxi.adresses import rechercher_adresse
 from taxi.config import Settings, get_settings
 from taxi.db import transaction_ecriture
-from taxi.erreurs import DicibleError
+from taxi.erreurs import DicibleError, FauteAppelantError
 from taxi.models import (
     Chauffeur,
     Client,
@@ -309,6 +309,9 @@ class Disponibilites:
     motif: str | None = None
 
     def __post_init__(self) -> None:
+        # Une `ValueError` nue, et non une `FauteAppelantError` : personne ne
+        # construit ce type depuis l'extérieur, il est rendu par ce module. Un
+        # couple incohérent est un bug du dépôt, et le 500 est la bonne réponse.
         if self.propositions and self.motif is not None:
             raise ValueError(
                 "des propositions et un motif : le motif n'explique rien ici"
@@ -532,12 +535,12 @@ async def chercher_disponibilite(
     réellement balayée, jamais celle qu'on avait prévu de balayer.
     """
     if heure_souhaitee.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {heure_souhaitee!r} ; "
             "fournir un datetime avec fuseau"
         )
     if instant_reference is not None and instant_reference.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {instant_reference!r} ; "
             "fournir un datetime avec fuseau"
         )
@@ -864,9 +867,9 @@ async def reserver(
     numero = telephone.strip()
     nom = prenom.strip()
     if not numero:
-        raise ValueError("téléphone vide : la course serait irretrouvable")
+        raise FauteAppelantError("téléphone vide : la course serait irretrouvable")
     if not nom:
-        raise ValueError("prénom vide : l'agent n'aurait personne à nommer")
+        raise FauteAppelantError("prénom vide : l'agent n'aurait personne à nommer")
 
     # Nettoyés comme le téléphone et le prénom, et pour la même raison : ils
     # entrent dans l'empreinte. Sans cela, `" Bastille "` et `"Bastille"` feraient
@@ -884,7 +887,7 @@ async def reserver(
     # `_empreinte` puis un appel à OSRM s'exécuter sur un instant naïf avant que
     # quiconque s'en aperçoive.
     if proposition.debut.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {proposition.debut!r} ; "
             "fournir un datetime avec fuseau"
         )
@@ -899,7 +902,7 @@ async def reserver(
     # `astimezone` sur un instant naïf suppose silencieusement l'heure locale de
     # la machine, ce qui décalerait les deux bornes de deux heures en été.
     if instant_reference is not None and instant_reference.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {instant_reference!r} ; "
             "fournir un datetime avec fuseau"
         )
@@ -1223,12 +1226,12 @@ async def deplacer(
     # l'heure locale de la machine — deux heures d'écart en été, sur les deux
     # bornes comme sur le créneau écrit.
     if nouvelle_heure.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {nouvelle_heure!r} ; "
             "fournir un datetime avec fuseau"
         )
     if instant_reference is not None and instant_reference.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {instant_reference!r} ; "
             "fournir un datetime avec fuseau"
         )
@@ -1415,7 +1418,7 @@ async def annuler(
     # Avant tout `astimezone`, qui sur un naïf suppose l'heure locale de la
     # machine : la garde « déjà terminée » porterait deux heures à côté en été.
     if instant_reference is not None and instant_reference.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {instant_reference!r} ; "
             "fournir un datetime avec fuseau"
         )
@@ -1509,13 +1512,13 @@ async def retrouver_courses(
     """
     numero = telephone.strip()
     if not numero:
-        raise ValueError("téléphone vide : il n'y a personne à retrouver")
+        raise FauteAppelantError("téléphone vide : il n'y a personne à retrouver")
 
     # La garde avant la conversion : `astimezone` sur un naïf suppose l'heure
     # locale de la machine sans rien dire, et le filtre porterait deux heures à
     # côté en été.
     if instant_reference is not None and instant_reference.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {instant_reference!r} ; "
             "fournir un datetime avec fuseau"
         )
@@ -1590,6 +1593,10 @@ async def _chauffeur(session: AsyncSession, chauffeur_id: int) -> Chauffeur:
     """
     chauffeur = await session.get(Chauffeur, chauffeur_id)
     if chauffeur is None:
+        # `ValueError` nue, et c'est le sens de la séparation d'avec
+        # `_chauffeur_propose` : l'identifiant vient d'une `Proposition` que ce
+        # module vient de construire, pas d'un appelant. S'il ne désigne
+        # personne, c'est un bug d'ici.
         raise ValueError(f"chauffeur {chauffeur_id} introuvable")
     return chauffeur
 
@@ -1680,7 +1687,7 @@ def _cle_valide(cle_idempotence: str | None) -> str | None:
         return None
     nettoyee = cle_idempotence.strip()
     if not nettoyee:
-        raise ValueError(
+        raise FauteAppelantError(
             "clé d'idempotence vide : elle deviendrait une clé partagée entre "
             "deux demandes sans rapport"
         )
@@ -1754,11 +1761,15 @@ def _creneau_de(course: Course, debut: datetime) -> Creneau:
     )
 
 
-class CleReutiliseeError(ValueError):
+class CleReutiliseeError(FauteAppelantError):
     """La même clé a déjà servi à une autre demande.
 
-    Une `ValueError`, donc jamais lue au client : c'est l'appelant qui a un bug,
-    et le refus doit remonter jusqu'à lui. Rendre malgré tout le résultat
+    Jamais lue au client : c'est l'appelant qui a un bug, et le refus doit
+    remonter jusqu'à lui. `FauteAppelantError` porte ce classement — indicible,
+    mais pas une panne — pour toute la famille ; cette classe n'était le seul
+    membre nommé que parce qu'elle était la seule atteignable.
+
+    Rendre malgré tout le résultat
     mémorisé serait le pire des choix — l'agent confirmerait une réservation à
     quelqu'un qui demandait une annulation, ou la première destination à un
     client qui vient d'en donner une autre.
