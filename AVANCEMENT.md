@@ -68,7 +68,7 @@ avant que le précédent soit entièrement coché.
 - [x] **3.1 Les cinq opérations en REST**
       Chaque opération répond en JSON avec un schéma déclaré ; les erreurs métier
       rendent un message lisible par un humain, pas une trace technique.
-- [ ] **3.2 Authentification par jeton**
+- [x] **3.2 Authentification par jeton**
       Sans `Authorization: Bearer`, toute route rend 401 ; le jeton n'apparaît dans
       aucun journal.
 - [ ] **3.3 Journal des appels d'outils**
@@ -201,6 +201,18 @@ avant que le précédent soit entièrement coché.
       l'appel. Ce qui est éprouvé, en revanche, ce sont les deux encodages qui
       l'entourent — `presente.encode("latin-1")` d'un côté, le jeton configuré de
       l'autre —, chacun par un test qui tombe si on l'enlève.
+      Cinquième garde, venue de la story 3.3 : `_consigner` écrit sa trace par un
+      `session.commit()` ordinaire et **non** par `db.transaction_ecriture`. Les
+      deux rendent exactement la même ligne ; ce qui les sépare est le moment où
+      le verrou d'écriture de SQLite est pris — à l'entrée pour le second, au
+      commit pour le premier. Avec `transaction_ecriture`, `/disponibilites` et
+      `/courses/recherche`, qui ne modifient rien, passeraient par le verrou
+      exclusif à chaque appel, et un `reserver` concurrent pourrait y épuiser son
+      `busy_timeout` — le client s'entendrait alors dire « trop de demandes
+      arrivent en même temps » à cause de la journalisation. Aucun test ne
+      distingue les deux formes : il faudrait mesurer une contention, ce qui
+      rendrait un verdict tributaire de la charge de la machine. Ne pas écrire ce
+      test ; ne pas remettre `transaction_ecriture` ici.
 
 ## Lot 8 — Téléphonie et mise en ligne
 

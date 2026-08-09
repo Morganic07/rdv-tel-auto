@@ -12,19 +12,22 @@ muette.
 """
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Any
 
 import httpx
 import pytest
 import respx
-from sqlalchemy import delete, func, select
+from pydantic import BaseModel
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from taxi import operations
+from taxi import api, operations
 from taxi.api import (
     JETON_PORTEUR,
     MESSAGE_CLE_REEMPLOYEE,
@@ -34,7 +37,7 @@ from taxi.api import (
     creer_app,
 )
 from taxi.config import Settings
-from taxi.models import Chauffeur, Course, StatutCourse
+from taxi.models import Chauffeur, Course, EntreeJournal, StatutCourse
 from taxi.operations import (
     MESSAGE_CHAUFFEUR_INCONNU,
     MESSAGE_COURSE_INTROUVABLE,
@@ -968,23 +971,31 @@ async def test_deux_reservations_simultanees_donnent_une_reussite_et_un_refus(
     fabrique et le même client HTTP, et aucun de ces partages n'est visible à la
     lecture de la route.
 
-    **La barrière n'est pas une commodité, c'est le test**, exactement comme dans
-    `test_deux_reservations_en_parallele_sur_le_meme_creneau`. Mesuré ici : sans
-    elle, `asyncio.gather` sur deux requêtes HTTP laisse la première finir avant
-    que la seconde n'atteigne sa passe d'écriture — le test rejouait alors le cas
-    séquentiel sous un nom qui promettait la concurrence. Elle est posée sur
-    l'ouverture de la deuxième session d'une tâche, et non autour de
-    `transaction_ecriture` : une mutation qui remplacerait cette dernière
-    emporterait la barrière avec elle.
+    **Il n'y a pas de barrière ici, et c'est le fruit d'une mesure.** Une version
+    précédente en posait une sur la deuxième session de chaque tâche et comptait
+    ses passages, en annonçant que les deux écritures se croisaient à l'instant
+    précis du verrou. Trois mutations l'ont démentie : barrière déplacée sur la
+    passe de lecture, sur celle du journal, puis **retirée entièrement** — le test
+    restait vert à chaque fois. Il ne prouvait donc rien de plus que sans elle, et
+    son compteur `franchies` ne tombait que si l'on désactivait l'échafaudage
+    soi-même. Un rendez-vous qui ne discrimine rien vaut moins que pas de
+    rendez-vous : il donne l'apparence de la rigueur.
+
+    Ce qui est mesuré maintenant est ce que ce test peut réellement établir : les
+    bornes d'ouverture et de fermeture des deux passes d'écriture se
+    **chevauchent**, donc la façade traite les deux requêtes de front au lieu de
+    les mettre en file — ce qu'un partage mal fait du client HTTP ou de la
+    fabrique produirait.
 
     **Ce que ce test n'établit pas**, et qu'il ne faut pas lui prêter : aucune
-    garde prise isolément. Mesuré par mutation — retirer `BEGIN IMMEDIATE`, ou la
-    re-vérification sous verrou, ou la traduction de l'`IntegrityError` le laisse
-    vert, parce que chacune rattrape ce que l'autre laisse passer. Il ne tombe
-    que si plus aucune ne tient. C'est `test_operations.py` qui isole chaque
-    garde ; ici on vérifie le contrat observable de la façade — une réussite, un
-    refus **dicible**, une seule course — et le fait que deux requêtes HTTP se
-    croisent réellement à la passe d'écriture.
+    garde prise isolément, ni la collision au point exact du verrou. Mesuré par
+    mutation — retirer `BEGIN IMMEDIATE`, ou la re-vérification sous verrou, ou la
+    traduction de l'`IntegrityError` le laisse vert, parce que chacune rattrape ce
+    que l'autre laisse passer. Il ne tombe que si plus aucune ne tient. C'est
+    `test_deux_reservations_en_parallele_sur_le_meme_creneau`, dans
+    `test_operations.py`, qui isole chaque garde avec la barrière qu'il faut ;
+    ici on vérifie le contrat observable de la façade — une réussite, un refus
+    **dicible**, une seule course, et deux traces.
 
     Un seul chauffeur, pour que le second appel n'ait aucun repli.
     """
@@ -993,43 +1004,59 @@ async def test_deux_reservations_simultanees_donnent_une_reussite_et_un_refus(
         await session.execute(delete(Chauffeur).where(Chauffeur.id != flotte[0]))
         await session.commit()
 
-    barriere = asyncio.Barrier(2)
     rangs: dict[Any, int] = {}
-    franchies = 0
+    # Bornes d'ouverture et de fermeture de chaque session, rangées par rang.
+    # C'est la seule preuve de concurrence que ce test puisse produire, et elle
+    # est mesurée, pas mise en scène.
+    intervalles: dict[int, list[tuple[float, float]]] = {}
 
-    def fabrique_synchronisee() -> Any:
+    def fabrique_suivie() -> Any:
         tache = asyncio.current_task()
         rangs[tache] = rangs.get(tache, 0) + 1
+        rang = rangs[tache]
         session = sessions_independantes()
-        if rangs[tache] < 2:
-            return session
 
         @asynccontextmanager
-        async def au_signal() -> AsyncIterator[AsyncSession]:
-            nonlocal franchies
-            await barriere.wait()
-            franchies += 1
-            async with session as ouverte:
-                yield ouverte
+        async def suivie() -> AsyncIterator[AsyncSession]:
+            entree = monotonic()
+            try:
+                async with session as ouverte:
+                    yield ouverte
+            finally:
+                intervalles.setdefault(rang, []).append((entree, monotonic()))
 
-        return au_signal()
+        return suivie()
 
     async with ouvrir_api(sessions_independantes) as recherche:
         creneau = await chercher_un_creneau(recherche)
 
-    async with ouvrir_api(fabrique_synchronisee) as appelant:
-        premiere, seconde = await asyncio.gather(
-            reserver_le_creneau(appelant, creneau, telephone="+33600000001"),
-            reserver_le_creneau(appelant, creneau, telephone="+33600000002"),
-        )
+    async with ouvrir_api(fabrique_suivie) as appelant:
+        # Le délai fait échouer bruyamment plutôt que suspendre la suite si une
+        # tâche reste bloquée sur le verrou d'écriture.
+        async with asyncio.timeout(15):
+            premiere, seconde = await asyncio.gather(
+                reserver_le_creneau(appelant, creneau, telephone="+33600000001"),
+                reserver_le_creneau(appelant, creneau, telephone="+33600000002"),
+            )
 
-    # Montage : sans cette assertion, une barrière jamais atteinte — deux tâches
-    # asyncio distinctes que `current_task` ne reconnaîtrait pas d'un appel à
-    # l'autre, par exemple — rendrait le test séquentiel en silence, et son nom
-    # promettrait une couverture qui n'existe pas.
-    assert franchies == 2, (
-        f"la barrière n'a été franchie que {franchies} fois : les deux passes "
-        "d'écriture ne se sont pas croisées, le test est séquentiel"
+    # Montage : le rang 2 n'est la passe d'écriture que tant que `reserver` ouvre
+    # exactement trois sessions — vérification, écriture, trace. Une quatrième en
+    # tête, comme la relecture de clé d'idempotence qu'un `cle=` ajouterait,
+    # décalerait tout et ferait porter la mesure sur la mauvaise passe.
+    assert set(rangs.values()) == {3}, (
+        f"séquence de sessions changée : {rangs.values()} au lieu de 3 par tâche ; "
+        "le rang 2 ne désigne plus la passe d'écriture"
+    )
+    # Les deux passes d'écriture sont ouvertes en même temps : la façade traite
+    # les deux requêtes de front, elle ne les met pas en file.
+    ecritures = intervalles.get(2, [])
+    assert len(ecritures) == 2, (
+        f"deux passes d'écriture attendues, {len(ecritures)} vues"
+    )
+    (debut_a, fin_a), (debut_b, fin_b) = ecritures
+    assert debut_b < fin_a and debut_a < fin_b, (
+        f"les deux passes d'écriture ne se chevauchent pas : {ecritures} — "
+        "la façade a sérialisé les deux requêtes"
     )
 
     codes = sorted([premiere.status_code, seconde.status_code])
@@ -1040,6 +1067,18 @@ async def test_deux_reservations_simultanees_donnent_une_reussite_et_un_refus(
     # Un refus à lire au client, pas un « database is locked ».
     assert set(refus.json()) == {"message"}
     assert "locked" not in refus.text
+
+    # Les deux réservations laissent leur trace, celle qui gagne comme celle qui
+    # perd : c'est sous concurrence que le journal sert le plus, et une trace
+    # avalée par le verrou disparaîtrait sans que la réponse ne s'en ressente.
+    # Seules les traces de `reserver` sont comptées — la recherche du créneau, en
+    # amont, a laissé la sienne.
+    issues = [
+        trace.succes
+        for trace in await lire_journal(sessions_independantes)
+        if trace.operation == "reserver"
+    ]
+    assert sorted(issues) == [False, True]
 
 
 # --- L'idempotence traverse la façade ----------------------------------------
@@ -1409,6 +1448,397 @@ def test_declarer_le_jeton_n_ampute_pas_le_reste_du_schema() -> None:
     assert schema["info"]["summary"] == app.summary
     # Sans quoi le test passerait aussi sur un schéma qui a perdu la sécurité.
     assert schema["security"] == [{JETON_PORTEUR: []}]
+
+
+# --- Le journal des appels d'outils ------------------------------------------
+
+
+async def lire_journal(
+    fabrique: async_sessionmaker[AsyncSession],
+) -> list[EntreeJournal]:
+    """Les traces, dans l'ordre où elles ont été écrites."""
+    async with fabrique() as session:
+        lignes = await session.scalars(select(EntreeJournal).order_by(EntreeJournal.id))
+        return list(lignes.all())
+
+
+@respx.mock
+async def test_chaque_operation_laisse_sa_trace(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """Les cinq opérations, dans l'ordre d'une conversation, et cinq traces.
+
+    C'est le critère de la story : rejouer une conversation après coup suppose
+    que **chaque** invocation ait laissé sa ligne, pas seulement celles qui
+    écrivent. Une recherche de disponibilité qui ne rendrait rien est justement
+    ce qu'on veut pouvoir relire quand le client dit « on m'a répondu qu'il n'y
+    avait personne ».
+
+    L'opération est nommée du vocabulaire métier et non du chemin HTTP : c'est
+    ce nom que la façade MCP emploiera pour le même appel.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant)
+        await appelant.post("/courses/recherche", json={"telephone": "+33600000001"})
+        await appelant.post(
+            f"/courses/{posee['course_id']}/deplacement",
+            json={"nouvelle_heure": "2026-06-03T17:00:00"},
+        )
+        await appelant.post(f"/courses/{posee['course_id']}/annulation", json={})
+
+    traces = await lire_journal(sessions_independantes)
+
+    assert [trace.operation for trace in traces] == [
+        "chercher_disponibilite",
+        "reserver",
+        "retrouver_courses",
+        "deplacer",
+        "annuler",
+    ]
+    assert all(trace.succes for trace in traces)
+
+
+@respx.mock
+async def test_une_trace_porte_ses_arguments_sa_reponse_et_sa_duree(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """Les trois champs que la story nomme, sur un appel qui aboutit.
+
+    Le `course_id` du chemin entre dans les arguments : sans lui, la trace d'un
+    déplacement ne dirait pas quelle course a bougé, et le rejeu serait
+    impossible. La colonne `course_id`, elle, ne se remplit qu'au succès — elle
+    porte une clé étrangère, et un identifiant inventé ferait échouer l'écriture
+    de la trace même qui l'intéresse.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant)
+        await appelant.post(
+            f"/courses/{posee['course_id']}/deplacement",
+            json={"nouvelle_heure": "2026-06-03T17:00:00"},
+        )
+
+    trace = (await lire_journal(sessions_independantes))[-1]
+
+    assert trace.operation == "deplacer"
+    arguments = json.loads(trace.arguments)
+    assert arguments["course_id"] == posee["course_id"]
+    assert arguments["nouvelle_heure"] == "2026-06-03T17:00:00"
+    assert trace.reponse is not None
+    assert json.loads(trace.reponse)["debut"] == heure_locale(17)
+    assert trace.duree_ms is not None and trace.duree_ms >= 0
+    assert trace.course_id == posee["course_id"]
+    assert trace.horodatage.tzinfo is not None
+
+
+async def test_la_duree_tracee_est_une_duree_en_millisecondes(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """La durée est l'un des trois champs que la story nomme, et le seul non pincé.
+
+    `assert duree_ms >= 0` se contentait de n'importe quelle formule positive :
+    une constante, un compte en secondes, une lecture d'horloge absolue. Mesuré —
+    remplacer le calcul par `duree_ms = 0` laissait la suite entière verte.
+
+    L'horloge du module est remplacée par deux instants connus : c'est la seule
+    façon d'asserter une valeur exacte plutôt qu'un encadrement, et de faire
+    porter le test sur une seule variable.
+    """
+    instants = iter([0.0, 0.25])
+    monkeypatch.setattr(api, "monotonic", lambda: next(instants))
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/courses/recherche", json={"telephone": "+33600000001"}
+        )
+
+    assert reponse.status_code == 200, reponse.text
+    trace = (await lire_journal(sessions_independantes))[0]
+    assert trace.duree_ms == 250
+
+
+@pytest.mark.parametrize(
+    ("champ", "longueur", "code"),
+    [
+        # `Client.telephone` est un `String(20)` unique et indexé.
+        ("telephone", 20, 200),
+        ("telephone", 21, 422),
+    ],
+)
+async def test_les_bornes_de_longueur_sont_celles_des_colonnes(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    champ: str,
+    longueur: int,
+    code: int,
+) -> None:
+    """SQLite ne fait rien respecter d'un `String(20)`, la validation si.
+
+    Sans cette borne, un téléphone de mille caractères s'écrirait tel quel dans
+    une colonne déclarée à vingt, et la ligne deviendrait irretrouvable pour tous
+    les appels suivants — qui chercheront le numéro réel. Mesuré : supprimer les
+    cinq `Field(max_length=…)` laissait les 458 tests verts.
+
+    Le test porte sur la **frontière** et non sur la démesure : un corps de mille
+    caractères survivrait à une mutation qui remplacerait 20 par 500.
+    """
+    valeur = "+" + "3" * (longueur - 1)
+    assert len(valeur) == longueur
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post("/courses/recherche", json={champ: valeur})
+
+    assert reponse.status_code == code, reponse.text
+
+
+@respx.mock
+async def test_un_refus_laisse_une_trace_qui_nomme_sa_cause(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Ce sont les appels qui échouent qu'on relit le plus.
+
+    La trace doit survivre au refus : l'opération annule sa transaction, et une
+    trace écrite dedans disparaîtrait avec — le journal ne garderait alors que
+    les appels réussis, c'est-à-dire l'inverse de ce qu'on vient y chercher.
+
+    Elle nomme la classe autant que le message : « CourseIntrouvableError » dit
+    d'où vient le refus là où sa phrase ne dit que ce que le client a entendu.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post("/courses/4242/annulation", json={})
+
+    assert reponse.status_code == 409
+    traces = await lire_journal(sessions_independantes)
+
+    assert len(traces) == 1
+    assert traces[0].operation == "annuler"
+    assert traces[0].succes is False
+    assert traces[0].reponse is not None
+    assert "CourseIntrouvableError" in traces[0].reponse
+    assert MESSAGE_COURSE_INTROUVABLE in traces[0].reponse
+    # La course demandée n'existe pas : la colonne reste vide, l'identifiant
+    # n'est lisible que dans les arguments.
+    assert traces[0].course_id is None
+    assert json.loads(traces[0].arguments)["course_id"] == 4242
+
+
+async def test_une_panne_indicible_laisse_aussi_sa_trace(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """« Chaque invocation », y compris celles qui partent en 500.
+
+    Une panne est justement l'appel qu'on vient relire : le client s'est entendu
+    dire qu'on ne pouvait pas le servir, et la réponse ne dit rien de la cause —
+    par construction. Sans la trace, il ne resterait que la pile dans le journal
+    applicatif, sans les arguments qui l'ont provoquée.
+
+    `raise_app_exceptions=False` parce que Starlette relaie l'exception après
+    avoir appelé le gestionnaire : c'est la trace qui nous intéresse, pas la
+    remontée.
+    """
+
+    async def tomber(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("colonne inconnue : statut_v2")
+
+    monkeypatch.setattr(operations, "annuler", tomber)
+
+    async with ouvrir_api(
+        sessions_independantes, remonter_les_pannes=False
+    ) as appelant:
+        reponse = await appelant.post("/courses/7/annulation", json={})
+
+    assert reponse.status_code == 500
+    traces = await lire_journal(sessions_independantes)
+
+    assert len(traces) == 1
+    assert traces[0].operation == "annuler"
+    assert traces[0].succes is False
+    assert traces[0].reponse == "RuntimeError: colonne inconnue : statut_v2"
+    assert json.loads(traces[0].arguments)["course_id"] == 7
+
+
+async def test_une_demande_illisible_ne_laisse_pas_de_trace(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le journal trace des invocations, et une demande refusée n'en est pas une.
+
+    La validation rejette le corps avant que la route ne s'exécute : aucune
+    opération n'a été appelée, il n'y a donc ni arguments valides à consigner,
+    ni durée à mesurer. Le refus se voit dans le journal applicatif, où
+    `_sur_demande_illisible` l'écrit.
+    """
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post("/courses/recherche", json={"telephone": "  "})
+
+    assert reponse.status_code == 422
+    assert await lire_journal(sessions_independantes) == []
+
+
+async def test_un_appel_refuse_faute_de_jeton_ne_laisse_pas_de_trace(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le journal trace des appels d'outils, pas des tentatives d'intrusion.
+
+    La garde d'authentification s'exécute avant le routage : aucune opération
+    n'a été invoquée, il n'y a donc rien à rejouer. Le refus se voit dans le
+    journal applicatif, où la story 3.2 l'a mis — pas dans une table que l'on
+    relit pour reconstituer une conversation, et qu'un balayage d'URL
+    remplirait sans rien apprendre à personne.
+    """
+    async with ouvrir_api(sessions_independantes, porteur={}) as anonyme:
+        reponse = await anonyme.post("/courses/recherche", json={"telephone": "+33"})
+
+    assert reponse.status_code == 401
+    assert await lire_journal(sessions_independantes) == []
+
+
+@respx.mock
+async def test_une_trace_impossible_a_ecrire_ne_prive_pas_le_client_de_sa_reponse(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Une panne de journal reste une panne de journal.
+
+    Retirer au client la réponse qu'il a obtenue parce que la table a disparu
+    ferait d'un incident d'exploitation une panne de service. L'échec part au
+    journal applicatif — il ne disparaît pas en silence, ce que les conventions
+    du projet interdisent.
+
+    La table est réellement supprimée plutôt que `_consigner` remplacé : c'est
+    l'écriture qui doit échouer, et `_consigner` porte justement le `try` qu'on
+    veut éprouver. Le remplacer aurait testé son absence.
+    """
+    async with sessions_independantes() as session:
+        await session.execute(text("DROP TABLE journal"))
+        await session.commit()
+
+    with caplog.at_level(logging.ERROR, logger="taxi.api"):
+        async with ouvrir_api(sessions_independantes) as appelant:
+            reponse = await appelant.post(
+                "/courses/recherche", json={"telephone": "+33600000001"}
+            )
+
+    assert reponse.status_code == 200, reponse.text
+    assert reponse.json() == {"courses": []}
+    assert "Trace de retrouver_courses non écrite" in caplog.text
+
+
+async def test_un_appel_annule_ne_tente_pas_d_ecrire_de_trace(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Le client raccroche : la trace ne s'écrit pas, mais le silence est nommé.
+
+    Sous anyio, une annulation est re-livrée à chaque point d'attente tant que
+    le scope n'est pas quitté : tenter l'écriture relèverait `CancelledError` au
+    premier `await`, et celle-ci traverserait le `except Exception` de
+    `_consigner`, qui ne voit pas les `BaseException`. Ni trace, ni ligne
+    d'échec — exactement le silence que sa docstring promet de ne jamais
+    produire.
+
+    Le gestionnaire est appelé directement : reproduire un raccroché à travers
+    le transport ASGI dépendrait d'un ordonnancement qu'aucun test ne maîtrise,
+    et prouverait moins que ce bloc-ci.
+    """
+    with (
+        caplog.at_level(logging.WARNING, logger="taxi.api"),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        async with api._tracer(sessions_independantes, "reserver", {}):
+            raise asyncio.CancelledError
+
+    assert await lire_journal(sessions_independantes) == []
+    assert "Appel de reserver annulé" in caplog.text
+
+
+async def test_une_reponse_illisible_par_pydantic_ne_fait_pas_tomber_l_appel(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """La sérialisation de la trace est dans le `try`, pas devant.
+
+    Hors de lui, un modèle que pydantic ne saurait pas rendre ferait tomber un
+    appel **qui a réussi** : l'opération est finie, la réponse est construite, et
+    c'est la journalisation qui la retirerait au client. La promesse de
+    `_consigner` — n'empêcher jamais la réponse de partir — ne tient que si tout
+    ce qui peut lever se trouve derrière la garde.
+    """
+
+    class Recalcitrante(BaseModel):
+        model_config = {"arbitrary_types_allowed": True}
+        objet: object = object()
+
+    with caplog.at_level(logging.ERROR, logger="taxi.api"):
+        async with api._tracer(sessions_independantes, "reserver", {}) as trace:
+            trace.reponse = Recalcitrante()
+
+    assert await lire_journal(sessions_independantes) == []
+    assert "Trace de reserver non écrite" in caplog.text
+
+
+async def test_une_annulation_pendant_l_ecriture_de_la_trace_laisse_une_ligne(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """L'autre fenêtre, plus étroite d'un `await`, et tout aussi muette.
+
+    Les deux appels à `_consigner` sont hors du `try` de `_tracer` : une
+    annulation qui tombe pendant l'insertion — le client raccroche à l'instant
+    où la réponse part — ne rencontre aucune garde. Elle traverse le
+    `except Exception` de `_consigner`, qui ne voit pas les `BaseException`, et
+    repart sans laisser ni ligne en base, ni ligne au journal applicatif.
+
+    La fabrique lève à l'ouverture de session, ce qui place l'annulation au
+    premier point d'attente de l'écriture — là où anyio la re-livrerait.
+    """
+
+    def fabrique_annulee() -> AsyncSession:
+        raise asyncio.CancelledError
+
+    with (
+        caplog.at_level(logging.WARNING, logger="taxi.api"),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        async with api._tracer(fabrique_annulee, "annuler", {}):  # type: ignore[arg-type]
+            pass
+
+    assert await lire_journal(sessions_independantes) == []
+    assert "Trace de annuler abandonnée : appel annulé" in caplog.text
+
+
+async def test_une_annulation_qui_efface_un_echec_le_laisse_au_journal(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """L'annulation **remplace** l'exception qu'on était en train de tracer.
+
+    Sur le chemin d'échec, `_tracer` attrape l'erreur métier puis appelle
+    `_consigner` ; si le client raccroche à cet instant, la `CancelledError`
+    repart à la place de l'erreur d'origine — qui n'atteint alors ni la table, ni
+    les gestionnaires de la façade. Sans `exc_info`, le seul témoin de l'appel
+    serait une ligne disant qu'on a raccroché, et un défaut du backend
+    concomitant d'un raccroché disparaîtrait sans laisser de trace.
+    """
+
+    def fabrique_annulee() -> AsyncSession:
+        raise asyncio.CancelledError
+
+    with (
+        caplog.at_level(logging.WARNING, logger="taxi.api"),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        async with api._tracer(fabrique_annulee, "reserver", {}):  # type: ignore[arg-type]
+            raise RuntimeError("index ux_course_chauffeur_debut_prevue corrompu")
+
+    assert "Trace de reserver abandonnée" in caplog.text
+    # L'échec d'origine survit à l'annulation qui l'a effacé.
+    assert "ux_course_chauffeur_debut_prevue corrompu" in caplog.text
 
 
 # --- Le montage lui-même -----------------------------------------------------
