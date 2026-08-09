@@ -814,6 +814,108 @@ async def test_reserver_pose_la_course(
 
 
 @respx.mock
+@pytest.mark.parametrize(
+    ("doutee", "temoin"), [("départ", "destination"), ("destination", "départ")]
+)
+async def test_une_adresse_douteuse_laisse_un_avertissement_nommant_la_course(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+    doutee: str,
+    temoin: str,
+) -> None:
+    """`douteuse` était calculé par `adresses.py` et lu par personne.
+
+    `reserver` se dit « frontière qui ne fait pas confiance » et posait la course
+    sans un mot : la BAN qui rend le centre de la commune pour une voie inconnue
+    faisait écrire « Paris » là où le client avait dit « 12 rue du Faubourg
+    Saint-Antoine », et rien ne permettait de le retrouver après coup.
+    `adresses.py` journalise bien le doute, mais en `info` et sans identifiant de
+    course — les deux moitiés du fait ne se rejoignaient nulle part.
+
+    Le score reste à 0,98 : une seule variable, `douteuse`. C'est aussi le cas
+    réel le plus gênant, celui que la granularité déclenche — la BAN rend
+    `type: municipality` avec un score excellent, et le score seul ne trahit rien.
+
+    Un avertissement, pas un refus : la story 7.6 a mesuré `douteuse=False` sur
+    une adresse fausse et 0,45 sur une adresse juste. La branche de rattrapage
+    appartient à l'agent, story 4.3.
+
+    Paramétré sur les deux rôles, et pas seulement le départ : la boucle qui
+    journalise a deux entrées, et un test qui n'en éprouve qu'une laisse retirer
+    l'autre sans rien casser. Le rôle sain sert de témoin dans chaque cas.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    depart, destination = FAUBOURG, REPUBLIQUE_ADRESSE
+    if doutee == "départ":
+        depart = replace(depart, douteuse=True)
+    else:
+        destination = replace(destination, douteuse=True)
+    attendue = depart if doutee == "départ" else destination
+
+    with caplog.at_level("WARNING", logger="taxi.operations"):
+        reservation = await reserver(
+            sessions_independantes,
+            "+33600000009",
+            "Léa",
+            depart,
+            destination,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert f"Course {reservation.course_id}" in caplog.text
+    assert f"({doutee})" in caplog.text
+    assert attendue.libelle in caplog.text
+    assert f"score {attendue.score:.2f}" in caplog.text
+    # L'autre rôle est sain : une ligne, pas deux. Sans cette assertion, un
+    # avertissement posé sans condition passerait aussi bien.
+    assert f"({temoin})" not in caplog.text
+
+
+@respx.mock
+async def test_un_rejeu_ne_resignale_pas_l_adresse_douteuse(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """La ligne dit « posée » : elle ne vaut que pour une course réellement posée.
+
+    Le rejeu sort de `reserver` par le `return connu` du contrôle d'idempotence,
+    bien avant la boucle qui journalise — il ne repose aucune course, il n'a donc
+    rien à signaler. Sans ce test, remonter la boucle au-dessus de ce retour ferait
+    écrire « Course 7 posée » à chaque rappel du client, sur une course posée une
+    seule fois, et personne ne le verrait : la suite entière resterait verte.
+
+    Une seule ligne attendue pour deux appels — c'est le décompte qui discrimine,
+    pas la présence.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    douteux = replace(FAUBOURG, douteuse=True)
+
+    async def poser() -> None:
+        await reserver(
+            sessions_independantes,
+            "+33600000009",
+            "Léa",
+            douteux,
+            REPUBLIQUE_ADRESSE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+            cle_idempotence="appel-42",
+        )
+
+    with caplog.at_level("WARNING", logger="taxi.operations"):
+        await poser()
+        await poser()
+
+    assert caplog.text.count("adresse douteuse") == 1, caplog.text
+    assert await compter(sessions_independantes, Course) == 1
+
+
+@respx.mock
 async def test_deux_reservations_en_parallele_sur_le_meme_creneau(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:

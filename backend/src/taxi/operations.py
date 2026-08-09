@@ -1061,6 +1061,35 @@ async def reserver(
             erreur.orig,
         )
         raise TropDeDemandesError(MESSAGE_TROP_DE_DEMANDES) from erreur
+
+    # Après la transaction, et pas au moment de l'écriture : entre le `flush` et
+    # le commit il reste `_memoriser`, qui peut échouer et tout annuler. La ligne
+    # dirait alors « Course 7 posée » d'une course qui n'existe pas. Ici la
+    # transaction a tenu, et `reservation.course_id` est un entier déjà détaché —
+    # aucun accès ORM hors transaction, qui rechargerait sur une session fermée.
+    #
+    # `adresses.py` journalise déjà le doute, mais en `info` et sans rien qui le
+    # rattache à une course : personne ne peut relier après coup « la BAN a rendu
+    # le centre de la commune » à « le taxi n'a trouvé personne ». C'est la seule
+    # ligne du dépôt qui les nomme ensemble.
+    #
+    # Un avertissement, pas un refus : `douteuse` n'est pas un oracle. La story
+    # 7.6 a mesuré « gare de lyon paris » à `douteuse=False` sur une adresse
+    # fausse, et « gare du nord » à 0,45 sur une adresse juste. Refuser ici
+    # écarterait des demandes correctes mal dictées, sans que l'agent ait de quoi
+    # rattraper — la branche est au lot 4, story 4.3.
+    #
+    # Le rejeu d'idempotence sort plus haut par `return connu` : il ne repose
+    # aucune course, il n'a donc rien à signaler.
+    for role, adresse in (("départ", depart), ("destination", destination)):
+        if adresse.douteuse:
+            _journal.warning(
+                "Course %s posée sur une adresse douteuse (%s) : %r, score %.2f",
+                reservation.course_id,
+                role,
+                adresse.libelle,
+                adresse.score,
+            )
     return reservation
 
 

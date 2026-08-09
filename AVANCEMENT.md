@@ -79,6 +79,20 @@ avant que le précédent soit entièrement coché.
 
 `agent/workflow.json`, `agent/prompts/`, `deploy/docker-compose.yml`
 
+- [ ] **4.0 Propriété d'une course** *(à faire avant 4.4 et 4.6)*
+      `deplacer` et `annuler` refusent une course qui n'appartient pas au numéro
+      présenté, et le refus est indiscernable de « course introuvable » — sans quoi
+      il dit à l'appelant que la course existe. Le numéro entre dans les deux
+      empreintes d'idempotence : sans lui, un rejeu sous la même clé avec un autre
+      numéro rendrait le résultat mémorisé d'autrui.
+      Numérotée 4.0 et non intercalée : renuméroter 4.4 à 4.7 casserait les renvois
+      de 5.2 et 7.5 aux « quatre situations ». Elle vient d'une décision datée du
+      lot 3, dont le motif est dans la dette du lot 4.
+      **Seule story du lot à sortir du périmètre déclaré ci-dessus** : elle touche
+      `backend/src/taxi/{operations,api}.py`, pas `agent/`. C'est assumé — la règle
+      des fichiers disjoints sert à ce qu'un lot se vérifie en clôture sans rouvrir
+      le précédent, et celle-ci est justement un report du lot 3, rattaché au lot
+      qui la rend nécessaire.
 - [ ] **4.1 Dograh en local**
       `docker compose up` démarre la pile ; un agent décroche en français dans le
       panneau de test et tient une conversation d'accueil.
@@ -90,6 +104,13 @@ avant que le précédent soit entièrement coché.
       validée par la BAN et relue à voix haute pour confirmation ; sous le score
       minimum, l'agent demande le code postal plutôt que de faire répéter à
       l'identique.
+      **L'agent ne poste jamais `/courses` sur une adresse rendue `douteuse: true`
+      sans être repassé par `/disponibilites`.** C'est la garde que le lot 3 lui a
+      confiée : `reserver` journalise le doute mais ne refuse pas, parce que
+      `douteuse` n'est pas un oracle et qu'un refus dans `operations` écarterait des
+      demandes correctes mal dictées. Rien dans le protocole n'oblige à passer par
+      `/disponibilites` — cette garde n'existe que dans le prompt, et c'est ici
+      qu'elle s'écrit.
 - [ ] **4.4 Branche « changement d'horaire »** *(situation 2)*
       L'agent retrouve la réservation par le numéro, la fait désigner si le client en
       a plusieurs, et la déplace.
@@ -265,16 +286,9 @@ Rattachés au lot qui les rend atteignables, à lire au moment d'y entrer.
   opération à l'autre (bug de l'appelant) et arguments changés (client qui se
   ravise en cours d'appel, comportement métier ordinaire). Le second n'a
   aujourd'hui aucune phrase dicible.
-- **Aucune opération ne lie l'appelant au client.** `annuler` et `deplacer`
-  prennent un `course_id` nu, `retrouver_courses` un téléphone simplement affirmé,
-  et `_course` charge la ligne par clé primaire sans prédicat sur `client_id`.
-  Quatorze des trente candidats du scan de sécurité disaient cela ; tous ont été
-  rejetés faute de source contrôlable par un attaquant — la forme est réelle, le
-  chemin d'attaque n'ouvre qu'avec `api.py`. **La story 3.2 ne le couvre pas** :
-  un jeton de service authentifie l'agent, pas le client, et les identifiants de
-  course sont des entiers séquentiels — celui qui détient le jeton énumère les
-  courses des autres. Le lot 3 doit trancher sur quoi repose la propriété d'une
-  course : le téléphone de l'appelant vérifié par la téléphonie, ou rien.
+
+*(La propriété d'une course était rattachée ici. Le lot 3 a tranché — voir la
+story 4.0 et l'entrée du lot 4 ci-dessous.)*
 
 **Lot 4 — Agent vocal**
 
@@ -282,10 +296,39 @@ Rattachés au lot qui les rend atteignables, à lire au moment d'y entrer.
   déplacement rejoué rend `ancien_debut == debut`, et l'agent lit « votre course
   de 15 heures est décalée à 15 heures » — le seul résultat du module qu'il ne
   peut pas énoncer.
-- `Adresse.douteuse` est calculé par `adresses.py` et lu par personne. Le
+- **Propriété d'une course — tranché le 9 août 2026 : rien au lot 3, la garde est
+  la story 4.0.** `annuler` et `deplacer` prennent un `course_id` nu,
+  `retrouver_courses` un téléphone simplement affirmé, et `_course` charge la ligne
+  par clé primaire sans prédicat sur `client_id`. La story 3.2 ne le couvre pas : un jeton de service authentifie
+  l'agent, pas le client, et les identifiants de course sont des entiers
+  séquentiels — celui qui détient le jeton énumère les courses des autres.
+  *Motif du report au lot 4* : la variante « téléphone **vérifié** par la
+  téléphonie » est inapplicable ici — le dépôt promet un numéro *transmis* (8.2),
+  jamais vérifié, et la 4.2 en navigateur produit un numéro affirmé. Reste
+  « téléphone affirmé », qui touche environ 62 fonctions de test — compté sur les
+  sites d'appel, pas mesuré en le faisant — pour une garde qu'aucune
+  source hostile n'atteint **tant que le lot 3 est le dernier livré** : rien n'est
+  déployé, `agent/` n'existe pas, et le jeton ne sort pas de la machine. Ce n'est
+  pas un renoncement pour la v1, qui court jusqu'à la 8.3 : c'est un déplacement
+  vers le lot où la garde devient nécessaire.
+  *Ce qui périme ce motif*, et il faut le surveiller : la story **5.1** — « un
+  client MCP **quelconque** découvre le catalogue et appelle une opération ». À cet
+  instant l'agent n'est plus le seul appelant. Et dès **4.4**, la source contrôlable
+  n'est plus HTTP mais le micro : un appelant qui dicte un numéro qui n'est pas le
+  sien n'a besoin d'aucun jeton, l'agent le porte pour lui.
+  La story **4.0** porte la case ; cette entrée n'en a pas, comme toutes les dettes.
+- `Adresse.douteuse` **était** calculé par `adresses.py` et lu par personne. Le
   consommateur prévu est l'agent, qui appelle la BAN avant de chercher un créneau.
-  Mais `reserver`, qui se dit « frontière qui ne fait pas confiance », accepte une
-  adresse douteuse sans un mot ni une ligne de journal.
+  **Tranché le 9 août 2026 : `reserver` journalise, la garde métier est dans
+  l'agent.** Un avertissement nommant la course et l'adresse est écrit une fois la
+  course commitée — pas au moment de l'écriture, sinon un échec de `_memoriser`
+  annulerait la transaction et la ligne dirait « posée » d'une course inexistante.
+  `douteuse` n'est pas un oracle, la story 7.6 l'a mesuré à `False` sur une adresse
+  fausse et à 0,45 sur une adresse juste, donc refuser dans `operations` écarterait
+  des demandes correctes mal dictées sans branche de rattrapage. La garde métier est
+  le critère ajouté à la story **4.3**.
+  *Ce qui périme ce motif* : la story **5.1**, pour la même raison — le prompt de
+  l'agent cesse d'être le seul garde-fou dès qu'un autre appelant existe.
 
 **Lot 6 — Pont Google**
 
