@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 import respx
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -1372,6 +1372,107 @@ async def test_une_proposition_dont_le_nom_contredit_l_identifiant_est_refusee(
         )
 
     assert await compter(sessions_independantes, Course) == 0
+
+
+@respx.mock
+async def test_un_nom_de_chauffeur_borde_d_espaces_reste_reservable(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La comparaison de noms portait sur des octets bruts, d'un seul côté nettoyés.
+
+    Le `strip` qui la rendait praticable vivait dans un alias Pydantic d'`api.py`,
+    donc dans la couche HTTP. Deux conséquences, et la seconde était atteignable
+    dès qu'un nom entrait en base autrement que par `amorcage.py` : la façade MCP
+    du lot 5 qui oublierait ce `strip` ferait entendre « cette proposition ne
+    correspond pas au planning » sur des appels corrects, et un chauffeur
+    enregistré `" Karim "` était purement irréservable — `unique=True` ne
+    rapproche pas les deux graphies, elles coexistent.
+
+    Le nom est écrit ici **en contournant l'ORM**, par un `INSERT` textuel : le
+    `@validates` de `Chauffeur` nettoie à l'écriture, et passer par lui rendrait
+    le montage impossible. C'est la situation réelle — un import d'exploitant, une
+    reprise de données — et c'est le seul chemin par lequel elle se reproduit.
+    """
+    osrm(600.0)
+    async with sessions_independantes() as session:
+        await session.execute(
+            text("INSERT INTO chauffeur (nom, actif) VALUES (' Karim ', 1)")
+        )
+        await session.commit()
+        karim = await session.scalar(select(Chauffeur.id))
+        brut = await session.scalar(select(Chauffeur.nom))
+    assert karim is not None
+    assert brut == " Karim ", "le montage doit poser un nom réellement bordé"
+
+    reservation = await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        # Ce que l'agent recopie : le nom tel que la façade le lui a nettoyé.
+        proposition_a(a(14), karim, "Karim"),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    assert reservation.chauffeur_id == karim
+    assert await compter(sessions_independantes, Course) == 1
+    # Le nom rendu est celui de la base, bordures comprises : `reserver` relit
+    # `chauffeur.nom` pour son résultat et ne le nettoie pas. Figé ici plutôt que
+    # laissé flottant — c'est ce que l'agent relirait au client, et le corriger
+    # serait une décision, pas un détail.
+    assert reservation.chauffeur_nom == " Karim "
+
+
+@respx.mock
+async def test_un_nom_recopie_avec_des_espaces_reste_accepte(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le pendant du test précédent, côté appelant, et il compte autant.
+
+    Les deux `.strip()` de `_chauffeur_propose` sont indépendants : le test
+    ci-dessus salit la base et ne tue que celui qui porte sur `chauffeur.nom`.
+    Mesuré — retirer le seul `proposition.chauffeur_nom.strip()` laissait les 480
+    tests verts. Une mutation qui retire les deux d'un coup ne le voit pas : elle
+    tombe pour la mauvaise raison et masque le mutant survivant.
+
+    Le chemin est réel dès le lot 5 : la façade REST nettoie `chauffeur_nom` par
+    son alias Pydantic, donc aucun appel HTTP ne peut l'atteindre, mais une façade
+    MCP qui n'a pas cet alias transmet la valeur telle qu'elle vient de l'agent.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    reservation = await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Léa",
+        FAUBOURG,
+        REPUBLIQUE_ADRESSE,
+        proposition_a(a(14), karim, " Karim "),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    assert reservation.chauffeur_nom == "Karim"
+    assert await compter(sessions_independantes, Course) == 1
+
+
+async def test_un_chauffeur_ecrit_par_l_orm_a_son_nom_nettoye(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La comparaison répare l'existant ; ce `@validates` ferme la porte d'entrée.
+
+    Sans lui, `" Karim "` et `"Karim"` sont deux lignes distinctes malgré
+    `unique=True` — et le dépôt n'a aucune migration pour rattraper la première.
+    """
+    async with sessions_independantes() as session:
+        session.add(Chauffeur(nom="  Karim  "))
+        await session.commit()
+
+    async with sessions_independantes() as session:
+        assert await session.scalar(select(Chauffeur.nom)) == "Karim"
 
 
 def test_la_fin_d_une_reservation_est_son_debut_plus_sa_duree() -> None:

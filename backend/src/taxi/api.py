@@ -67,7 +67,14 @@ from taxi.adresses import Adresse, rechercher_adresse
 from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
 from taxi.erreurs import DicibleError
-from taxi.models import EntreeJournal
+from taxi.models import (
+    LONGUEUR_CLE_IDEMPOTENCE,
+    LONGUEUR_LIBELLE,
+    LONGUEUR_NOM_CHAUFFEUR,
+    LONGUEUR_PRENOM,
+    LONGUEUR_TELEPHONE,
+    EntreeJournal,
+)
 from taxi.operations import (
     Annulation,
     CleReutiliseeError,
@@ -161,14 +168,23 @@ def _nettoyer(valeur: str) -> str:
     return nettoyee
 
 
-# Les bornes hautes reprennent celles des colonnes. SQLite ne fait rien respecter
-# d'un `String(20)` : sans elles, un téléphone de mille caractères s'écrirait tel
-# quel et rendrait la ligne irretrouvable pour tous les autres appels.
-Telephone = Annotated[str, Field(max_length=20), AfterValidator(_nettoyer)]
-Prenom = Annotated[str, Field(max_length=80), AfterValidator(_nettoyer)]
-Libelle = Annotated[str, Field(max_length=300), AfterValidator(_nettoyer)]
-NomChauffeur = Annotated[str, Field(max_length=80), AfterValidator(_nettoyer)]
-CleIdempotence = Annotated[str, Field(max_length=80), AfterValidator(_nettoyer)]
+# Les bornes hautes sont celles des colonnes, importées et non recopiées. SQLite
+# ne fait rien respecter d'un `String(20)` : sans elles, un téléphone de mille
+# caractères s'écrirait tel quel et rendrait la ligne irretrouvable pour tous les
+# autres appels. Les recopier en donnait une seconde définition, muette le jour
+# où une colonne s'élargirait — la façade aurait continué de refuser en 422, et
+# rien n'aurait désigné `api.py`.
+Telephone = Annotated[
+    str, Field(max_length=LONGUEUR_TELEPHONE), AfterValidator(_nettoyer)
+]
+Prenom = Annotated[str, Field(max_length=LONGUEUR_PRENOM), AfterValidator(_nettoyer)]
+Libelle = Annotated[str, Field(max_length=LONGUEUR_LIBELLE), AfterValidator(_nettoyer)]
+NomChauffeur = Annotated[
+    str, Field(max_length=LONGUEUR_NOM_CHAUFFEUR), AfterValidator(_nettoyer)
+]
+CleIdempotence = Annotated[
+    str, Field(max_length=LONGUEUR_CLE_IDEMPOTENCE), AfterValidator(_nettoyer)
+]
 
 
 class Refus(BaseModel):

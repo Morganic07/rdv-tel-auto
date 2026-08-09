@@ -1557,7 +1557,19 @@ async def _chauffeur_propose(
     chauffeur = await session.get(Chauffeur, proposition.chauffeur_id)
     if chauffeur is None:
         raise PropositionInvalideError(MESSAGE_CHAUFFEUR_INCONNU)
-    if chauffeur.nom != proposition.chauffeur_nom:
+    # Les deux côtés normalisés, et pas seulement celui de l'appelant. La façade
+    # REST nettoie déjà `chauffeur_nom` par son alias Pydantic, mais c'est un
+    # `strip` posé dans la couche HTTP dont dépend une comparaison du domaine :
+    # une seconde façade qui l'oublie ferait entendre « cette proposition ne
+    # correspond pas au planning » sur des appels corrects. Et un chauffeur
+    # enregistré `" Karim "` était irréservable — la recherche rendait le nom
+    # brut, l'agent le recopiait, la façade le nettoyait, l'égalité échouait, et
+    # le client s'entendait refuser sur une donnée saine.
+    #
+    # `reserver` normalise déjà de la même façon ce qui vient de l'appelant —
+    # `telephone`, `prenom`, `cle_idempotence`. `chauffeur_nom` était le seul
+    # champ que le domaine avait oublié.
+    if chauffeur.nom.strip() != proposition.chauffeur_nom.strip():
         raise PropositionInvalideError(MESSAGE_PROPOSITION_INCOHERENTE)
     return chauffeur
 

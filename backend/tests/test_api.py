@@ -1748,11 +1748,26 @@ def test_chaque_alias_nettoie_ses_bords_et_refuse_le_vide(alias: Any) -> None:
     """`_nettoyer` n'était tué que sur `Telephone` et `CleIdempotence`.
 
     Le retirer de `Prenom`, `Libelle` ou `NomChauffeur` ne faisait rien tomber.
-    Or les deux moitiés comptent : sans le `strip`, `" Karim "` et `"Karim"`
-    deviennent deux chauffeurs pour `_chauffeur_propose`, qui tranche par égalité
-    stricte ; sans le refus du vide, `" "` descend jusqu'aux opérations, qui
-    lèvent une `ValueError` — indicible, donc 500 sur une demande simplement mal
-    remplie.
+    Ce test impose aux cinq alias le même comportement de frontière ; ce que
+    chacun protège en aval, en revanche, diffère, et il faut le dire pour ne pas
+    laisser croire à une garde uniforme.
+
+    **Le refus du vide.** Sur `Telephone`, `Prenom` et `CleIdempotence`, `" "`
+    descendrait jusqu'aux opérations, qui lèvent une `ValueError`
+    (`operations.py:848-851`, `_cle_valide`) — indicible, donc 500 sur une demande
+    simplement mal remplie. Sur `Libelle` et `NomChauffeur`, non : le domaine les
+    rattrape en refus dicibles, `DemandeAdresseInvalideError` et
+    `PropositionInvalideError`, tous deux rendus en 409 avec une phrase correcte.
+    Trois alias sur cinq, donc, et c'est déjà le constat I11 — le vide est refusé
+    à deux endroits avec deux classements.
+
+    **Le `strip`.** Sa portée a rétréci à la revue E1 : `_chauffeur_propose`
+    normalise désormais les deux côtés de sa comparaison, donc le retirer de
+    `NomChauffeur` ne rouvre plus le chauffeur irréservable. Il reste décisif sur
+    `CleIdempotence`, où `"appel-42 "` et `"appel-42"` doivent désigner le même
+    rejeu, et sur `Telephone`, qui est la clé de recherche d'un client. Sur
+    `Prenom`, `Libelle` et `NomChauffeur`, il ne tient plus qu'une frontière
+    uniforme — ce qui vaut d'être imposé, mais ne protège aucun défaut nommé.
 
     La valeur reste courte : la borne haute juge la chaîne **avant** nettoyage,
     et l'éprouver ici mêlerait les deux gardes.

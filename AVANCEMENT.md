@@ -234,6 +234,27 @@ avant que le précédent soit entièrement coché.
       distingue les deux formes : il faudrait mesurer une contention, ce qui
       rendrait un verdict tributaire de la charge de la machine. Ne pas écrire ce
       test ; ne pas remettre `transaction_ecriture` ici.
+      Sixième garde, venue de la revue E1 (point I2) : les planchers
+      `fastapi>=0.116.2` et `starlette>=0.48` de `pyproject.toml`. `api.py` emploie
+      `status.HTTP_422_UNPROCESSABLE_CONTENT`, vérifié absent des roues starlette
+      0.38.6 et 0.47.0 et présent en 0.48.0 ; sans plancher, `uv pip compile
+      --resolution lowest-direct` choisit fastapi 0.115.0, qui épingle
+      `starlette<0.39.0`, et `import taxi.api` lève `AttributeError` au
+      chargement. Aucun test ne peut le tuer : `pytest` tourne dans le venv que
+      `uv.lock` a résolu, où starlette vaut 1.5.0 — la suite reste verte quel que
+      soit le plancher déclaré, et le seul témoin est une résolution basse, qui
+      demanderait un second environnement. Le dépôt n'a pas de CI pour la porter.
+      Ce qui l'établit est la mesure, refaite à la main et reproductible :
+      `printf 'fastapi>=0.115\n' | uv pip compile - --resolution lowest-direct`
+      rend `starlette==0.38.6` ; la même commande avec `starlette>=0.48` ajouté
+      rend `starlette==0.48.0`. Ne pas écrire ce test ; ne pas abaisser le
+      plancher de starlette — c'est lui qui corrige.
+      Le plancher `fastapi>=0.116.2`, lui, ne corrige rien et n'évite aucune
+      impossibilité : mesuré aussi, `fastapi>=0.115` avec `starlette>=0.48` se
+      résout sans peine, le résolveur remontant seul à fastapi 0.116.2. Il rend
+      explicite ce que le résolveur déduirait, pour que `fastapi>=0.115` cesse de
+      désigner un intervalle dont le début est inutilisable ici. Le supprimer ne
+      casserait donc rien — et c'est pourquoi il est consigné ici.
 
 ## Lot 8 — Téléphonie et mise en ligne
 
