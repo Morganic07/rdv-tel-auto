@@ -28,7 +28,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
-from taxi.adresses import Adresse
+from taxi.adresses import rechercher_adresse
 from taxi.config import Settings, get_settings
 from taxi.db import transaction_ecriture
 from taxi.erreurs import DicibleError
@@ -767,8 +767,8 @@ async def reserver(
     fabrique: async_sessionmaker[AsyncSession],
     telephone: str,
     prenom: str,
-    depart: Adresse,
-    destination: Adresse,
+    depart: str,
+    destination: str,
     proposition: Proposition,
     *,
     settings: Settings | None = None,
@@ -784,10 +784,28 @@ async def reserver(
     exige une session vierge. Réutiliser la session de l'appelant obligerait à la
     rembobiner, ce qui annulerait ce qu'il y aurait commencé.
 
-    **Les adresses, et non des points.** La course stocke un libellé, celui que
-    l'agent relira au client — « votre course du 8 août, 12 rue du Faubourg
-    Saint-Antoine ». `chercher_disponibilite` n'a besoin que de la géométrie et
-    prend des `Point` ; ici il faut aussi ce qui sera dit.
+    **Les libellés dictés, et non des adresses résolues.** La course stocke un
+    libellé — celui que l'agent relira au client, « votre course du 8 août, 12 rue
+    du Faubourg Saint-Antoine » — et `chercher_disponibilite`, qui n'a besoin que
+    de la géométrie, prend des `Point`. Ici il faut aussi ce qui sera dit, donc
+    l'adresse entière ; mais c'est **cette fonction** qui la demande à la BAN, et
+    non son appelant.
+
+    Deux raisons, et la première seule suffirait. La clé d'idempotence est lue
+    ci-dessous, avant tout appel réseau : une façade qui résoudrait les adresses
+    avant d'entrer ici ferait payer la BAN à chaque rejeu, et surtout ferait
+    répondre « le service d'adresses ne répond pas » à propos d'une course déjà au
+    planning le jour où la BAN est en panne — la réponse trompeuse que la clé
+    existe pour supprimer. Vérifié : c'était le cas jusqu'au lot 3.
+
+    Et l'empreinte doit porter ce que le client a demandé, jamais ce qu'un service
+    en a dérivé. Le libellé normalisé par la BAN change dès qu'elle révise son
+    référentiel, et l'empreinte refuserait alors un rejeu légitime avec un message
+    qui accuse l'appelant. C'est le libellé dicté qui identifie la demande.
+
+    Corollaire : aucune coordonnée ne franchit cette signature. Un appelant ne
+    peut plus poser une course ailleurs qu'à l'adresse qu'il nomme, et la garantie
+    ne repose plus sur la discipline de la façade mais sur le type.
 
     **La durée est mesurée ici, pas reprise de la proposition.** Depuis le lot 3,
     celle-ci revient d'un aller-retour réseau : sa durée est une donnée
@@ -850,13 +868,17 @@ async def reserver(
     if not nom:
         raise ValueError("prénom vide : l'agent n'aurait personne à nommer")
 
-    # Construits tout de suite : leurs bornes valent validation des coordonnées,
-    # et une adresse corrompue doit être refusée avant qu'on écrive quoi que ce
-    # soit. Le créneau, lui, attend la durée — voir plus bas.
-    depart_point = Point(latitude=depart.latitude, longitude=depart.longitude)
-    destination_point = Point(
-        latitude=destination.latitude, longitude=destination.longitude
-    )
+    # Nettoyés comme le téléphone et le prénom, et pour la même raison : ils
+    # entrent dans l'empreinte. Sans cela, `" Bastille "` et `"Bastille"` feraient
+    # deux empreintes pour une seule demande, et le rejeu du second se verrait
+    # refuser sa propre course — le défaut que cette fonction vient de fermer,
+    # rouvert par la porte d'à côté. La façade REST nettoie déjà par son alias
+    # Pydantic ; c'est un `strip` de la couche HTTP, et le domaine ne s'y fie pas.
+    # Le vide n'est pas refusé ici : `rechercher_adresse` le fait plus bas, et son
+    # refus est dicible là où une `ValueError` serait une panne annoncée.
+    depart_dit = depart.strip()
+    destination_dit = destination.strip()
+
     # Portée par `Creneau` jusqu'au lot 3, où le créneau se construisait ici même.
     # Il se construit maintenant après le contrôle de rejeu, ce qui laisserait
     # `_empreinte` puis un appel à OSRM s'exécuter sur un instant naïf avant que
@@ -905,8 +927,13 @@ async def reserver(
         {
             "telephone": numero,
             "prenom": nom,
-            "depart": depart.libelle,
-            "destination": destination.libelle,
+            # Les libellés **dictés**, pas ceux que la BAN en dérive : elle peut
+            # réviser son avis entre deux appels sans que la demande ait changé
+            # d'un mot, et l'empreinte refuserait alors un rejeu légitime en
+            # accusant l'appelant. C'est aussi pourquoi elle est calculée avant
+            # toute résolution — un rejeu ne doit rien coûter au réseau.
+            "depart": depart_dit,
+            "destination": destination_dit,
             "debut": proposition.debut,
             "chauffeur_id": proposition.chauffeur_id,
         }
@@ -937,6 +964,33 @@ async def reserver(
     # ni à se voir répondre une panne d'itinéraire à la place de son vrai motif.
     async with fabrique() as lecture:
         chauffeur = await _chauffeur_propose(lecture, proposition)
+
+        # **Les adresses sont résolues ici**, après la clé, après les bornes et
+        # après le chauffeur — un rejeu, une course d'hier ou une proposition qui
+        # ne désigne personne ne coûtent aucun appel à la BAN, et surtout ne
+        # peuvent plus se voir répondre « le service d'adresses ne répond pas » à
+        # la place de leur vrai motif.
+        #
+        # Dans la session de lecture, comme la mesure d'OSRM juste en dessous : en
+        # WAL un lecteur ne bloque pas un écrivain, donc rien n'attend derrière.
+        # Les sortir du bloc obligerait à porter `chauffeur` d'une session à
+        # l'autre, c'est-à-dire à manipuler un objet détaché.
+        depart_adresse = await rechercher_adresse(
+            depart_dit, settings=reglages, client=client
+        )
+        destination_adresse = await rechercher_adresse(
+            destination_dit, settings=reglages, client=client
+        )
+        # Les bornes de `Point` valent validation des coordonnées. Elles portaient
+        # sur ce que l'appelant fournissait ; elles portent maintenant sur ce que
+        # la BAN rend, qui est le seul chemin par lequel une coordonnée entre.
+        depart_point = Point(
+            latitude=depart_adresse.latitude, longitude=depart_adresse.longitude
+        )
+        destination_point = Point(
+            latitude=destination_adresse.latitude,
+            longitude=destination_adresse.longitude,
+        )
 
         # **La durée est mesurée ici, et `proposition.duree` est ignorée.** Elle
         # décide de l'occupation du chauffeur, donc de la règle de conflit :
@@ -1013,12 +1067,16 @@ async def reserver(
             course = Course(
                 client_id=demandeur.id,
                 chauffeur_id=chauffeur_id,
-                depart=depart.libelle,
-                depart_latitude=depart.latitude,
-                depart_longitude=depart.longitude,
-                destination=destination.libelle,
-                destination_latitude=destination.latitude,
-                destination_longitude=destination.longitude,
+                # Le libellé écrit est celui de la BAN, pas le dicté : c'est
+                # l'adresse normalisée que l'agent relira et que le chauffeur
+                # lira. Le dicté ne sert qu'à identifier la demande, dans
+                # l'empreinte.
+                depart=depart_adresse.libelle,
+                depart_latitude=depart_adresse.latitude,
+                depart_longitude=depart_adresse.longitude,
+                destination=destination_adresse.libelle,
+                destination_latitude=destination_adresse.latitude,
+                destination_longitude=destination_adresse.longitude,
                 debut=creneau.debut,
                 duree_trajet_s=int(creneau.duree.total_seconds()),
             )
@@ -1081,7 +1139,10 @@ async def reserver(
     #
     # Le rejeu d'idempotence sort plus haut par `return connu` : il ne repose
     # aucune course, il n'a donc rien à signaler.
-    for role, adresse in (("départ", depart), ("destination", destination)):
+    for role, adresse in (
+        ("départ", depart_adresse),
+        ("destination", destination_adresse),
+    ):
         if adresse.douteuse:
             _journal.warning(
                 "Course %s posée sur une adresse douteuse (%s) : %r, score %.2f",

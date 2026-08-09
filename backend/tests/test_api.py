@@ -766,6 +766,62 @@ async def test_un_rejeu_ne_demande_rien_a_osrm(
 
 
 @respx.mock
+async def test_un_rejeu_aboutit_meme_si_la_ban_est_en_panne(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """Le pendant du test ci-dessus, côté adresses — et il manquait.
+
+    La façade résolvait les deux libellés **avant** d'entrer dans
+    `operations.reserver`, donc avant la lecture de la clé d'idempotence. Sur un
+    rejeu, une BAN indisponible faisait répondre 409 « le service d'adresses ne
+    répond pas » à propos d'une course déjà au planning ; l'agent enchaînait sur
+    une nouvelle recherche et posait un doublon sous une autre clé. Le trou n'a
+    été vu par aucun test pendant tout le lot 3 : `test_un_rejeu_ne_demande_rien_a_osrm`
+    ne compte que les appels à OSRM, jamais ceux à la BAN.
+
+    La BAN tombe **après** la première réservation, ce qui reproduit la panne
+    survenue entre l'appel et le rappel du client. Le compteur complète le code de
+    retour : un 201 seul se contenterait d'une BAN en état de marche, alors que ce
+    qui est en cause est qu'on ne l'interroge plus du tout.
+
+    `respx.get` sur un motif déjà simulé rend **la même route**, compteur compris
+    — d'où l'écart mesuré plutôt qu'un zéro absolu. Le redemander sans `.mock()`
+    la remet à vide et casse la recherche : mesuré, la première `/disponibilites`
+    rendait alors « le service d'adresses a répondu quelque chose
+    d'incompréhensible ».
+
+    Rien sur OSRM ici, ni la purge du cache de durées qui l'accompagnerait : dans
+    `reserver`, les deux résolutions d'adresse précèdent la mesure, donc un
+    court-circuit d'idempotence rompu ferait tomber le statut et le compteur BAN
+    avant qu'OSRM soit seulement atteint. Une assertion qui ne peut pas échouer
+    seule donne l'apparence de la rigueur sans rien tenir. Le rejeu face à OSRM a
+    son propre test, juste au-dessus, avec sa propre purge.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        creneau = await chercher_un_creneau(appelant)
+        premiere = await reserver_le_creneau(appelant, creneau, cle="appel-42")
+        assert premiere.status_code == 201, premiere.text
+
+        # La BAN n'est mémorisée nulle part — `adresses.py` interroge le service
+        # à chaque appel —, donc la couper suffit : il n'y a pas de cache à purger
+        # pour que la panne se voie.
+        ban_en_panne = respx.get(url__startswith=RECHERCHE).mock(
+            return_value=httpx.Response(503)
+        )
+        appels_ban_avant = ban_en_panne.call_count
+        seconde = await reserver_le_creneau(appelant, creneau, cle="appel-42")
+
+    assert seconde.status_code == 201, seconde.text
+    assert seconde.json() == premiere.json()
+    assert ban_en_panne.call_count == appels_ban_avant, (
+        "un rejeu ne doit rien demander à la BAN : la course est déjà au planning"
+    )
+    assert await compter_courses(sessions_independantes) == 1
+
+
+@respx.mock
 async def test_une_cle_reemployee_n_annonce_pas_une_panne(
     sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
 ) -> None:

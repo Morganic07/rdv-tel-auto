@@ -13,11 +13,15 @@ nomment un bug de conception.
   lecture, « 16 h » envoyé par l'agent serait compris comme 16 h UTC, soit
   18 h à Paris en été — deux heures de décalage que rien dans la réponse ne
   trahirait, puisqu'elle redirait « 16 heures » ;
-- *la traduction des adresses*. Les opérations prennent des `Point` et des
-  `Adresse` résolus ; l'agent vocal, lui, ne dispose que du libellé dicté. La BAN
-  est donc consultée ici. Elle l'est aussi à la réservation, sur le libellé que
-  le client a confirmé : aucune coordonnée ne traverse le réseau, donc aucun
-  appelant ne peut poser une course ailleurs qu'à l'adresse qu'il nomme ;
+- *la traduction des adresses*, **pour la recherche seulement**.
+  `chercher_disponibilite` prend des `Point` : la BAN est consultée ici pour les
+  lui fournir, et `/disponibilites` rend au passage l'adresse normalisée que
+  l'agent relira au client. `reserver`, lui, prend les libellés dictés et les
+  résout lui-même, après avoir lu sa clé d'idempotence — les résoudre ici faisait
+  payer la BAN à chaque rejeu et répondre « le service d'adresses ne répond pas »
+  à propos d'une course déjà posée. Aucune coordonnée ne traverse le réseau dans
+  un sens ni dans l'autre : aucun appelant ne peut poser une course ailleurs qu'à
+  l'adresse qu'il nomme, et c'est maintenant la signature qui le tient ;
 - *le classement des échecs*. `DicibleError` se relaie tel quel, le reste devient
   un 500 dont le corps ne dit rien de la panne. C'est la propriété que
   `erreurs.py` existe pour offrir, et la raison pour laquelle cette façade
@@ -887,23 +891,19 @@ def creer_app(
         async with _tracer(
             sessions, "reserver", demande.model_dump(mode="json")
         ) as trace:
-            # Les libellés sont ceux que le client vient de confirmer : la BAN
-            # rend sur eux l'adresse qu'elle a déjà rendue à la recherche. C'est
-            # un appel de plus, et c'est le prix de ne jamais accepter de
-            # coordonnées d'un appelant — une course posée à côté de l'adresse
-            # annoncée ne se verrait ni dans la réponse, ni dans le planning.
-            depart = await rechercher_adresse(
-                demande.depart, settings=reglages, client=client_http
-            )
-            destination = await rechercher_adresse(
-                demande.destination, settings=reglages, client=client_http
-            )
+            # Les libellés partent tels que le client les a confirmés :
+            # `operations.reserver` les résout lui-même, **après** avoir lu la
+            # clé d'idempotence. Les résoudre ici faisait payer la BAN à chaque
+            # rejeu et, sur une panne d'adresses, répondre « le service d'adresses
+            # ne répond pas » à propos d'une course déjà au planning. La façade ne
+            # sait pas où vit ce contrôle, et n'a pas à le savoir : c'est la
+            # signature qui le lui interdit désormais.
             reservation: Reservation = await operations.reserver(
                 sessions,
                 demande.telephone,
                 demande.prenom,
-                depart,
-                destination,
+                demande.depart,
+                demande.destination,
                 # `duree` est la seule valeur que la façade fabrique : `reserver`
                 # l'ignore et mesure la sienne, après son contrôle de rejeu. La
                 # `Proposition` l'exige parce qu'elle sert aussi de résultat à la
