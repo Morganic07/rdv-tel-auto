@@ -84,7 +84,7 @@ avant que le précédent soit entièrement coché.
 
 `agent/workflow.json`, `agent/prompts/`, `deploy/docker-compose.yml`
 
-- [ ] **4.0 Propriété d'une course** *(à faire avant 4.4 et 4.6)*
+- [x] **4.0 Propriété d'une course** *(à faire avant 4.4 et 4.6)*
       `deplacer` et `annuler` refusent une course qui n'appartient pas au numéro
       présenté, et le refus est indiscernable de « course introuvable » — sans quoi
       il dit à l'appelant que la course existe. Le numéro entre dans les deux
@@ -288,11 +288,15 @@ avant que le précédent soit entièrement coché.
 
 ---
 
-## Dette relevée à la revue de fin du lot 2
+## Dette reportée
 
-Quinze constats que les revues de fin du lot 2 ont établis — quatorze par la revue
-de qualité, un par le scan de sécurité — et qui ne relèvent pas du lot 2 : aucun
-n'est atteignable aujourd'hui, chacun le devient dans un lot précis.
+Ouverte par les revues de fin du lot 2 : quinze constats — quatorze par la revue de
+qualité, un par le scan de sécurité — qui ne relevaient pas du lot 2, aucun
+atteignable alors, chacun le devenant dans un lot précis. Les stories suivantes y
+versent ce qu'elles reportent à leur tour, en le disant dès le premier mot ; la
+section n'est donc plus close sur ces quinze-là, et son décompte n'a plus à
+retomber juste.
+
 **Volontairement sans case à cocher** — ce ne sont pas des stories, et les compter
 comme telles ferait mentir l'avancement.
 
@@ -403,3 +407,17 @@ story 4.0 et l'entrée du lot 4 ci-dessous.)*
 
 - La table `idempotence` n'est jamais purgée : ni TTL ni ménage, et `cree_le`
   n'est lu nulle part. Volume négligeable en v1, à ne pas oublier au déploiement.
+- **Ce que la story 4.1 a retiré de la pile Dograh, et qu'il faudra reprendre en
+  8.1.** `deploy/docker-compose.yml` ne garde que les cinq services que l'amont
+  démarre sans profil. Quatre en ont été retirés — `dograh-init`, `nginx`,
+  `coturn`, `cloudflared` —, tous gardés par un profil `remote`, `local-turn` ou
+  `tunnel`, donc sans effet en local, mais ce sont précisément ceux dont
+  « la pile tourne sur un serveur distant en HTTPS » a besoin : terminaison TLS,
+  traversée de NAT, joignabilité entrante. Ils se reprennent en amont avec les
+  fichiers qu'ils montent (`./scripts`, `./deploy`, `./certs`), absents ici.
+  Dans le même mouvement : les images `dograh-api` et `dograh-ui` sont suivies
+  en `latest`, ce qui convient tant qu'on construit et plus du tout ensuite —
+  un `docker compose pull` changerait l'agent sous les pieds des clients ;
+  `ENABLE_COTURN` est à `false` ; la télémétrie est coupée et la clé PostHog de
+  l'amont n'est pas reprise ; et les publications de ports sont restreintes à
+  la boucle locale, ce qu'un serveur distant devra rouvrir derrière nginx.
