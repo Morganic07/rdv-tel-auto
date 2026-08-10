@@ -84,7 +84,7 @@ avant que le précédent soit entièrement coché.
 
 `agent/workflow.json`, `agent/prompts/`, `deploy/docker-compose.yml`
 
-- [ ] **4.0 Propriété d'une course** *(à faire avant 4.4 et 4.6)*
+- [x] **4.0 Propriété d'une course** *(à faire avant 4.4 et 4.6)*
       `deplacer` et `annuler` refusent une course qui n'appartient pas au numéro
       présenté, et le refus est indiscernable de « course introuvable » — sans quoi
       il dit à l'appelant que la course existe. Le numéro entre dans les deux
