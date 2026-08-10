@@ -72,8 +72,13 @@ avant que le précédent soit entièrement coché.
       Sans `Authorization: Bearer`, toute route rend 401 ; le jeton n'apparaît dans
       aucun journal.
 - [x] **3.3 Journal des appels d'outils**
-      Chaque invocation est tracée avec ses arguments, sa réponse et sa durée, ce qui
-      permet de rejouer une conversation après coup.
+      Chaque invocation qui atteint une opération est tracée avec ses arguments, sa
+      réponse et sa durée, ce qui permet de rejouer une conversation après coup.
+      Deux exclusions, toutes deux délibérées et écrites sur place. L'appel annulé —
+      le client a raccroché — ne laisse pas de trace : sous anyio, tenter l'écriture
+      relèverait l'annulation au premier `await`. Et les refus antérieurs au routage
+      — 401, 404, 405, 422 de validation — n'en laissent pas non plus : ils tombent
+      avant qu'une opération soit nommée. Les deux journalisent en `warning`.
 
 ## Lot 4 — Agent vocal en navigateur
 
