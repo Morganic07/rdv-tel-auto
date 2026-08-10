@@ -189,6 +189,21 @@ class PropositionInvalideError(OperationError):
     proposition recopiée de travers poserait la course chez Sonia sans que rien
     ne l'arrête.
 
+    **Les deux sont dicibles, et le second l'est autant que le premier.** La
+    contradiction entre l'identifiant et le nom a l'air d'une faute d'appelant,
+    donc d'une `FauteAppelantError` rendue en 422 muet, comme
+    `CleReutiliseeError`. Trois raisons de ne pas l'y ranger. Le site du refus ne
+    distingue pas la recopie de travers d'un renommage en base survenu entre la
+    recherche et l'accord du client, où personne n'a fauté. L'autre refus porte
+    la même ambiguïté en sens inverse : un chauffeur ne se supprime pas, il se
+    désactive — `planning.py` en fait une règle —, donc un identifiant qui ne
+    désigne personne est plus sûrement inventé que ranci, et classer sur la faute
+    supposée les échangerait plutôt qu'il ne les séparerait. Surtout, la
+    frontière du dépôt n'est pas « d'où vient la donnée » mais « le client
+    peut-il y faire quelque chose » : les deux messages annoncent une nouvelle
+    recherche, que l'agent enchaîne pendant l'appel. Un 422 muet la lui
+    retirerait dans les deux cas où il n'y avait rien à corriger.
+
     Distincte de `ChauffeurIndisponibleError`, qui nomme un chauffeur bien réel
     mais retiré du service : là il y a quelqu'un à désigner, ici la proposition
     elle-même ne tient pas.
@@ -1010,10 +1025,15 @@ async def reserver(
         # peuvent plus se voir répondre « le service d'adresses ne répond pas » à
         # la place de leur vrai motif.
         #
-        # Dans la session de lecture, comme la mesure d'OSRM juste en dessous : en
-        # WAL un lecteur ne bloque pas un écrivain, donc rien n'attend derrière.
-        # Les sortir du bloc obligerait à porter `chauffeur` d'une session à
-        # l'autre, c'est-à-dire à manipuler un objet détaché.
+        # Dans la session de lecture, comme la mesure d'OSRM juste en dessous, et
+        # ce que le bloc retient pendant ce temps a été mesuré : une connexion du
+        # pool — cinq, plus dix de débordement —, et rien d'autre. Aucune
+        # transaction SQLite n'est ouverte ici, le pilote n'en démarrant une
+        # qu'avant une écriture : vérifié, une course annulée par un appel
+        # concurrent pendant que la BAN répond est vue par la vérification qui
+        # suit, et l'écrivain n'a rien attendu. Les sortir du bloc obligerait à
+        # relire `chauffeur` dans une seconde session — le porter détaché n'étant
+        # pas une option — pour ne rendre qu'une connexion sur quinze.
         depart_adresse = await rechercher_adresse(
             depart_dit, settings=reglages, client=client
         )

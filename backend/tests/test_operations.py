@@ -1691,6 +1691,82 @@ async def test_une_voisine_apparue_entre_les_passes_ne_fait_rien_echapper(
 
 
 @respx.mock
+@pytest.mark.parametrize("annulee", [True, False], ids=["annulée", "témoin"])
+async def test_la_passe_1_voit_une_annulation_commitee_pendant_son_appel_reseau(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    annulee: bool,
+) -> None:
+    """Le bloc de lecture retient une connexion du pool, pas un verrou ni un instantané.
+
+    C'est ce qui autorise `reserver` à tenir ses appels réseau — deux à la BAN,
+    un à OSRM, plus ceux du repositionnement quand il y a une voisine — dans un
+    seul `async with fabrique() as lecture`. Le pilote SQLite n'ouvre de
+    transaction qu'avant une écriture : un `SELECT` de la passe 1 ne fige donc
+    rien, et la vérification qui suit les appels lit le planning tel qu'il est à
+    cet instant, pas tel qu'il était à l'ouverture du bloc.
+
+    Écrit parce que c'est la prémisse d'un arbitrage, et qu'une prémisse mesurée
+    une fois se périme sans bruit : le jour où la passe 1 prendrait une vraie
+    transaction, elle refuserait sur une course annulée depuis, ou ferait expirer
+    l'écrivain concurrent sur `database is locked`. Vérifié par mutation — un
+    `BEGIN IMMEDIATE` posé dans ce bloc fait tomber ce test, et lui seul des 176
+    de ce fichier.
+
+    Le témoin est l'autre moitié : sans l'annulation, le même montage refuse. Une
+    seule variable les sépare, l'annulation commitée pendant l'appel réseau.
+    """
+    ban()
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    voisine = await poser_course(sessions_independantes, "+33600000002", karim, a(14))
+    annulations: list[int] = []
+
+    async def repondre_apres_annulation(_requete: httpx.Request) -> httpx.Response:
+        # Commitée depuis une autre session pendant que le bloc de lecture est
+        # ouvert : le client de la course voisine annule au téléphone à la
+        # seconde où celui-ci confirme la sienne.
+        if annulee and not annulations:
+            async with sessions_independantes() as concurrente:
+                course = await concurrente.get(Course, voisine)
+                assert course is not None
+                course.statut = StatutCourse.ANNULEE
+                await concurrente.commit()
+            annulations.append(voisine)
+        return httpx.Response(200, json=itineraire(600.0))
+
+    route = respx.get(url__startswith=DEBUT_ROUTE).mock(
+        side_effect=repondre_apres_annulation
+    )
+
+    async def poser() -> Reservation:
+        return await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    if annulee:
+        reservation = await poser()
+        assert reservation.debut == a(14)
+        # La voisine annulée, et la nôtre : le créneau était rendu.
+        assert await compter(sessions_independantes, Course) == 2
+    else:
+        with pytest.raises(ConflitCreneauError):
+            await poser()
+        assert await compter(sessions_independantes, Course) == 1
+
+    # Montage : l'unique appel à OSRM est celui de la mesure de durée, tenu dans
+    # le bloc de lecture. Sans lui, l'annulation ne serait pas commitée là où le
+    # test la veut, et les deux branches vaudraient pour de mauvaises raisons.
+    assert route.call_count == 1
+    assert annulations == ([voisine] if annulee else [])
+
+
+@respx.mock
 @pytest.mark.parametrize(
     ("intitule", "decalage", "attendue"),
     [

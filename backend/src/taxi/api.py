@@ -66,7 +66,7 @@ import httpx
 from fastapi import Depends, FastAPI, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import RequestResponseEndpoint
@@ -167,39 +167,35 @@ def _jeton_presente(entete: str | None) -> str | None:
     return valeur.strip() or None
 
 
-def _nettoyer(valeur: str) -> str:
-    """Retire les espaces de bord et refuse ce qui n'est plus rien.
+def _texte(borne: int) -> StringConstraints:
+    """Nettoie les bords, refuse le vide, puis borne — **dans cet ordre**.
 
-    Les opérations lèvent une `ValueError` sur un téléphone, un prénom ou une clé
-    d'idempotence vides — indicible, donc 500. Une longueur minimale seule
-    laisserait passer `" "`, qui n'est vide qu'après `strip`. La validation
-    nettoie donc avant de juger, et c'est la valeur nettoyée qui part vers
-    `operations` : `"appel-42 "` et `"appel-42"` doivent être une seule clé
-    d'idempotence, pas deux.
+    L'ordre est le correctif. Les aliases posaient `Field(max_length=…)` et un
+    `AfterValidator` de nettoyage : en Pydantic v2 les contraintes de `Field`
+    jugent la valeur **brute**, et l'`AfterValidator` ne passe qu'ensuite. Une
+    clé de 80 caractères suivie d'un espace était donc refusée en 422 pour
+    dépassement, alors qu'elle vaut 80 une fois nettoyée — et la docstring du
+    nettoyage promettait pourtant que `"appel-42 "` et `"appel-42"` sont une
+    seule et même clé. `StringConstraints` fait les trois dans le bon ordre.
+
+    `min_length=1` **après** `strip_whitespace` : c'est ce qui refuse `" "`, qui
+    n'est vide qu'une fois nettoyé. Sans lui, la valeur descendrait jusqu'aux
+    opérations, dont trois lèvent une `FauteAppelantError` sur un champ vide — un
+    422 aussi, mais sans le détail des champs que Pydantic met au journal.
+
+    Les bornes hautes sont celles des colonnes, importées et non recopiées :
+    SQLite ne fait rien respecter d'un `String(20)`, et sans elles un téléphone
+    de mille caractères s'écrirait tel quel, rendant la ligne irretrouvable pour
+    tous les appels suivants.
     """
-    nettoyee = valeur.strip()
-    if not nettoyee:
-        raise ValueError("valeur vide")
-    return nettoyee
+    return StringConstraints(strip_whitespace=True, min_length=1, max_length=borne)
 
 
-# Les bornes hautes sont celles des colonnes, importées et non recopiées. SQLite
-# ne fait rien respecter d'un `String(20)` : sans elles, un téléphone de mille
-# caractères s'écrirait tel quel et rendrait la ligne irretrouvable pour tous les
-# autres appels. Les recopier en donnait une seconde définition, muette le jour
-# où une colonne s'élargirait — la façade aurait continué de refuser en 422, et
-# rien n'aurait désigné `api.py`.
-Telephone = Annotated[
-    str, Field(max_length=LONGUEUR_TELEPHONE), AfterValidator(_nettoyer)
-]
-Prenom = Annotated[str, Field(max_length=LONGUEUR_PRENOM), AfterValidator(_nettoyer)]
-Libelle = Annotated[str, Field(max_length=LONGUEUR_LIBELLE), AfterValidator(_nettoyer)]
-NomChauffeur = Annotated[
-    str, Field(max_length=LONGUEUR_NOM_CHAUFFEUR), AfterValidator(_nettoyer)
-]
-CleIdempotence = Annotated[
-    str, Field(max_length=LONGUEUR_CLE_IDEMPOTENCE), AfterValidator(_nettoyer)
-]
+Telephone = Annotated[str, _texte(LONGUEUR_TELEPHONE)]
+Prenom = Annotated[str, _texte(LONGUEUR_PRENOM)]
+Libelle = Annotated[str, _texte(LONGUEUR_LIBELLE)]
+NomChauffeur = Annotated[str, _texte(LONGUEUR_NOM_CHAUFFEUR)]
+CleIdempotence = Annotated[str, _texte(LONGUEUR_CLE_IDEMPOTENCE)]
 
 
 class Refus(BaseModel):
@@ -281,12 +277,41 @@ class DisponibilitesRendues(BaseModel):
     Les deux adresses normalisées sont rendues avec : c'est à cet appel que
     l'agent les relit au client pour confirmation, et la story 4.3 en fait la
     condition de tout le reste de la conversation.
+
+    **Les deux champs sont exclusifs, et le modèle le tient.** `Disponibilites`
+    pose déjà l'invariant côté domaine — une liste vide sans motif est exactement
+    ce que la story interdit, l'agent n'aurait rien à dire au client. Ce modèle
+    en reproduisait la forme sans la règle : le schéma publié annonçait un couple
+    `([], null)` que le backend ne produit jamais, et c'est ce schéma-là que les
+    prompts de l'agent lisent. Le contrat publié était plus faible que le contrat
+    tenu.
+
+    Aucune divergence n'est possible aujourd'hui, ce modèle n'étant construit que
+    depuis `Disponibilites` — mais c'est précisément l'argument qui laissait le
+    schéma mentir.
     """
 
     depart: AdresseNormalisee
     destination: AdresseNormalisee
     propositions: list[CreneauPropose]
     motif: str | None
+
+    @model_validator(mode="after")
+    def _propositions_ou_motif(self) -> "DisponibilitesRendues":
+        # Les deux conditions de `Disponibilites.__post_init__`, recopiées à la
+        # lettre — et l'asymétrie entre elles est voulue là-bas : `is not None`
+        # d'un côté, la véracité de l'autre. Toute forme condensée en diverge sur
+        # un cas au moins : `bool(motif)` accepte `([creneau], "")` que le domaine
+        # refuse, `motif is not None` accepte `([], "")` qu'il refuse aussi.
+        # Mesuré sur les six couples. Un contrat publié qui diverge sur un seul
+        # est exactement ce que ce validateur existe pour supprimer.
+        if self.propositions and self.motif is not None:
+            raise ValueError(
+                "des propositions et un motif : le motif n'explique rien ici"
+            )
+        if not self.propositions and not self.motif:
+            raise ValueError("aucune proposition et aucun motif à dire au client")
+        return self
 
 
 class CreneauRetenu(BaseModel):
@@ -572,6 +597,18 @@ async def _consigner(
     duree_ms = int((monotonic() - debut) * 1000)
     try:
         if echec is None:
+            # `Trace` laisse représentable « réussi, et rien à dire » : rien
+            # n'oblige une route à poser `trace.reponse`, et celle qui l'oublie
+            # écrit une ligne réussie et muette, indistinguable d'une réponse
+            # volontairement vide. C'est le seul silence que cette fonction ne
+            # couvre pas — le type ne peut pas mieux, `Trace` se remplissant au
+            # fur et à mesure. Un avertissement le nomme.
+            if trace.reponse is None:
+                _journal.warning(
+                    "Trace de %s réussie mais sans réponse : la route n'a pas "
+                    "posé `trace.reponse`",
+                    operation,
+                )
             # Sérialisé **dans** le `try`, au même titre que l'insertion : hors
             # de lui, un modèle que pydantic ne saurait pas rendre ferait tomber
             # un appel qui a réussi, et la promesse ci-dessus avec.
@@ -631,6 +668,17 @@ async def _tracer(
     non du chemin HTTP : c'est ce nom que la façade MCP du lot 5 emploiera pour
     les mêmes appels, et un journal qui mélangerait `POST /courses` et
     `reserver` ne se relirait pas d'une traite.
+
+    **Le journal en base commence donc au routage, et pas avant.** Un 401, un
+    404, un 405 ou un 422 de validation n'y laissent aucune ligne : ils tombent
+    avant qu'une opération soit nommée, et la colonne `operation` ne saurait pas
+    quoi porter. Les quatre chemins journalisent en `warning` sur `_journal`,
+    donc rien n'est silencieux — mais le journal en base, celui qui sert à
+    rejouer une conversation après coup, ne les contient pas. C'est une limite
+    connue, et le cas le plus utile à déboguer y échappe : l'agent qui envoie une
+    réservation mal formée. La lever demanderait un middleware traçant la requête
+    HTTP plutôt que l'opération, c'est-à-dire un second journal d'une autre
+    nature ; il n'est pas au périmètre du lot 3.
 
     La durée est prise au monotone : l'horloge murale peut reculer, et une durée
     négative dans un journal est pire qu'une durée absente.
@@ -792,6 +840,20 @@ async def _sur_erreur_http(request: Request, exc: Exception) -> JSONResponse:
     développeur de l'agent, qui saura si l'URL ou la méthode est en cause.
     """
     code = getattr(exc, "status_code", PANNE)
+    # Le message suit le code, il ne le contredit pas. Un `HTTPException` en 5xx
+    # — aucun chemin du dépôt n'en lève aujourd'hui, un middleware ou une
+    # dépendance ajoutée demain le pourrait — reprocherait sa demande à
+    # l'appelant pour une faute du backend. C'est le repli qui invente une
+    # réponse, et la garde coûte une ligne.
+    if code >= PANNE:
+        _journal.error(
+            "Échec serveur relayé par HTTPException sur %s",
+            request.url.path,
+            exc_info=exc,
+        )
+        return JSONResponse(
+            status_code=code, content=Refus(message=MESSAGE_PANNE).model_dump()
+        )
     _journal.warning("Requête hors contrat sur %s : %s", request.url.path, exc)
     return JSONResponse(
         status_code=code, content=Refus(message=MESSAGE_DEMANDE_ILLISIBLE).model_dump()

@@ -26,6 +26,7 @@ import respx
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from taxi import api, operations
 from taxi.api import (
@@ -37,14 +38,15 @@ from taxi.api import (
     creer_app,
 )
 from taxi.config import Settings
-from taxi.models import Chauffeur, Course, EntreeJournal, StatutCourse
+from taxi.models import Chauffeur, Client, Course, EntreeJournal, StatutCourse
 from taxi.operations import (
     MESSAGE_CHAUFFEUR_INCONNU,
     MESSAGE_COURSE_INTROUVABLE,
     MESSAGE_MEME_ENDROIT,
     MESSAGE_PROPOSITION_INCOHERENTE,
+    MESSAGE_REJEU_PERIME,
 )
-from taxi.trajets import vider_cache
+from taxi.trajets import MESSAGE_INDISPONIBLE, vider_cache
 
 BAN = "https://ban.test"
 RECHERCHE = f"{BAN}/search/"
@@ -54,6 +56,23 @@ DEBUT_ROUTE = f"{OSRM}/route/v1/driving/"
 # L'hôte du client de test. Il ne sort jamais : `respx` le laisse passer vers le
 # transport ASGI, qui est l'application elle-même.
 HOTE_API = "backend.test"
+
+# Deux valeurs de montage pour les tests qui éprouvent un modèle de réponse sans
+# passer par une route — leur contenu n'importe pas, seule leur forme compte.
+ADRESSE_RENDUE = api.AdresseNormalisee(
+    libelle="12 Rue du Faubourg Saint-Antoine 75012 Paris",
+    code_postal="75012",
+    ville="Paris",
+    score=0.96,
+    douteuse=False,
+)
+CRENEAU_RENDU = api.CreneauPropose(
+    debut=datetime(2026, 6, 3, 16, 0, tzinfo=UTC),
+    fin=datetime(2026, 6, 3, 16, 10, tzinfo=UTC),
+    duree_s=600,
+    chauffeur_id=1,
+    chauffeur_nom="Karim",
+)
 
 BASTILLE = "12 rue du faubourg saint antoine paris"
 GARE_DE_LYON = "place louis armand paris"
@@ -362,6 +381,46 @@ async def test_la_recherche_rend_les_creneaux_et_les_adresses_normalisees(
     assert "latitude" not in charge["depart"]
 
 
+@pytest.mark.parametrize(
+    ("propositions", "motif"),
+    [
+        ([], None),
+        ([CRENEAU_RENDU], "Aucun chauffeur n'est en service."),
+        # Les deux couples à motif vide, et c'est sur eux que tout se joue : le
+        # domaine y est **asymétrique** — `motif is not None` pour le premier
+        # refus, la véracité pour le second. Sans ces deux cas, une condition
+        # condensée passe le test en divergeant du domaine. Mesuré : avec
+        # `bool(propositions) == bool(motif)`, `([], "")` devient accepté ici et
+        # refusé par `Disponibilites`.
+        ([], ""),
+        ([CRENEAU_RENDU], ""),
+    ],
+    ids=["ni l'un ni l'autre", "les deux", "motif vide seul", "motif vide et créneau"],
+)
+def test_la_reponse_de_recherche_refuse_le_couple_que_le_domaine_interdit(
+    propositions: list[Any], motif: str | None
+) -> None:
+    """Le contrat publié doit valoir le contrat tenu.
+
+    `Disponibilites` rend le couple `([], None)` irreprésentable côté domaine —
+    l'agent n'aurait rien à dire au client. Le modèle de réponse en reproduisait
+    la forme sans la règle : le schéma OpenAPI annonçait une liste possiblement
+    vide **et** un motif possiblement nul, un état que le backend ne produit
+    jamais. Or c'est ce schéma que les prompts de l'agent lisent.
+
+    Éprouvé sur le modèle et non à travers une route : aucune route ne peut
+    produire ces couples, puisque `Disponibilites` les refuse en amont. C'est
+    exactement pourquoi le modèle mentait sans que rien ne tombe.
+    """
+    with pytest.raises(ValidationError):
+        api.DisponibilitesRendues(
+            depart=ADRESSE_RENDUE,
+            destination=ADRESSE_RENDUE,
+            propositions=propositions,
+            motif=motif,
+        )
+
+
 @respx.mock
 async def test_une_adresse_sous_le_seuil_est_rendue_douteuse(
     sessions_independantes: async_sessionmaker[AsyncSession],
@@ -449,6 +508,74 @@ async def test_la_recherche_sans_creneau_rend_le_motif_a_dire(
     assert reponse.status_code == 200, reponse.text
     assert reponse.json()["propositions"] == []
     assert reponse.json()["motif"] == "Aucun chauffeur n'est en service en ce moment."
+
+
+@respx.mock
+async def test_la_recherche_sur_un_planning_sature_nomme_la_plage_balayee(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """L'autre motif — celui d'un planning plein — ne traversait pas la façade.
+
+    Le test ci-dessus omet la fixture `flotte` : il éprouve une **base vide**,
+    dont le motif est « Aucun chauffeur n'est en service en ce moment. », rendu
+    avant tout balayage. Le cas de la story est l'autre : des chauffeurs en
+    service, tous occupés, et une phrase qui nomme la plage réellement essayée.
+    Les deux sortent de deux lignes différentes d'`operations.py`, et une seule
+    était éprouvée à travers l'API — remplacer la seconde par la première ne
+    faisait rien tomber.
+
+    Une seule variable par rapport au cas nominal : le planning. Mêmes adresses,
+    même heure, même flotte — chaque chauffeur porte une course qui recouvre les
+    deux heures balayées, de sorte qu'aucun des neuf candidats ne tienne.
+
+    Ce que ce test n'établit pas : la règle de conflit, qui vit dans
+    `planning.py` et y a ses tests, ni le découpage des candidats. Il tient que
+    la phrase du refus vide arrive telle quelle dans le corps JSON, et laquelle
+    des deux.
+    """
+    simuler_services()
+
+    depart_longitude, depart_latitude = FAUBOURG["geometry"]["coordinates"]
+    arrivee_longitude, arrivee_latitude = ARMAND["geometry"]["coordinates"]
+    async with sessions_independantes() as session:
+        client = Client(telephone="+33600000009", prenom="Témoin")
+        session.add(client)
+        await session.flush()
+        for chauffeur_id in flotte:
+            session.add(
+                Course(
+                    client_id=client.id,
+                    chauffeur_id=chauffeur_id,
+                    depart=BASTILLE,
+                    depart_latitude=depart_latitude,
+                    depart_longitude=depart_longitude,
+                    destination=GARE_DE_LYON,
+                    destination_latitude=arrivee_latitude,
+                    destination_longitude=arrivee_longitude,
+                    # De 15 h 30 à 18 h 30 locales : la fenêtre de recherche
+                    # entière est recouverte, premier et dernier candidat compris.
+                    debut=a(13, 30),
+                    duree_trajet_s=3 * 3600,
+                )
+            )
+        await session.commit()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/disponibilites",
+            json={
+                "depart": BASTILLE,
+                "destination": GARE_DE_LYON,
+                "heure_souhaitee": "2026-06-03T16:00:00",
+            },
+        )
+
+    assert reponse.status_code == 200, reponse.text
+    assert reponse.json()["propositions"] == []
+    assert (
+        reponse.json()["motif"]
+        == "Aucun chauffeur n'est libre entre 16 heures et 18 heures."
+    )
 
 
 @respx.mock
@@ -578,6 +705,48 @@ async def test_l_annulation_libere_le_creneau_et_se_redit_a_l_identique(
         assert course.statut is StatutCourse.ANNULEE
 
 
+@respx.mock
+async def test_l_annulation_rend_la_course_entiere_et_pas_seulement_son_debut(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """`CourseAnnulee` n'était assertie que sur `deja_annulee` et `debut`.
+
+    `fin`, `duree_s`, `chauffeur_id` et `chauffeur_nom` n'étaient tuables par
+    rien : les remplacer par une valeur fausse dans `CourseAnnulee.depuis`
+    laissait la suite verte, alors que `CourseDeplacee` et `CourseAVenir` sont
+    couvertes par égalité de dictionnaire complet. L'égalité est ce qui compte
+    ici — elle tombe aussi sur un champ ajouté que personne n'aurait déclaré,
+    et c'est le document dont l'agent tire ses signatures d'outils.
+
+    Le chauffeur est celui de la réservation, et il est relu depuis la réponse
+    posée plutôt que recopié de `flotte` : ce que le test tient, c'est que
+    l'annulation redit **la même course**, pas qu'elle nomme le premier
+    chauffeur de la base.
+
+    Ce que ce test n'établit pas : la libération du créneau ni le second appel,
+    qui ont leur test juste au-dessus. Une seule variable ici, la forme de la
+    réponse.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant)
+        reponse = await appelant.post(
+            f"/courses/{posee['course_id']}/annulation", json={}
+        )
+
+    assert reponse.status_code == 200, reponse.text
+    assert reponse.json() == {
+        "course_id": posee["course_id"],
+        "debut": heure_locale(16),
+        "fin": heure_locale(16, 10),
+        "duree_s": 600,
+        "chauffeur_id": posee["chauffeur_id"],
+        "chauffeur_nom": posee["chauffeur_nom"],
+        "deja_annulee": False,
+    }
+
+
 async def test_les_cinq_operations_ont_un_schema_declare(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -612,6 +781,59 @@ async def test_les_cinq_operations_ont_un_schema_declare(
         "chauffeur_nom",
     }
     assert modeles["Refus"]["properties"]["message"]["type"] == "string"
+
+
+# Les cinq opérations et le code qu'elles rendent lorsqu'elles aboutissent. La
+# liste des chemins est écrite à la main, comme `ROUTES` plus bas : c'est
+# `test_les_cinq_operations_ont_un_schema_declare` qui la confronte à ce que
+# l'application expose réellement.
+OPERATIONS_ET_SUCCES = {
+    "/disponibilites": "200",
+    "/courses": "201",
+    "/courses/recherche": "200",
+    "/courses/{course_id}/deplacement": "200",
+    "/courses/{course_id}/annulation": "200",
+}
+
+
+@pytest.mark.parametrize(
+    ("chemin", "succes"), sorted(OPERATIONS_ET_SUCCES.items()), ids=lambda v: str(v)
+)
+async def test_chaque_operation_declare_ses_refus_autant_que_son_succes(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    chemin: str,
+    succes: str,
+) -> None:
+    """Deux routes sur cinq n'avaient aucune assertion de schéma.
+
+    `test_les_cinq_operations_ont_un_schema_declare` ne lit les `responses` que
+    de `/courses`, et `test_le_schema_declare_le_jeton_qu_il_faut_presenter` ne
+    boucle que sur trois chemins : retirer `responses=REPONSES_REFUS` du
+    déplacement ou de l'annulation ne faisait rien tomber. Or c'est de ce
+    document que l'agent vocal dérive la signature de ses outils, et un code
+    d'échec absent du schéma est un code qu'il ne saura pas traiter.
+
+    **L'égalité, et non l'inclusion.** Le 422 est le seul des quatre que FastAPI
+    déclare de lui-même, du fait de la validation du corps : une assertion qui se
+    contenterait de le chercher passerait sur une route dépouillée de ses
+    `responses`. Ce qui discrimine est l'ensemble complet — 401, 409, 422, 500,
+    et le succès propre à la route.
+
+    Ce que ce test n'établit pas : que ces codes soient ceux que la route rend
+    vraiment. Chacun a son test de comportement ailleurs dans ce fichier ; ici on
+    tient la déclaration, qui peut diverger de l'implémentation sans que rien ne
+    l'empêche.
+    """
+    async with ouvrir_api(sessions_independantes) as appelant:
+        schema = (await appelant.get("/openapi.json")).json()
+
+    assert set(schema["paths"][chemin]["post"]["responses"]) == {
+        succes,
+        "401",
+        "409",
+        "422",
+        "500",
+    }
 
 
 # --- Les refus : une phrase à lire, jamais une trace -------------------------
@@ -822,6 +1044,55 @@ async def test_un_rejeu_aboutit_meme_si_la_ban_est_en_panne(
 
 
 @respx.mock
+async def test_un_rejeu_dont_la_course_a_ete_annulee_est_refuse_et_non_confirme(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """`RejeuPerimeError` ne traversait jamais HTTP, et c'est un 409.
+
+    Le contrôle de rejeu a deux issues, et elles sont classées à l'opposé :
+    `CleReutiliseeError` est une faute de l'appelant — 422 muet, éprouvé deux
+    fois plus bas —, `RejeuPerimeError` est un refus **dicible** — 409, avec une
+    phrase à lire au client. La seconde est couverte six fois dans
+    `test_operations.py` et ne l'était pas une seule à travers la façade : son
+    code de retour n'était établi par rien, alors que c'est là-dessus que l'agent
+    décide s'il parle ou s'il se tait.
+
+    Le scénario est celui que la classe décrit : la ligne coupe après la
+    réservation, le client rappelle et annule, puis l'agent rejoue sa
+    réservation. Rendre le résultat mémorisé ferait confirmer « votre course est
+    bien réservée » à propos d'une ligne `ANNULEE`.
+
+    L'annulation passe par la façade, sans clé d'idempotence : c'est la façon
+    dont un client annule, et une écriture faite à la main en base éprouverait un
+    chemin que personne n'emprunte.
+
+    Ce que ce test n'établit pas : la garde elle-même, ni ses autres formes — la
+    course déplacée entre les deux appels, le second contrôle sous le verrou. Ils
+    sont dans `test_operations.py`. Ici on tient le classement du refus et la
+    phrase qui en sort.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        creneau = await chercher_un_creneau(appelant)
+        premiere = await reserver_le_creneau(appelant, creneau, cle="appel-42")
+        assert premiere.status_code == 201, premiere.text
+        annulation = await appelant.post(
+            f"/courses/{premiere.json()['course_id']}/annulation", json={}
+        )
+        assert annulation.status_code == 200, annulation.text
+        rejeu = await reserver_le_creneau(appelant, creneau, cle="appel-42")
+
+    assert rejeu.status_code == 409, rejeu.text
+    assert rejeu.json() == {"message": MESSAGE_REJEU_PERIME}
+    # Ni la panne muette, ni le 422 de l'autre issue du même contrôle.
+    assert MESSAGE_PANNE not in rejeu.text
+    assert MESSAGE_DEMANDE_INEXPLOITABLE not in rejeu.text
+    # Le rejeu n'a rien reposé : la course annulée reste la seule.
+    assert await compter_courses(sessions_independantes) == 1
+
+
+@respx.mock
 async def test_une_cle_reemployee_n_annonce_pas_une_panne(
     sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
 ) -> None:
@@ -895,6 +1166,101 @@ async def test_une_adresse_introuvable_remonte_la_phrase_de_la_ban(
 
     assert reponse.status_code == 409
     assert "rue qui n'existe pas" in reponse.json()["message"]
+
+
+@respx.mock
+async def test_une_ban_hors_service_est_un_refus_a_dire_et_non_une_panne_muette(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """La panne franche d'un service externe ne traversait jamais la façade.
+
+    `ServiceAdressesIndisponibleError` est dicible : la compagnie préfère que
+    l'agent dise « le service d'adresses ne répond pas » plutôt que la phrase
+    muette du 500, qui n'apprend rien à un client à qui l'on va demander de
+    rappeler. Rien ne le tenait à travers HTTP — seule
+    `AdresseIntrouvableError`, une réponse **réussie** et vide, était éprouvée
+    ici, et elle sort d'une tout autre ligne d'`adresses.py`.
+
+    Une seule variable : le statut que rend la BAN. La destination, l'heure et la
+    flotte sont celles du cas nominal, et OSRM répond normalement — c'est son
+    compteur resté à zéro qui dit que le refus vient bien du service d'adresses
+    et non d'un enchaînement plus loin.
+
+    503 plutôt que 400 : ce dernier est le seul statut qu'`adresses.py` classe
+    autrement, en « faire répéter l'adresse », et l'employer ici éprouverait
+    l'autre branche.
+
+    Ce que ce test n'établit pas : les onze autres chemins qui lèvent cette
+    classe — corps illisible, score hors bornes, coordonnée inexploitable. Ils
+    sont dans `test_adresses.py` ; ici on tient le code de retour et le fait que
+    la phrase arrive entière.
+    """
+    itineraires = simuler_services(
+        reponse_ban=lambda requete: httpx.Response(503),
+    )
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/disponibilites",
+            json={
+                "depart": BASTILLE,
+                "destination": GARE_DE_LYON,
+                "heure_souhaitee": "2026-06-03T16:00:00",
+            },
+        )
+
+    assert reponse.status_code == 409, reponse.text
+    message = reponse.json()["message"]
+    assert "service d'adresses" in message
+    # Une phrase, pas une trace, et pas la panne muette du 500.
+    assert "Error" not in message
+    assert MESSAGE_PANNE not in reponse.text
+    assert reponse.json().keys() == {"message"}
+    assert itineraires.call_count == 0, (
+        "le refus doit tomber sur les adresses, avant tout calcul d'itinéraire"
+    )
+
+
+@respx.mock
+async def test_un_osrm_hors_service_est_un_refus_a_dire_et_non_une_panne_muette(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """Le pendant du test ci-dessus, côté itinéraires, et il manquait aussi.
+
+    `ServiceTrajetsIndisponibleError` est l'autre classe dicible du lot 1 : elle
+    hérite de `TrajetError` pour dire d'où vient l'échec et de `DicibleError`
+    pour dire ce qu'on en fait. Rien ne tenait cette seconde moitié à travers la
+    façade — la retirer de l'héritage rendait 500 sans qu'aucun test bronche.
+
+    Une seule variable : le statut que rend OSRM. La BAN répond normalement, et
+    la flotte est celle du cas nominal.
+
+    La route d'itinéraire est reconfigurée **par l'objet rendu**, jamais par un
+    second `respx.get` sur le même motif : celui-ci rendrait la même route et son
+    compteur, et la redemander sans `.mock()` la viderait — le test échouerait
+    alors sur une réponse illisible plutôt que sur ce qu'il interroge.
+
+    Ce que ce test n'établit pas : les autres formes de panne d'OSRM — corps
+    illisible, code d'erreur, durée hors bornes —, ni le classement de
+    `ItineraireIntrouvableError`, qui est un refus d'une tout autre nature.
+    """
+    itineraires = simuler_services()
+    itineraires.mock(return_value=httpx.Response(500))
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/disponibilites",
+            json={
+                "depart": BASTILLE,
+                "destination": GARE_DE_LYON,
+                "heure_souhaitee": "2026-06-03T16:00:00",
+            },
+        )
+
+    assert reponse.status_code == 409, reponse.text
+    assert reponse.json() == {"message": MESSAGE_INDISPONIBLE}
+    assert MESSAGE_PANNE not in reponse.text
+    assert itineraires.call_count > 0, "OSRM n'a même pas été interrogé"
 
 
 async def test_une_panne_ne_dit_rien_de_la_panne(
@@ -977,6 +1343,45 @@ async def test_une_erreur_de_routage_parle_la_meme_langue_que_les_autres(
 
     assert reponse.status_code == code
     assert reponse.json() == {"message": MESSAGE_DEMANDE_ILLISIBLE}
+
+
+async def test_un_echec_serveur_relaye_en_http_n_accuse_pas_l_appelant(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Le message suit le code, il ne le contredit pas.
+
+    `_sur_erreur_http` conservait le statut de l'exception et rendait toujours
+    « je n'ai pas compris la demande ». Sur 404 et 405 c'est juste ; sur un 5xx,
+    l'appelant s'entendait reprocher sa demande pour une faute du backend — le
+    repli qui invente une réponse, appliqué à l'envers.
+
+    Aucun chemin du dépôt ne lève un `HTTPException` en 5xx aujourd'hui : la
+    dépendance injectée ici tient lieu du middleware ou de la dépendance qui le
+    ferait demain. C'est aussi pourquoi la garde valait une ligne plutôt qu'une
+    discussion.
+    """
+
+    def tomber() -> None:
+        raise StarletteHTTPException(status_code=503, detail="dépendance en vrac")
+
+    app = creer_app(fabrique=sessions_independantes, settings=reglages())
+    app.dependency_overrides[api._reglages] = tomber
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(
+            transport=transport, base_url=f"http://{HOTE_API}", headers=PORTEUR
+        ) as appelant:
+            with caplog.at_level(logging.ERROR, logger="taxi.api"):
+                reponse = await appelant.post(
+                    "/courses/recherche", json={"telephone": "+33600000001"}
+                )
+
+    assert reponse.status_code == 503
+    assert reponse.json() == {"message": MESSAGE_PANNE}
+    # L'exploitant doit pouvoir la retrouver, le client n'en entend rien.
+    assert "dépendance en vrac" in caplog.text
+    assert "dépendance en vrac" not in reponse.text
 
 
 async def test_un_identifiant_de_chauffeur_absurde_est_refuse_avant_tout_appel(
@@ -1492,6 +1897,38 @@ async def test_un_jeton_configure_avec_des_espaces_ouvre_quand_meme(
     assert reponse.status_code == 200, reponse.text
 
 
+async def test_un_jeton_valable_borde_d_espaces_dans_l_entete_ouvre_quand_meme(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le miroir du test précédent, côté en-tête reçu — et il manquait.
+
+    `_jeton_presente` fait `entete.partition(" ")` puis `valeur.strip()`, et ce
+    `strip` n'était tué par rien : sur tous les cas éprouvés jusqu'ici il ne
+    changeait pas le verdict. `"Bearer "` donne `""`, qui échoue de toute façon
+    la comparaison ; un jeton faux reste faux qu'on le nettoie ou non. Il ne
+    décide que d'un cas, celui-ci : un jeton **valable** bordé d'espaces dans
+    l'en-tête, qui sans lui rendrait 401 sur un appel parfaitement correct.
+
+    Le doublement de l'espace après le schéma est délibéré : `partition` coupe au
+    premier, donc le second reste en tête de la valeur, et un `strip` qui ne
+    porterait que sur la fin ne le retirerait pas. Les deux bords sont ainsi
+    éprouvés par le même appel, qui ne fait varier qu'une chose — la façon dont
+    le jeton est présenté.
+
+    Ce que ce test n'établit pas : le nettoyage du jeton **configuré**, qui vit
+    dans `config.py` et a son propre test juste au-dessus. Ce sont deux gardes
+    distinctes, et les confondre en laisserait une sans témoin.
+    """
+    async with ouvrir_api(
+        sessions_independantes, porteur={"Authorization": f"Bearer  {JETON} "}
+    ) as appelant:
+        reponse = await appelant.post(
+            "/courses/recherche", json={"telephone": "+33600000001"}
+        )
+
+    assert reponse.status_code == 200, reponse.text
+
+
 @pytest.mark.parametrize("schema", ["Bearer", "bearer", "BEARER"])
 async def test_le_nom_du_schema_est_insensible_a_la_casse(
     sessions_independantes: async_sessionmaker[AsyncSession], schema: str
@@ -1727,7 +2164,11 @@ async def test_une_trace_porte_ses_arguments_sa_reponse_et_sa_duree(
     assert json.loads(trace.reponse)["debut"] == heure_locale(17)
     assert trace.duree_ms is not None and trace.duree_ms >= 0
     assert trace.course_id == posee["course_id"]
-    assert trace.horodatage.tzinfo is not None
+    # `is not None` passait sur n'importe quel fuseau, alors que la convention du
+    # dépôt est l'UTC explicite : c'est en UTC que les instants sont stockés, et
+    # une trace relue dans un autre fuseau ferait mentir le journal d'une heure
+    # deux fois par an.
+    assert trace.horodatage.tzinfo is UTC
 
 
 async def test_la_duree_tracee_est_une_duree_en_millisecondes(
@@ -1841,38 +2282,67 @@ def test_chaque_alias_refuse_ce_qui_depasse_sa_borne(alias: Any, borne: int) -> 
     "alias", [alias for alias, _ in ALIAS_ET_BORNES], ids=NOMS_D_ALIAS
 )
 def test_chaque_alias_nettoie_ses_bords_et_refuse_le_vide(alias: Any) -> None:
-    """`_nettoyer` n'était tué que sur `Telephone` et `CleIdempotence`.
+    """Le nettoyage n'était tué que sur `Telephone` et `CleIdempotence`.
 
     Le retirer de `Prenom`, `Libelle` ou `NomChauffeur` ne faisait rien tomber.
-    Ce test impose aux cinq alias le même comportement de frontière ; ce que
-    chacun protège en aval, en revanche, diffère, et il faut le dire pour ne pas
-    laisser croire à une garde uniforme.
+    Il est porté par `strip_whitespace=True` et `min_length=1` de `_texte`, qui
+    ont remplacé un `AfterValidator` au traitement de S19. Ce test impose aux
+    cinq alias le même comportement de frontière ; ce que chacun protège en aval,
+    en revanche, diffère, et il faut le dire pour ne pas laisser croire à une
+    garde uniforme.
 
     **Le refus du vide.** Sur `Telephone`, `Prenom` et `CleIdempotence`, `" "`
-    descendrait jusqu'aux opérations, qui lèvent une `ValueError`
-    (`operations.py:848-851`, `_cle_valide`) — indicible, donc 500 sur une demande
-    simplement mal remplie. Sur `Libelle` et `NomChauffeur`, non : le domaine les
-    rattrape en refus dicibles, `DemandeAdresseInvalideError` et
-    `PropositionInvalideError`, tous deux rendus en 409 avec une phrase correcte.
-    Trois alias sur cinq, donc, et c'est déjà le constat I11 — le vide est refusé
-    à deux endroits avec deux classements.
+    descendrait jusqu'aux opérations, qui lèvent une `FauteAppelantError` — un
+    422 aussi, mais sans le détail des champs que Pydantic met au journal. Sur
+    `Libelle` et `NomChauffeur`, non : le domaine les rattrape en refus dicibles,
+    `DemandeAdresseInvalideError` et `PropositionInvalideError`, tous deux rendus
+    en 409 avec une phrase correcte.
 
-    **Le `strip`.** Sa portée a rétréci à la revue E1 : `_chauffeur_propose`
-    normalise désormais les deux côtés de sa comparaison, donc le retirer de
-    `NomChauffeur` ne rouvre plus le chauffeur irréservable. Il reste décisif sur
-    `CleIdempotence`, où `"appel-42 "` et `"appel-42"` doivent désigner le même
-    rejeu, et sur `Telephone`, qui est la clé de recherche d'un client. Sur
-    `Prenom`, `Libelle` et `NomChauffeur`, il ne tient plus qu'une frontière
-    uniforme — ce qui vaut d'être imposé, mais ne protège aucun défaut nommé.
+    **Le nettoyage des bords.** Sa portée a rétréci à la revue E1 :
+    `_chauffeur_propose` normalise désormais les deux côtés de sa comparaison,
+    donc le retirer de `NomChauffeur` ne rouvre plus le chauffeur irréservable. Il
+    reste décisif sur `CleIdempotence`, où `"appel-42 "` et `"appel-42"` doivent
+    désigner le même rejeu, et sur `Telephone`, qui est la clé de recherche d'un
+    client. Sur `Prenom`, `Libelle` et `NomChauffeur`, il ne tient plus qu'une
+    frontière uniforme — ce qui vaut d'être imposé, mais ne protège aucun défaut
+    nommé.
 
-    La valeur reste courte : la borne haute juge la chaîne **avant** nettoyage,
-    et l'éprouver ici mêlerait les deux gardes.
+    La valeur reste courte pour ne pas dupliquer
+    `test_chaque_alias_borne_la_valeur_nettoyee_et_non_la_brute`, qui éprouve
+    l'interaction des deux gardes : depuis S19, la borne juge la valeur
+    **nettoyée**, et c'est lui qui le tient.
     """
     adaptateur = TypeAdapter(alias)
 
     assert adaptateur.validate_python("  valeur  ") == "valeur"
     with pytest.raises(ValidationError):
         adaptateur.validate_python("   ")
+
+
+@pytest.mark.parametrize(("alias", "borne"), ALIAS_ET_BORNES, ids=NOMS_D_ALIAS)
+def test_chaque_alias_borne_la_valeur_nettoyee_et_non_la_brute(
+    alias: Any, borne: int
+) -> None:
+    """L'ordre des deux gardes, et il était inversé.
+
+    `Field(max_length=…)` juge la valeur **brute** en Pydantic v2 ; un
+    `AfterValidator` de nettoyage ne passe qu'ensuite. Une clé de 80 caractères
+    suivie d'un espace était donc refusée en 422 pour dépassement, alors qu'elle
+    en vaut 80 une fois nettoyée — et la docstring du nettoyage promettait
+    pourtant que `"appel-42 "` et `"appel-42"` sont une seule et même clé.
+
+    `StringConstraints(strip_whitespace=True, …)` nettoie d'abord. Ce test le
+    tient : une valeur pile à la borne, bordée d'espaces, doit passer et rendre
+    sa forme nettoyée. Avec l'ancien ordre elle levait `string_too_long`.
+    """
+    adaptateur = TypeAdapter(alias)
+    pile = "x" * borne
+
+    assert adaptateur.validate_python(f"  {pile}  ") == pile
+    # Et la borne s'applique quand même, sur la valeur nettoyée : le nettoyage
+    # ne doit pas devenir un moyen de la contourner.
+    with pytest.raises(ValidationError):
+        adaptateur.validate_python(f"  {'x' * (borne + 1)}  ")
 
 
 @respx.mock
@@ -2008,6 +2478,50 @@ async def test_une_trace_impossible_a_ecrire_ne_prive_pas_le_client_de_sa_repons
     assert reponse.status_code == 200, reponse.text
     assert reponse.json() == {"courses": []}
     assert "Trace de retrouver_courses non écrite" in caplog.text
+
+
+async def test_une_trace_reussie_sans_reponse_est_signalee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Le seul silence que `_consigner` ne couvrait pas.
+
+    `Trace` laisse représentable « réussi, et rien à dire » : rien n'oblige une
+    route à poser `trace.reponse`, et celle qui l'oublie écrit une ligne réussie
+    et muette — indistinguable d'une réponse volontairement vide. Le type ne peut
+    pas mieux : `Trace` se remplit au fur et à mesure, et l'oubli n'est visible
+    qu'à la fin. C'est donc un avertissement qui nomme le cas.
+
+    Éprouvé sur `_consigner` directement, sans passer par une route : aucune des
+    cinq ne produit ce cas, et en fabriquer une qui le produise reviendrait à
+    écrire le bug pour le tester. Le témoin — une trace qui, elle, porte sa
+    réponse — établit que l'avertissement suit la condition et n'est pas posé
+    sans elle.
+    """
+    with caplog.at_level(logging.WARNING, logger="taxi.api"):
+        await api._consigner(
+            sessions_independantes,
+            "retrouver_courses",
+            {"telephone": "+33600000001"},
+            api.Trace(),
+            debut=monotonic(),
+            echec=None,
+        )
+    assert "sans réponse" in caplog.text
+
+    caplog.clear()
+    portante = api.Trace()
+    portante.reponse = CRENEAU_RENDU
+    with caplog.at_level(logging.WARNING, logger="taxi.api"):
+        await api._consigner(
+            sessions_independantes,
+            "retrouver_courses",
+            {"telephone": "+33600000001"},
+            portante,
+            debut=monotonic(),
+            echec=None,
+        )
+    assert "sans réponse" not in caplog.text
 
 
 async def test_un_appel_annule_ne_tente_pas_d_ecrire_de_trace(

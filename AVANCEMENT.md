@@ -255,6 +255,18 @@ avant que le précédent soit entièrement coché.
       explicite ce que le résolveur déduirait, pour que `fastapi>=0.115` cesse de
       désigner un intervalle dont le début est inutilisable ici. Le supprimer ne
       casserait donc rien — et c'est pourquoi il est consigné ici.
+      Septième garde, venue de la revue E1 (point S8) : `DUREE_IGNOREE`, la durée
+      que la façade REST met dans la `Proposition` qu'elle tend à `reserver`.
+      Celui-ci ne la lit jamais — il mesure la sienne, après son contrôle de
+      rejeu —, et `Proposition` ne valide pas ce champ. La remplacer par
+      `timedelta(0)`, ou par n'importe quoi d'autre, laisse la suite entière
+      verte : la valeur est purement documentaire. Aucun test ne peut la tuer
+      sans éprouver une propriété que le code n'a pas.
+      Ce qui la rend nécessaire est le refus de `CreneauRetenu` d'exposer un
+      `duree_s` : une durée reprise de l'appelant ferait écrire une course qui
+      ment sur la sienne. Le nom est donc le seul dispositif — le jour où
+      `reserver` relira ce champ, c'est lui qui dira que la valeur est fausse.
+      Ne pas écrire ce test ; ne pas remplacer la constante par un littéral.
 
 ## Lot 8 — Téléphonie et mise en ligne
 
