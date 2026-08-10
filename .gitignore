@@ -7,6 +7,12 @@ CLAUDE-SECURITY-*
 Consigne.txt
 a faire.txt
 
+# Carnets de revue de fin d'epic. Non suivis à dessein : ils vivent le temps
+# d'un jalon, et la relecture adverse du tour suivant les relirait en entier.
+review-pr.md
+ui-ux.md
+security.md
+
 # Secrets
 .env
 .env.local

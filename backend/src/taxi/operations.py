@@ -28,10 +28,10 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
-from taxi.adresses import Adresse
+from taxi.adresses import rechercher_adresse
 from taxi.config import Settings, get_settings
 from taxi.db import transaction_ecriture
-from taxi.erreurs import DicibleError
+from taxi.erreurs import DicibleError, FauteAppelantError
 from taxi.models import (
     Chauffeur,
     Client,
@@ -116,6 +116,17 @@ MESSAGE_TROP_DE_DEMANDES = (
     "en même temps."
 )
 MESSAGE_COURSE_INTROUVABLE = "Je ne retrouve pas cette course dans le planning."
+# « Je ne retrouve pas » et non « n'est plus » : l'identifiant peut n'avoir
+# jamais désigné personne, et affirmer une présence passée serait inventer une
+# cause. « N'est plus » empiétait en outre sur `ChauffeurIndisponibleError`, où
+# il y a quelqu'un de bien réel à désigner.
+MESSAGE_CHAUFFEUR_INCONNU = (
+    "Je ne retrouve pas ce chauffeur au planning, je vais chercher une autre "
+    "disponibilité."
+)
+MESSAGE_PROPOSITION_INCOHERENTE = (
+    "Cette proposition ne correspond pas au planning, je vais en rechercher une autre."
+)
 MESSAGE_COURSE_ANNULEE = "Cette course a été annulée, il faut en réserver une nouvelle."
 # Ne nomme aucune cause : la garde se déclenche sur quatre états — course
 # absente, annulée, terminée, ou déplacée depuis. Dire « elle a été annulée »
@@ -163,14 +174,55 @@ class TropDeDemandesError(OperationError):
     """
 
 
+class PropositionInvalideError(OperationError):
+    """La proposition ne décrit pas un chauffeur de la flotte.
+
+    Sœur de `CourseIntrouvableError`, et pour la même raison : depuis le lot 3,
+    la proposition ne survit pas à l'aller-retour réseau et se reconstruit depuis
+    du JSON. Son contenu est alors une donnée d'appelant, pas une valeur que ce
+    module vient de produire — une proposition fausse est une réponse à
+    formuler, pas un bug à corriger.
+
+    Deux refus, un seul effet pour le client : l'identifiant ne désigne personne,
+    ou il désigne quelqu'un d'autre que le nom qui l'accompagne. Le second n'est
+    pas cosmétique — l'agent vient d'annoncer « ce sera Karim » au client, et une
+    proposition recopiée de travers poserait la course chez Sonia sans que rien
+    ne l'arrête.
+
+    **Les deux sont dicibles, et le second l'est autant que le premier.** La
+    contradiction entre l'identifiant et le nom a l'air d'une faute d'appelant,
+    donc d'une `FauteAppelantError` rendue en 422 muet, comme
+    `CleReutiliseeError`. Trois raisons de ne pas l'y ranger. Le site du refus ne
+    distingue pas la recopie de travers d'un renommage en base survenu entre la
+    recherche et l'accord du client, où personne n'a fauté. L'autre refus porte
+    la même ambiguïté en sens inverse : un chauffeur ne se supprime pas, il se
+    désactive — `planning.py` en fait une règle —, donc un identifiant qui ne
+    désigne personne est plus sûrement inventé que ranci, et classer sur la faute
+    supposée les échangerait plutôt qu'il ne les séparerait. Surtout, la
+    frontière du dépôt n'est pas « d'où vient la donnée » mais « le client
+    peut-il y faire quelque chose » : les deux messages annoncent une nouvelle
+    recherche, que l'agent enchaîne pendant l'appel. Un 422 muet la lui
+    retirerait dans les deux cas où il n'y avait rien à corriger.
+
+    Distincte de `ChauffeurIndisponibleError`, qui nomme un chauffeur bien réel
+    mais retiré du service : là il y a quelqu'un à désigner, ici la proposition
+    elle-même ne tient pas.
+    """
+
+
 class CourseIntrouvableError(OperationError):
     """Aucune course ne porte cet identifiant.
 
-    Un refus, et non une `ValueError` comme l'est un chauffeur inconnu dans
-    `reserver` : la proposition y venait de ce module, alors qu'un `course_id`
-    vient de l'extérieur — l'agent le tient de `retrouver_courses`, et l'API du
-    lot 3 le recevra d'un appelant qui n'a rien à prouver. Un identifiant faux
-    est donc une réponse à formuler, pas un bug à corriger.
+    Un refus **dicible**, parce qu'un `course_id` vient de l'extérieur : l'agent
+    le tient de `retrouver_courses`, et la façade REST le reçoit d'un appelant qui
+    n'a rien à prouver. Un identifiant faux est donc une réponse à formuler, pas
+    un bug à corriger, et le client peut l'entendre.
+
+    Sœur de `PropositionInvalideError`, qui dit la même chose du chauffeur d'une
+    proposition — et non de `FauteAppelantError`, qui range ce dont le client n'a
+    rien à savoir. La frontière n'est pas « d'où vient la donnée » mais « le
+    client peut-il y faire quelque chose » : une course qu'il ne retrouve pas,
+    oui ; un instant sans fuseau, non.
     """
 
 
@@ -254,12 +306,42 @@ class Proposition(_Intervalle):
     Le chauffeur est rendu par identifiant et par nom, pas par son objet ORM :
     l'agent vocal a besoin du nom pour le dire, `reserver` de l'identifiant pour
     écrire, et un objet détaché de sa session ne survit ni à l'un ni à l'autre.
+
+    **C'est aussi un type d'entrée**, et c'est ce qui justifie les gardes
+    ci-dessous. Elle sert de résultat à `chercher_disponibilite`, mais depuis le
+    lot 3 elle ne survit pas à l'aller-retour réseau : la façade la reconstruit
+    depuis du JSON avant de la tendre à `reserver`. Son contenu est donc une
+    donnée d'appelant, et les invariants qui la rendent utilisable vivaient
+    ailleurs — un dans `reserver`, un dans un `Field` de la façade REST. Le lot 5
+    aurait dû redéclarer le second.
+
+    Ce que ces gardes ne remplacent pas : « ce chauffeur existe » demande la base
+    et reste dans `_chauffeur_propose`. Un `__post_init__` n'a pas de session, et
+    l'existence n'est pas un invariant du type mais un fait du monde.
     """
 
     debut: datetime
     duree: timedelta
     chauffeur_id: int
     chauffeur_nom: str
+
+    def __post_init__(self) -> None:
+        # Même idiome que `Disponibilites` et `Point`, autre classement : ces
+        # deux-là ne sont construits que par le dépôt, celle-ci l'est par un
+        # appelant. D'où `FauteAppelantError` — indicible, mais pas une panne.
+        if self.debut.tzinfo is None:
+            raise FauteAppelantError(
+                f"instant naïf refusé : {self.debut!r} ; "
+                "fournir un datetime avec fuseau"
+            )
+        # `Field(ge=1)` de la façade REST dit déjà la même chose et doit rester :
+        # il rend 422 sur une demande mal formée, là où cette garde-ci rend le
+        # même code par la famille d'erreurs. Le doublon n'en est pas un — l'un
+        # protège une route, l'autre le type, et le lot 5 n'aura que le second.
+        if self.chauffeur_id < 1:
+            raise FauteAppelantError(
+                f"identifiant de chauffeur absurde : {self.chauffeur_id!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,6 +359,9 @@ class Disponibilites:
     motif: str | None = None
 
     def __post_init__(self) -> None:
+        # Une `ValueError` nue, et non une `FauteAppelantError` : personne ne
+        # construit ce type depuis l'extérieur, il est rendu par ce module. Un
+        # couple incohérent est un bug du dépôt, et le 500 est la bonne réponse.
         if self.propositions and self.motif is not None:
             raise ValueError(
                 "des propositions et un motif : le motif n'explique rien ici"
@@ -370,6 +455,54 @@ class CourseTrouvee(_Intervalle):
     chauffeur_nom: str
 
 
+async def duree_de_course(
+    depart: Point,
+    destination: Point,
+    *,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> timedelta:
+    """Combien de temps dure la course entre ces deux points, ou pourquoi non.
+
+    Extraite parce que `reserver` en a besoin autant que `chercher_disponibilite`
+    — et il en a besoin parce qu'il ne reprend pas la durée de son appelant : elle
+    décide de l'occupation du chauffeur, donc de la règle de conflit, et reprise
+    d'un appelant elle ferait écrire une course qui ment sur sa propre durée. Les
+    deux refus ci-dessous étaient écrits dans `chercher_disponibilite` ; les y
+    laisser en aurait fait une seconde version dans `reserver`.
+
+    Aucune façade ne l'appelle, ni ne devrait : elles n'ont pas de durée à
+    mesurer, seulement une demande à transmettre. Le nom reste sans souligné
+    parce qu'il nomme une opération du domaine et non un détail d'implémentation
+    — mais il n'a, à ce jour, aucun appelant hors de ce module.
+
+    **« Même endroit » se tranche sur les coordonnées, jamais sur la durée.**
+    OSRM rattache chaque point au nœud routier le plus proche : deux adresses
+    distinctes de la même rue peuvent s'y confondre et rendre zéro. `trajets.py`
+    documente ce faux positif comme déjà observé — « le client qui rappelait pour
+    son retour s'entendait dire "le départ et la destination sont au même
+    endroit", à propos d'une course dont les deux bouts sont distants de
+    900 mètres ».
+
+    Points distincts et durée nulle, c'est donc l'autre cause : OSRM ne sait pas
+    répondre, et ce n'est pas la faute du client. Deux phrases, et un
+    avertissement au journal sans quoi l'exploitant ne verrait jamais passer le
+    cas.
+    """
+    if depart == destination:
+        raise OperationError(MESSAGE_MEME_ENDROIT)
+
+    duree = await duree_trajet(depart, destination, settings=settings, client=client)
+    if duree < timedelta(seconds=1):
+        _journal.warning(
+            "OSRM rend une durée nulle entre deux points distincts (%r → %r)",
+            depart,
+            destination,
+        )
+        raise OperationError(MESSAGE_TRAJET_INCALCULABLE)
+    return duree
+
+
 async def chercher_disponibilite(
     session: AsyncSession,
     depart: Point,
@@ -457,12 +590,12 @@ async def chercher_disponibilite(
     réellement balayée, jamais celle qu'on avait prévu de balayer.
     """
     if heure_souhaitee.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {heure_souhaitee!r} ; "
             "fournir un datetime avec fuseau"
         )
     if instant_reference is not None and instant_reference.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {instant_reference!r} ; "
             "fournir un datetime avec fuseau"
         )
@@ -497,28 +630,7 @@ async def chercher_disponibilite(
     # Avant toute lecture du planning : sans durée de course, aucun créneau ne se
     # construit, et une panne d'OSRM ici doit se dire tout de suite plutôt qu'au
     # bout de trois chauffeurs vérifiés.
-    # « Même endroit » se tranche sur les coordonnées, jamais sur la durée. OSRM
-    # rattache chaque point au nœud routier le plus proche : deux adresses
-    # distinctes de la même rue peuvent s'y confondre et rendre zéro. `trajets.py`
-    # documente ce faux positif comme déjà observé — « le client qui rappelait
-    # pour son retour s'entendait dire "le départ et la destination sont au même
-    # endroit", à propos d'une course dont les deux bouts sont distants de
-    # 900 mètres ». Le contrôle a migré ici ; sans cette ligne, le faux positif
-    # aurait migré avec lui.
-    if depart == destination:
-        raise OperationError(MESSAGE_MEME_ENDROIT)
-
-    duree = await duree_trajet(depart, destination, settings=reglages, client=client)
-    if duree < timedelta(seconds=1):
-        # Points distincts, durée nulle : c'est OSRM qui ne sait pas répondre,
-        # pas le client qui se trompe. Deux causes, deux phrases — et un
-        # avertissement, sans quoi l'exploitant ne verrait jamais passer le cas.
-        _journal.warning(
-            "OSRM rend une durée nulle entre deux points distincts (%r → %r)",
-            depart,
-            destination,
-        )
-        raise OperationError(MESSAGE_TRAJET_INCALCULABLE)
+    duree = await duree_de_course(depart, destination, settings=reglages, client=client)
 
     chauffeurs = list(
         (
@@ -713,8 +825,8 @@ async def reserver(
     fabrique: async_sessionmaker[AsyncSession],
     telephone: str,
     prenom: str,
-    depart: Adresse,
-    destination: Adresse,
+    depart: str,
+    destination: str,
     proposition: Proposition,
     *,
     settings: Settings | None = None,
@@ -730,19 +842,48 @@ async def reserver(
     exige une session vierge. Réutiliser la session de l'appelant obligerait à la
     rembobiner, ce qui annulerait ce qu'il y aurait commencé.
 
-    **Les adresses, et non des points.** La course stocke un libellé, celui que
-    l'agent relira au client — « votre course du 8 août, 12 rue du Faubourg
-    Saint-Antoine ». `chercher_disponibilite` n'a besoin que de la géométrie et
-    prend des `Point` ; ici il faut aussi ce qui sera dit.
+    **Les libellés dictés, et non des adresses résolues.** La course stocke un
+    libellé — celui que l'agent relira au client, « votre course du 8 août, 12 rue
+    du Faubourg Saint-Antoine » — et `chercher_disponibilite`, qui n'a besoin que
+    de la géométrie, prend des `Point`. Ici il faut aussi ce qui sera dit, donc
+    l'adresse entière ; mais c'est **cette fonction** qui la demande à la BAN, et
+    non son appelant.
 
-    **La durée est tronquée à la seconde avant tout.** `duree_trajet_s` est un
-    entier : garder les microsecondes rendues par OSRM ferait vérifier une durée
-    et en écrire une autre. La troncature raccourcit la course, donc elle ne peut
-    pas créer un conflit que la vérification aurait manqué.
+    Deux raisons, et la première seule suffirait. La clé d'idempotence est lue
+    ci-dessous, avant tout appel réseau : une façade qui résoudrait les adresses
+    avant d'entrer ici ferait payer la BAN à chaque rejeu, et surtout ferait
+    répondre « le service d'adresses ne répond pas » à propos d'une course déjà au
+    planning le jour où la BAN est en panne — la réponse trompeuse que la clé
+    existe pour supprimer. Vérifié : c'était le cas jusqu'au lot 3.
+
+    Et l'empreinte doit porter ce que le client a demandé, jamais ce qu'un service
+    en a dérivé. Le libellé normalisé par la BAN change dès qu'elle révise son
+    référentiel, et l'empreinte refuserait alors un rejeu légitime avec un message
+    qui accuse l'appelant. C'est le libellé dicté qui identifie la demande.
+
+    Corollaire : aucune coordonnée ne franchit cette signature. Un appelant ne
+    peut plus poser une course ailleurs qu'à l'adresse qu'il nomme, et la garantie
+    ne repose plus sur la discipline de la façade mais sur le type.
+
+    **La durée est mesurée ici, pas reprise de la proposition.** Depuis le lot 3,
+    celle-ci revient d'un aller-retour réseau : sa durée est une donnée
+    d'appelant, et c'est elle qui décide de l'occupation du chauffeur. La mesure
+    a lieu **après** le contrôle de rejeu, pour qu'un rejeu ne paie jamais OSRM
+    ni ne se voie refuser sur une panne d'itinéraire — la course est posée depuis
+    le premier appel, il n'y a rien à mesurer. `proposition.duree` reste
+    l'information rendue à l'appelant par la recherche ; elle n'écrit rien.
+
+    Elle est tronquée à la seconde : `duree_trajet_s` est un entier, et garder
+    les microsecondes rendues par OSRM ferait vérifier une durée et en écrire une
+    autre. La troncature raccourcit la course, donc elle ne peut pas créer un
+    conflit que la vérification aurait manqué.
 
     **Les refus, tous dicibles.** `RejeuPerimeError` si la clé est connue mais
-    que la course a changé depuis, `ConflitCreneauError` si le créneau n'est
-    plus tenable — c'est le cas nominal quand un autre appel a gagné la course —,
+    que la course a changé depuis, `PropositionInvalideError` si la proposition
+    nomme un chauffeur qui n'existe pas ou que son nom contredit son identifiant
+    — elle vient de l'extérieur depuis le lot 3 —, `ConflitCreneauError` si le
+    créneau n'est plus tenable — c'est le cas nominal quand un autre appel a
+    gagné la course —,
     `ChauffeurIndisponibleError` si le chauffeur a été retiré du service entre la
     recherche et l'accord du client, `CreneauPrisError` quand la collision est
     rattrapée par l'index unique plutôt que par la règle, et
@@ -781,18 +922,26 @@ async def reserver(
     numero = telephone.strip()
     nom = prenom.strip()
     if not numero:
-        raise ValueError("téléphone vide : la course serait irretrouvable")
+        raise FauteAppelantError("téléphone vide : la course serait irretrouvable")
     if not nom:
-        raise ValueError("prénom vide : l'agent n'aurait personne à nommer")
+        raise FauteAppelantError("prénom vide : l'agent n'aurait personne à nommer")
 
-    creneau = Creneau(
-        debut=proposition.debut,
-        duree=timedelta(seconds=int(proposition.duree.total_seconds())),
-        depart=Point(latitude=depart.latitude, longitude=depart.longitude),
-        destination=Point(
-            latitude=destination.latitude, longitude=destination.longitude
-        ),
-    )
+    # Nettoyés comme le téléphone et le prénom, et pour la même raison : ils
+    # entrent dans l'empreinte. Sans cela, `" Bastille "` et `"Bastille"` feraient
+    # deux empreintes pour une seule demande, et le rejeu du second se verrait
+    # refuser sa propre course — le défaut que cette fonction vient de fermer,
+    # rouvert par la porte d'à côté. La façade REST nettoie déjà par son alias
+    # Pydantic ; c'est un `strip` de la couche HTTP, et le domaine ne s'y fie pas.
+    # Le vide n'est pas refusé ici : `rechercher_adresse` le fait plus bas, et son
+    # refus est dicible là où une `ValueError` serait une panne annoncée.
+    depart_dit = depart.strip()
+    destination_dit = destination.strip()
+
+    # Le fuseau de `proposition.debut` était vérifié ici, parce que le créneau se
+    # construit après le contrôle de rejeu et laisserait `_empreinte` puis un
+    # appel à OSRM s'exécuter sur un instant naïf. La garde est montée dans
+    # `Proposition.__post_init__` : elle porte sur le type, donc sur toutes les
+    # façades, et une proposition naïve ne se construit plus du tout.
 
     # Les bornes de `chercher_disponibilite`, rejouées ici parce qu'une
     # proposition rancit : l'agent en propose une à 14 h 10, le client hésite six
@@ -804,7 +953,7 @@ async def reserver(
     # `astimezone` sur un instant naïf suppose silencieusement l'heure locale de
     # la machine, ce qui décalerait les deux bornes de deux heures en été.
     if instant_reference is not None and instant_reference.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {instant_reference!r} ; "
             "fournir un datetime avec fuseau"
         )
@@ -821,8 +970,9 @@ async def reserver(
     # instant naïf sont des fautes de l'appelant, et un rejeu ne doit pas les
     # masquer.
     #
-    # C'est aussi ce qui évite les deux appels à OSRM de la passe 1 — mais ce
-    # n'est que le bénéfice secondaire, pas la raison de l'ordre.
+    # C'est aussi ce qui évite tout appel à OSRM — la mesure de durée juste en
+    # dessous, et les deux de la passe 1 — mais ce n'est que le bénéfice
+    # secondaire, pas la raison de l'ordre.
     # Calculée sans condition, comme dans `deplacer` et `annuler`. Une garde
     # évitait un sha256 sur les appels sans clé, au prix d'une chaîne vide qui ne
     # voulait rien dire et d'une structure différente des deux autres opérations
@@ -831,9 +981,14 @@ async def reserver(
         {
             "telephone": numero,
             "prenom": nom,
-            "depart": depart.libelle,
-            "destination": destination.libelle,
-            "debut": creneau.debut,
+            # Les libellés **dictés**, pas ceux que la BAN en dérive : elle peut
+            # réviser son avis entre deux appels sans que la demande ait changé
+            # d'un mot, et l'empreinte refuserait alors un rejeu légitime en
+            # accusant l'appelant. C'est aussi pourquoi elle est calculée avant
+            # toute résolution — un rejeu ne doit rien coûter au réseau.
+            "depart": depart_dit,
+            "destination": destination_dit,
+            "debut": proposition.debut,
             "chauffeur_id": proposition.chauffeur_id,
         }
     )
@@ -846,12 +1001,90 @@ async def reserver(
                 await _refuser_si_rejeu_perime(relecture, connu)
                 return connu
 
-    _verifier_bornes(creneau, instant, reglages)
+    # **Les deux bornes qui ne demandent que l'heure de départ, avant OSRM.**
+    # Une course d'hier ou à J+40 se refuse sans rien mesurer. Les juger après la
+    # durée ferait entendre « le service de calcul d'itinéraire ne répond pas » à
+    # un client dont la demande n'était de toute façon pas recevable — une cause
+    # inventée, lue à voix haute — et paierait un aller-retour réseau à chaque
+    # demande absurde. La troisième borne, celle qui compare la **fin** à
+    # maintenant, a besoin de la durée et reste plus bas.
+    _verifier_bornes_du_depart(proposition.debut, instant, reglages)
 
     # Passe 1, hors transaction : c'est celle qui parle à OSRM. Elle refuse tôt,
     # avant d'avoir pris le moindre verrou, et remplit le cache pour la seconde.
+    #
+    # Le chauffeur se lit **avant** la mesure, pour la même raison que les bornes
+    # : une proposition qui ne désigne personne n'a pas à coûter un appel réseau,
+    # ni à se voir répondre une panne d'itinéraire à la place de son vrai motif.
     async with fabrique() as lecture:
-        chauffeur = await _chauffeur(lecture, proposition.chauffeur_id)
+        chauffeur = await _chauffeur_propose(lecture, proposition)
+
+        # **Les adresses sont résolues ici**, après la clé, après les bornes et
+        # après le chauffeur — un rejeu, une course d'hier ou une proposition qui
+        # ne désigne personne ne coûtent aucun appel à la BAN, et surtout ne
+        # peuvent plus se voir répondre « le service d'adresses ne répond pas » à
+        # la place de leur vrai motif.
+        #
+        # Dans la session de lecture, comme la mesure d'OSRM juste en dessous, et
+        # ce que le bloc retient pendant ce temps a été mesuré : une connexion du
+        # pool — cinq, plus dix de débordement —, et rien d'autre. Aucune
+        # transaction SQLite n'est ouverte ici, le pilote n'en démarrant une
+        # qu'avant une écriture : vérifié, une course annulée par un appel
+        # concurrent pendant que la BAN répond est vue par la vérification qui
+        # suit, et l'écrivain n'a rien attendu. Les sortir du bloc obligerait à
+        # relire `chauffeur` dans une seconde session — le porter détaché n'étant
+        # pas une option — pour ne rendre qu'une connexion sur quinze.
+        depart_adresse = await rechercher_adresse(
+            depart_dit, settings=reglages, client=client
+        )
+        destination_adresse = await rechercher_adresse(
+            destination_dit, settings=reglages, client=client
+        )
+        # Les bornes de `Point` valent validation des coordonnées. Elles portaient
+        # sur ce que l'appelant fournissait ; elles portent maintenant sur ce que
+        # la BAN rend, qui est le seul chemin par lequel une coordonnée entre.
+        depart_point = Point(
+            latitude=depart_adresse.latitude, longitude=depart_adresse.longitude
+        )
+        destination_point = Point(
+            latitude=destination_adresse.latitude,
+            longitude=destination_adresse.longitude,
+        )
+
+        # **La durée est mesurée ici, et `proposition.duree` est ignorée.** Elle
+        # décide de l'occupation du chauffeur, donc de la règle de conflit :
+        # reprise de l'appelant, un « 60 » recopié à la place de « 600 » ferait
+        # écrire une course réputée finie à 16 h 01 quand le chauffeur roule
+        # jusqu'à 16 h 10, et le créneau suivant serait accordé sans que rien ne
+        # le trahisse — le chevauchement même que `transaction_ecriture` et
+        # l'index unique existent pour empêcher, et qu'aucun des deux ne voit
+        # puisque la ligne écrite ment sur sa propre durée. Depuis le lot 3, la
+        # proposition revient d'un aller-retour réseau : sa durée est une donnée
+        # d'appelant.
+        #
+        # **Après le contrôle de rejeu**, qui reste plus haut : posée dans la
+        # façade, la mesure payait un appel à OSRM sur chaque rejeu, cache froid
+        # compris — et rendait « le service d'itinéraire ne répond pas » à propos
+        # d'une course déjà au planning.
+        #
+        # Une révision d'OSRM entre la recherche et la réservation est admise
+        # sans rien refuser : le créneau est vérifié sur la durée mesurée, et la
+        # `Reservation` rendue la porte. La proposition dit ce qui a été proposé,
+        # cette ligne écrit ce qui est vrai au moment d'écrire.
+        duree = await duree_de_course(
+            depart_point, destination_point, settings=reglages, client=client
+        )
+        # Tronquée à la seconde avant tout : `duree_trajet_s` est un entier, et
+        # garder les microsecondes d'OSRM ferait vérifier une durée puis en
+        # écrire une autre. La troncature raccourcit la course, donc elle ne peut
+        # pas créer un conflit que la vérification aurait manqué.
+        creneau = Creneau(
+            debut=proposition.debut,
+            duree=timedelta(seconds=int(duree.total_seconds())),
+            depart=depart_point,
+            destination=destination_point,
+        )
+        _verifier_bornes(creneau, instant, reglages)
         await verifier_creneau(
             lecture, chauffeur, creneau, settings=reglages, client=client
         )
@@ -879,7 +1112,7 @@ async def reserver(
                 if connu is not None:
                     await _refuser_si_rejeu_perime(ecriture, connu)
                     return connu
-            chauffeur = await _chauffeur(ecriture, proposition.chauffeur_id)
+            chauffeur = await _chauffeur_propose(ecriture, proposition)
             await verifier_creneau(
                 ecriture, chauffeur, creneau, settings=reglages, client=client
             )
@@ -893,12 +1126,16 @@ async def reserver(
             course = Course(
                 client_id=demandeur.id,
                 chauffeur_id=chauffeur_id,
-                depart=depart.libelle,
-                depart_latitude=depart.latitude,
-                depart_longitude=depart.longitude,
-                destination=destination.libelle,
-                destination_latitude=destination.latitude,
-                destination_longitude=destination.longitude,
+                # Le libellé écrit est celui de la BAN, pas le dicté : c'est
+                # l'adresse normalisée que l'agent relira et que le chauffeur
+                # lira. Le dicté ne sert qu'à identifier la demande, dans
+                # l'empreinte.
+                depart=depart_adresse.libelle,
+                depart_latitude=depart_adresse.latitude,
+                depart_longitude=depart_adresse.longitude,
+                destination=destination_adresse.libelle,
+                destination_latitude=destination_adresse.latitude,
+                destination_longitude=destination_adresse.longitude,
                 debut=creneau.debut,
                 duree_trajet_s=int(creneau.duree.total_seconds()),
             )
@@ -941,6 +1178,38 @@ async def reserver(
             erreur.orig,
         )
         raise TropDeDemandesError(MESSAGE_TROP_DE_DEMANDES) from erreur
+
+    # Après la transaction, et pas au moment de l'écriture : entre le `flush` et
+    # le commit il reste `_memoriser`, qui peut échouer et tout annuler. La ligne
+    # dirait alors « Course 7 posée » d'une course qui n'existe pas. Ici la
+    # transaction a tenu, et `reservation.course_id` est un entier déjà détaché —
+    # aucun accès ORM hors transaction, qui rechargerait sur une session fermée.
+    #
+    # `adresses.py` journalise déjà le doute, mais en `info` et sans rien qui le
+    # rattache à une course : personne ne peut relier après coup « la BAN a rendu
+    # le centre de la commune » à « le taxi n'a trouvé personne ». C'est la seule
+    # ligne du dépôt qui les nomme ensemble.
+    #
+    # Un avertissement, pas un refus : `douteuse` n'est pas un oracle. La story
+    # 7.6 a mesuré « gare de lyon paris » à `douteuse=False` sur une adresse
+    # fausse, et « gare du nord » à 0,45 sur une adresse juste. Refuser ici
+    # écarterait des demandes correctes mal dictées, sans que l'agent ait de quoi
+    # rattraper — la branche est au lot 4, story 4.3.
+    #
+    # Le rejeu d'idempotence sort plus haut par `return connu` : il ne repose
+    # aucune course, il n'a donc rien à signaler.
+    for role, adresse in (
+        ("départ", depart_adresse),
+        ("destination", destination_adresse),
+    ):
+        if adresse.douteuse:
+            _journal.warning(
+                "Course %s posée sur une adresse douteuse (%s) : %r, score %.2f",
+                reservation.course_id,
+                role,
+                adresse.libelle,
+                adresse.score,
+            )
     return reservation
 
 
@@ -1013,12 +1282,12 @@ async def deplacer(
     # l'heure locale de la machine — deux heures d'écart en été, sur les deux
     # bornes comme sur le créneau écrit.
     if nouvelle_heure.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {nouvelle_heure!r} ; "
             "fournir un datetime avec fuseau"
         )
     if instant_reference is not None and instant_reference.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {instant_reference!r} ; "
             "fournir un datetime avec fuseau"
         )
@@ -1205,7 +1474,7 @@ async def annuler(
     # Avant tout `astimezone`, qui sur un naïf suppose l'heure locale de la
     # machine : la garde « déjà terminée » porterait deux heures à côté en été.
     if instant_reference is not None and instant_reference.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {instant_reference!r} ; "
             "fournir un datetime avec fuseau"
         )
@@ -1299,13 +1568,13 @@ async def retrouver_courses(
     """
     numero = telephone.strip()
     if not numero:
-        raise ValueError("téléphone vide : il n'y a personne à retrouver")
+        raise FauteAppelantError("téléphone vide : il n'y a personne à retrouver")
 
     # La garde avant la conversion : `astimezone` sur un naïf suppose l'heure
     # locale de la machine sans rien dire, et le filtre porterait deux heures à
     # côté en été.
     if instant_reference is not None and instant_reference.tzinfo is None:
-        raise ValueError(
+        raise FauteAppelantError(
             f"instant naïf refusé : {instant_reference!r} ; "
             "fournir un datetime avec fuseau"
         )
@@ -1366,28 +1635,66 @@ def _verrou_occupe(erreur: OperationalError) -> bool:
 
 
 async def _chauffeur(session: AsyncSession, chauffeur_id: int) -> Chauffeur:
-    """Charge le chauffeur d'une proposition, ou dit que la proposition ment.
+    """Charge le chauffeur d'une course déjà en base, ou dit que la base ment.
 
-    Un identifiant inconnu est une faute de programmation, pas un refus métier :
-    la `Proposition` qui le porte vient de ce module, `chercher_disponibilite`
-    étant aujourd'hui son seul producteur.
+    Un identifiant inconnu est ici une faute de programmation, pas un refus
+    métier : `deplacer` et `annuler` sont les seuls appelants, et le
+    `chauffeur_id` qu'ils passent vient de la course qu'ils viennent de lire.
+    S'il ne désigne personne, c'est la base qui est incohérente — un client n'a
+    rien à en entendre, et l'exploitant tout.
 
-    **Ce raisonnement a une date de péremption, et c'est le lot 3.** Dès que
-    `reserver` est exposé en HTTP, la `Proposition` est reconstruite depuis du
-    JSON entre la recherche et la réservation — elle ne survit pas autrement à un
-    aller-retour réseau. Un `chauffeur_id` périmé devient alors une donnée
-    d'appelant, et cette `ValueError` un 500 sur ce qui devrait être un refus
-    dicible, comme `CourseIntrouvableError` l'est déjà pour `course_id` avec
-    exactement le même raisonnement.
-
-    La docstring de `reserver` anticipe ce moment en se disant « frontière
-    publique » ; les deux ne peuvent pas être vraies en même temps. Celle-ci
-    décrit ce qui est, la sienne ce qui vient. À rouvrir en 3.2, avec la
-    validation des coordonnées d'`Adresse`, qui souffre du même défaut.
+    `reserver` est dans l'autre cas et passe par `_chauffeur_propose` : depuis le
+    lot 3, sa `Proposition` est reconstruite depuis du JSON, et son
+    `chauffeur_id` est une donnée d'appelant.
     """
     chauffeur = await session.get(Chauffeur, chauffeur_id)
     if chauffeur is None:
+        # `ValueError` nue, et c'est le sens de la séparation d'avec
+        # `_chauffeur_propose` : l'identifiant vient d'une `Proposition` que ce
+        # module vient de construire, pas d'un appelant. S'il ne désigne
+        # personne, c'est un bug d'ici.
         raise ValueError(f"chauffeur {chauffeur_id} introuvable")
+    return chauffeur
+
+
+async def _chauffeur_propose(
+    session: AsyncSession, proposition: Proposition
+) -> Chauffeur:
+    """Charge le chauffeur d'une proposition venue de l'extérieur, et la vérifie.
+
+    Même lecture que `_chauffeur`, autre classement de l'échec — et c'est le
+    premier objet de la séparation. La `Proposition` ne survit pas à un
+    aller-retour réseau : l'API du lot 3 la reconstruit depuis du JSON, et son
+    contenu peut donc être inventé, périmé, ou simplement recopié de travers par
+    un agent vocal. Une `ValueError` en ferait un 500, c'est-à-dire une panne
+    annoncée là où le planning va très bien. C'est le raisonnement qui fait déjà
+    de `CourseIntrouvableError` un refus : l'identifiant vient de quelqu'un qui
+    n'a rien à prouver.
+
+    Le second objet est le nom. `reserver` ne s'en sert pas — il relit celui de
+    la base pour son résultat —, ce qui en faisait un champ décoratif : une
+    proposition portant l'identifiant de Sonia et le nom de Karim était acceptée
+    telle quelle, et la course partait chez Sonia après que l'agent eut annoncé
+    Karim au client. Le confronter ferme le seul chemin par lequel une
+    proposition recopiée d'une autre recherche pouvait aboutir.
+    """
+    chauffeur = await session.get(Chauffeur, proposition.chauffeur_id)
+    if chauffeur is None:
+        raise PropositionInvalideError(MESSAGE_CHAUFFEUR_INCONNU)
+    # Les deux côtés normalisés, et pas seulement celui de l'appelant. La façade
+    # REST nettoie déjà `chauffeur_nom` par son alias Pydantic, mais c'est un
+    # `strip` posé dans la couche HTTP dont dépend une comparaison du domaine :
+    # une seconde façade qui l'oublie ferait entendre « cette proposition ne
+    # correspond pas au planning » sur des appels corrects. Et un chauffeur
+    # enregistré `" Karim "` était irréservable — la recherche rendait le nom
+    # brut, l'agent le recopiait, la façade le nettoyait, l'égalité échouait, et
+    # le client s'entendait refuser sur une donnée saine.
+    #
+    # `reserver` normalise déjà de la même façon ce qui vient de l'appelant —
+    # `telephone`, `prenom`, `cle_idempotence`. `chauffeur_nom` était le seul
+    # champ que le domaine avait oublié.
+    if chauffeur.nom.strip() != proposition.chauffeur_nom.strip():
+        raise PropositionInvalideError(MESSAGE_PROPOSITION_INCOHERENTE)
     return chauffeur
 
 
@@ -1421,22 +1728,25 @@ def _cle_valide(cle_idempotence: str | None) -> str | None:
 
     1. la chaîne vide n'est pas une absence de clé. Les trois opérations testent
        `is not None`, donc `""` passait et devenait clé primaire — deux appels
-       sans rapport que le lot 3 transmettrait avec un en-tête vide auraient
-       partagé la même ;
+       sans rapport l'auraient partagée ;
     2. `"appel-42"` et `"appel-42 "` sont deux clés distinctes. Rendre la valeur
-       nettoyée au lieu de la seule décision évite qu'un espace de bord, dans un
-       en-tête HTTP recopié à la main, pose la deuxième course que la clé existe
-       pour empêcher. `reserver` normalise déjà `telephone` et `prenom` de la
-       même façon, vingt lignes plus bas.
+       nettoyée au lieu de la seule décision évite qu'un espace de bord pose la
+       deuxième course que la clé existe pour empêcher. `reserver` normalise déjà
+       `telephone`, `prenom` et les deux libellés d'adresse de la même façon.
 
-    `ValueError` et non refus dicible : c'est l'appelant qui a un bug, et le
-    client n'a rien à entendre là-dessus.
+    La clé voyage dans le **corps** de la demande, pas dans un en-tête : les
+    façades la reçoivent comme un champ ordinaire, et c'est aussi bien — un
+    en-tête recopié à la main est précisément ce qui produit les espaces de bord
+    du point 2.
+
+    `FauteAppelantError` et non refus dicible : c'est l'appelant qui a un bug, et
+    le client n'a rien à entendre là-dessus.
     """
     if cle_idempotence is None:
         return None
     nettoyee = cle_idempotence.strip()
     if not nettoyee:
-        raise ValueError(
+        raise FauteAppelantError(
             "clé d'idempotence vide : elle deviendrait une clé partagée entre "
             "deux demandes sans rapport"
         )
@@ -1510,11 +1820,15 @@ def _creneau_de(course: Course, debut: datetime) -> Creneau:
     )
 
 
-class CleReutiliseeError(ValueError):
+class CleReutiliseeError(FauteAppelantError):
     """La même clé a déjà servi à une autre demande.
 
-    Une `ValueError`, donc jamais lue au client : c'est l'appelant qui a un bug,
-    et le refus doit remonter jusqu'à lui. Rendre malgré tout le résultat
+    Jamais lue au client : c'est l'appelant qui a un bug, et le refus doit
+    remonter jusqu'à lui. `FauteAppelantError` porte ce classement — indicible,
+    mais pas une panne — pour toute la famille ; cette classe n'était le seul
+    membre nommé que parce qu'elle était la seule atteignable.
+
+    Rendre malgré tout le résultat
     mémorisé serait le pire des choix — l'agent confirmerait une réservation à
     quelqu'un qui demandait une annulation, ou la première destination à un
     client qui vient d'en donner une autre.
@@ -1668,6 +1982,26 @@ def _decoder[Resultat](classe: type[Resultat], brut: str) -> Resultat:
     return classe(**arguments)
 
 
+def _verifier_bornes_du_depart(
+    debut: datetime, instant: datetime, reglages: Settings
+) -> None:
+    """Les deux bornes qui ne regardent que l'heure de départ.
+
+    Extraites pour qu'elles puissent se poser **avant** toute mesure de durée.
+    Une course d'hier ou à J+40 est refusable sans rien demander à OSRM : la
+    juger après ferait dire « le service de calcul d'itinéraire ne répond pas »
+    à un client dont la demande n'a jamais été recevable, c'est-à-dire inventer
+    une cause — et ferait payer un aller-retour réseau à chaque demande absurde.
+
+    Elles restent appelées par `_verifier_bornes`, qui garde la garde entière :
+    les rejouer ne coûte rien et évite d'avoir deux endroits où la règle vit.
+    """
+    if debut < instant - RETARD_TOLERE:
+        raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
+    if debut > instant + reglages.horizon_reservation:
+        raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
+
+
 def _verifier_bornes(creneau: Creneau, instant: datetime, reglages: Settings) -> None:
     """Les bornes commerciales d'un créneau qu'on s'apprête à écrire.
 
@@ -1681,13 +2015,13 @@ def _verifier_bornes(creneau: Creneau, instant: datetime, reglages: Settings) ->
     confirmer un trajet achevé avant qu'il ne l'ait demandé. La borne de fin ne
     se règle donc pas : une course finie est finie, quel que soit le retard qu'on
     accepte par ailleurs.
+
+    La borne de fin est la seule des trois qui ait besoin de la durée ; les deux
+    autres vivent dans `_verifier_bornes_du_depart`, que `reserver` pose plus tôt.
     """
-    if creneau.debut < instant - RETARD_TOLERE:
-        raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
+    _verifier_bornes_du_depart(creneau.debut, instant, reglages)
     if creneau.fin <= instant:
         raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
-    if creneau.debut > instant + reglages.horizon_reservation:
-        raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
 
 
 async def _client(session: AsyncSession, telephone: str, prenom: str) -> Client:

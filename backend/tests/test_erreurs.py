@@ -25,7 +25,7 @@ from taxi.adresses import (
     ServiceAdressesIndisponibleError,
 )
 from taxi.config import ConfigurationError
-from taxi.erreurs import DicibleError
+from taxi.erreurs import DicibleError, FauteAppelantError
 from taxi.operations import (
     CleReutiliseeError,
     CourseIntrouvableError,
@@ -35,6 +35,7 @@ from taxi.operations import (
     HeurePasseeError,
     HorizonDepasseError,
     OperationError,
+    PropositionInvalideError,
     RejeuPerimeError,
     TropDeDemandesError,
 )
@@ -56,6 +57,7 @@ DICIBLES = (
     CourseIntrouvableError,
     CourseNonDeplacableError,
     CourseNonAnnulableError,
+    PropositionInvalideError,
     CreneauPrisError,
     RejeuPerimeError,
     ConflitCreneauError,
@@ -78,7 +80,12 @@ INDICIBLES = {
     # Famille technique : elle dit d'où vient l'échec, pas ce qu'on en fait.
     # Elle n'est jamais levée telle quelle.
     TrajetError: "famille technique, jamais levée directement",
-    # Réemploi d'une clé d'idempotence : une faute de l'appelant, pas du client.
+    # Troisième propriété : indicible, mais pas une panne. L'appelant a mal formé
+    # sa demande — champ vide, instant sans fuseau, clé réemployée. Le client n'y
+    # peut rien, et annoncer un backend en panne inventerait une cause.
+    FauteAppelantError: "faute de l'appelant, remonte à lui et non au client",
+    # Réemploi d'une clé d'idempotence : le seul membre de la famille ci-dessus
+    # que la façade REST rende atteignable, ses alias filtrant tout le reste.
     CleReutiliseeError: "bug de l'appelant, doit remonter jusqu'à lui",
     # Levée au démarrage, quand `BACKEND_TOKEN` manque ou qu'un réglage est
     # illisible. Aucun client n'est encore au bout du fil : elle s'adresse à
@@ -131,6 +138,19 @@ def test_une_erreur_indicible_ne_se_lit_jamais_au_client(
     assert not issubclass(classe, DicibleError), (
         f"{classe.__name__} hériterait de DicibleError, mais {INDICIBLES[classe]}"
     )
+
+
+def test_une_faute_d_appelant_reste_une_valeur_inacceptable() -> None:
+    """`FauteAppelantError` dérive de `ValueError`, et ce n'est pas décoratif.
+
+    C'est ce que ces gardes étaient avant d'avoir un nom — un téléphone vide, un
+    instant sans fuseau —, et une douzaine d'appelants les attrapent encore par
+    ce nom-là. Mesuré : la faire dériver de `RuntimeError` laissait les 486 tests
+    verts, parce que chaque `pytest.raises` nomme désormais la classe fille. Le
+    jour où quelqu'un « range » la famille sous `RuntimeError` pour la
+    rapprocher de `DicibleError`, ce test est le seul à tomber.
+    """
+    assert issubclass(FauteAppelantError, ValueError)
 
 
 def test_toute_exception_du_depot_est_classee() -> None:

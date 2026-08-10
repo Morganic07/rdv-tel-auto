@@ -65,20 +65,39 @@ avant que le précédent soit entièrement coché.
 
 `backend/src/taxi/api.py`
 
-- [ ] **3.1 Les cinq opérations en REST**
+- [x] **3.1 Les cinq opérations en REST**
       Chaque opération répond en JSON avec un schéma déclaré ; les erreurs métier
       rendent un message lisible par un humain, pas une trace technique.
-- [ ] **3.2 Authentification par jeton**
+- [x] **3.2 Authentification par jeton**
       Sans `Authorization: Bearer`, toute route rend 401 ; le jeton n'apparaît dans
       aucun journal.
-- [ ] **3.3 Journal des appels d'outils**
-      Chaque invocation est tracée avec ses arguments, sa réponse et sa durée, ce qui
-      permet de rejouer une conversation après coup.
+- [x] **3.3 Journal des appels d'outils**
+      Chaque invocation qui atteint une opération est tracée avec ses arguments, sa
+      réponse et sa durée, ce qui permet de rejouer une conversation après coup.
+      Deux exclusions, toutes deux délibérées et écrites sur place. L'appel annulé —
+      le client a raccroché — ne laisse pas de trace : sous anyio, tenter l'écriture
+      relèverait l'annulation au premier `await`. Et les refus antérieurs au routage
+      — 401, 404, 405, 422 de validation — n'en laissent pas non plus : ils tombent
+      avant qu'une opération soit nommée. Les deux journalisent en `warning`.
 
 ## Lot 4 — Agent vocal en navigateur
 
 `agent/workflow.json`, `agent/prompts/`, `deploy/docker-compose.yml`
 
+- [ ] **4.0 Propriété d'une course** *(à faire avant 4.4 et 4.6)*
+      `deplacer` et `annuler` refusent une course qui n'appartient pas au numéro
+      présenté, et le refus est indiscernable de « course introuvable » — sans quoi
+      il dit à l'appelant que la course existe. Le numéro entre dans les deux
+      empreintes d'idempotence : sans lui, un rejeu sous la même clé avec un autre
+      numéro rendrait le résultat mémorisé d'autrui.
+      Numérotée 4.0 et non intercalée : renuméroter 4.4 à 4.7 casserait les renvois
+      de 5.2 et 7.5 aux « quatre situations ». Elle vient d'une décision datée du
+      lot 3, dont le motif est dans la dette du lot 4.
+      **Seule story du lot à sortir du périmètre déclaré ci-dessus** : elle touche
+      `backend/src/taxi/{operations,api}.py`, pas `agent/`. C'est assumé — la règle
+      des fichiers disjoints sert à ce qu'un lot se vérifie en clôture sans rouvrir
+      le précédent, et celle-ci est justement un report du lot 3, rattaché au lot
+      qui la rend nécessaire.
 - [ ] **4.1 Dograh en local**
       `docker compose up` démarre la pile ; un agent décroche en français dans le
       panneau de test et tient une conversation d'accueil.
@@ -90,6 +109,13 @@ avant que le précédent soit entièrement coché.
       validée par la BAN et relue à voix haute pour confirmation ; sous le score
       minimum, l'agent demande le code postal plutôt que de faire répéter à
       l'identique.
+      **L'agent ne poste jamais `/courses` sur une adresse rendue `douteuse: true`
+      sans être repassé par `/disponibilites`.** C'est la garde que le lot 3 lui a
+      confiée : `reserver` journalise le doute mais ne refuse pas, parce que
+      `douteuse` n'est pas un oracle et qu'un refus dans `operations` écarterait des
+      demandes correctes mal dictées. Rien dans le protocole n'oblige à passer par
+      `/disponibilites` — cette garde n'existe que dans le prompt, et c'est ici
+      qu'elle s'écrit.
 - [ ] **4.4 Branche « changement d'horaire »** *(situation 2)*
       L'agent retrouve la réservation par le numéro, la fait désigner si le client en
       a plusieurs, et la déplace.
@@ -190,6 +216,62 @@ avant que le précédent soit entièrement coché.
       code ayant perdu sa garantie. La limite est documentée dans la docstring de
       `_premier_disponible` ; ne pas la « couvrir » par un test qui ne prouverait
       rien.
+      Quatrième garde, venue de la story 3.2, et **pas** à corriger non plus : le
+      `secrets.compare_digest` du middleware d'`api.py` ne protège que d'une fuite
+      de temps. Un `==` sur les mêmes octets rend exactement les mêmes réponses,
+      aux mêmes codes, avec les mêmes messages : aucun test fonctionnel ne peut
+      les distinguer, et la suite entière reste verte si on le remplace. Le mesurer
+      demanderait des milliers d'appels chronométrés et rendrait un verdict
+      statistique tributaire de la charge de la machine — un test instable qui
+      dirait « lent » plutôt que « faux ». Ne pas écrire ce test ; ne pas retirer
+      l'appel. Ce qui est éprouvé, en revanche, ce sont les deux encodages qui
+      l'entourent — `presente.encode("latin-1")` d'un côté, le jeton configuré de
+      l'autre —, chacun par un test qui tombe si on l'enlève.
+      Cinquième garde, venue de la story 3.3 : `_consigner` écrit sa trace par un
+      `session.commit()` ordinaire et **non** par `db.transaction_ecriture`. Les
+      deux rendent exactement la même ligne ; ce qui les sépare est le moment où
+      le verrou d'écriture de SQLite est pris — à l'entrée pour le second, au
+      commit pour le premier. Avec `transaction_ecriture`, `/disponibilites` et
+      `/courses/recherche`, qui ne modifient rien, passeraient par le verrou
+      exclusif à chaque appel, et un `reserver` concurrent pourrait y épuiser son
+      `busy_timeout` — le client s'entendrait alors dire « trop de demandes
+      arrivent en même temps » à cause de la journalisation. Aucun test ne
+      distingue les deux formes : il faudrait mesurer une contention, ce qui
+      rendrait un verdict tributaire de la charge de la machine. Ne pas écrire ce
+      test ; ne pas remettre `transaction_ecriture` ici.
+      Sixième garde, venue de la revue E1 (point I2) : les planchers
+      `fastapi>=0.116.2` et `starlette>=0.48` de `pyproject.toml`. `api.py` emploie
+      `status.HTTP_422_UNPROCESSABLE_CONTENT`, vérifié absent des roues starlette
+      0.38.6 et 0.47.0 et présent en 0.48.0 ; sans plancher, `uv pip compile
+      --resolution lowest-direct` choisit fastapi 0.115.0, qui épingle
+      `starlette<0.39.0`, et `import taxi.api` lève `AttributeError` au
+      chargement. Aucun test ne peut le tuer : `pytest` tourne dans le venv que
+      `uv.lock` a résolu, où starlette vaut 1.5.0 — la suite reste verte quel que
+      soit le plancher déclaré, et le seul témoin est une résolution basse, qui
+      demanderait un second environnement. Le dépôt n'a pas de CI pour la porter.
+      Ce qui l'établit est la mesure, refaite à la main et reproductible :
+      `printf 'fastapi>=0.115\n' | uv pip compile - --resolution lowest-direct`
+      rend `starlette==0.38.6` ; la même commande avec `starlette>=0.48` ajouté
+      rend `starlette==0.48.0`. Ne pas écrire ce test ; ne pas abaisser le
+      plancher de starlette — c'est lui qui corrige.
+      Le plancher `fastapi>=0.116.2`, lui, ne corrige rien et n'évite aucune
+      impossibilité : mesuré aussi, `fastapi>=0.115` avec `starlette>=0.48` se
+      résout sans peine, le résolveur remontant seul à fastapi 0.116.2. Il rend
+      explicite ce que le résolveur déduirait, pour que `fastapi>=0.115` cesse de
+      désigner un intervalle dont le début est inutilisable ici. Le supprimer ne
+      casserait donc rien — et c'est pourquoi il est consigné ici.
+      Septième garde, venue de la revue E1 (point S8) : `DUREE_IGNOREE`, la durée
+      que la façade REST met dans la `Proposition` qu'elle tend à `reserver`.
+      Celui-ci ne la lit jamais — il mesure la sienne, après son contrôle de
+      rejeu —, et `Proposition` ne valide pas ce champ. La remplacer par
+      `timedelta(0)`, ou par n'importe quoi d'autre, laisse la suite entière
+      verte : la valeur est purement documentaire. Aucun test ne peut la tuer
+      sans éprouver une propriété que le code n'a pas.
+      Ce qui la rend nécessaire est le refus de `CreneauRetenu` d'exposer un
+      `duree_s` : une durée reprise de l'appelant ferait écrire une course qui
+      ment sur la sienne. Le nom est donc le seul dispositif — le jour où
+      `reserver` relira ce champ, c'est lui qui dira que la valeur est fausse.
+      Ne pas écrire ce test ; ne pas remplacer la constante par un littéral.
 
 ## Lot 8 — Téléphonie et mise en ligne
 
@@ -242,16 +324,9 @@ Rattachés au lot qui les rend atteignables, à lire au moment d'y entrer.
   opération à l'autre (bug de l'appelant) et arguments changés (client qui se
   ravise en cours d'appel, comportement métier ordinaire). Le second n'a
   aujourd'hui aucune phrase dicible.
-- **Aucune opération ne lie l'appelant au client.** `annuler` et `deplacer`
-  prennent un `course_id` nu, `retrouver_courses` un téléphone simplement affirmé,
-  et `_course` charge la ligne par clé primaire sans prédicat sur `client_id`.
-  Quatorze des trente candidats du scan de sécurité disaient cela ; tous ont été
-  rejetés faute de source contrôlable par un attaquant — la forme est réelle, le
-  chemin d'attaque n'ouvre qu'avec `api.py`. **La story 3.2 ne le couvre pas** :
-  un jeton de service authentifie l'agent, pas le client, et les identifiants de
-  course sont des entiers séquentiels — celui qui détient le jeton énumère les
-  courses des autres. Le lot 3 doit trancher sur quoi repose la propriété d'une
-  course : le téléphone de l'appelant vérifié par la téléphonie, ou rien.
+
+*(La propriété d'une course était rattachée ici. Le lot 3 a tranché — voir la
+story 4.0 et l'entrée du lot 4 ci-dessous.)*
 
 **Lot 4 — Agent vocal**
 
@@ -259,10 +334,39 @@ Rattachés au lot qui les rend atteignables, à lire au moment d'y entrer.
   déplacement rejoué rend `ancien_debut == debut`, et l'agent lit « votre course
   de 15 heures est décalée à 15 heures » — le seul résultat du module qu'il ne
   peut pas énoncer.
-- `Adresse.douteuse` est calculé par `adresses.py` et lu par personne. Le
+- **Propriété d'une course — tranché le 9 août 2026 : rien au lot 3, la garde est
+  la story 4.0.** `annuler` et `deplacer` prennent un `course_id` nu,
+  `retrouver_courses` un téléphone simplement affirmé, et `_course` charge la ligne
+  par clé primaire sans prédicat sur `client_id`. La story 3.2 ne le couvre pas : un jeton de service authentifie
+  l'agent, pas le client, et les identifiants de course sont des entiers
+  séquentiels — celui qui détient le jeton énumère les courses des autres.
+  *Motif du report au lot 4* : la variante « téléphone **vérifié** par la
+  téléphonie » est inapplicable ici — le dépôt promet un numéro *transmis* (8.2),
+  jamais vérifié, et la 4.2 en navigateur produit un numéro affirmé. Reste
+  « téléphone affirmé », qui touche environ 62 fonctions de test — compté sur les
+  sites d'appel, pas mesuré en le faisant — pour une garde qu'aucune
+  source hostile n'atteint **tant que le lot 3 est le dernier livré** : rien n'est
+  déployé, `agent/` n'existe pas, et le jeton ne sort pas de la machine. Ce n'est
+  pas un renoncement pour la v1, qui court jusqu'à la 8.3 : c'est un déplacement
+  vers le lot où la garde devient nécessaire.
+  *Ce qui périme ce motif*, et il faut le surveiller : la story **5.1** — « un
+  client MCP **quelconque** découvre le catalogue et appelle une opération ». À cet
+  instant l'agent n'est plus le seul appelant. Et dès **4.4**, la source contrôlable
+  n'est plus HTTP mais le micro : un appelant qui dicte un numéro qui n'est pas le
+  sien n'a besoin d'aucun jeton, l'agent le porte pour lui.
+  La story **4.0** porte la case ; cette entrée n'en a pas, comme toutes les dettes.
+- `Adresse.douteuse` **était** calculé par `adresses.py` et lu par personne. Le
   consommateur prévu est l'agent, qui appelle la BAN avant de chercher un créneau.
-  Mais `reserver`, qui se dit « frontière qui ne fait pas confiance », accepte une
-  adresse douteuse sans un mot ni une ligne de journal.
+  **Tranché le 9 août 2026 : `reserver` journalise, la garde métier est dans
+  l'agent.** Un avertissement nommant la course et l'adresse est écrit une fois la
+  course commitée — pas au moment de l'écriture, sinon un échec de `_memoriser`
+  annulerait la transaction et la ligne dirait « posée » d'une course inexistante.
+  `douteuse` n'est pas un oracle, la story 7.6 l'a mesuré à `False` sur une adresse
+  fausse et à 0,45 sur une adresse juste, donc refuser dans `operations` écarterait
+  des demandes correctes mal dictées sans branche de rattrapage. La garde métier est
+  le critère ajouté à la story **4.3**.
+  *Ce qui périme ce motif* : la story **5.1**, pour la même raison — le prompt de
+  l'agent cesse d'être le seul garde-fou dès qu'un autre appelant existe.
 
 **Lot 6 — Pont Google**
 

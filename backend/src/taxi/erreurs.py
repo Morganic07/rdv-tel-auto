@@ -44,3 +44,34 @@ class DicibleError(RuntimeError):
     premier module ajouté — c'est exactement ainsi que les quatre familles
     d'origine ont divergé.
     """
+
+
+class FauteAppelantError(ValueError):
+    """L'appelant a mal formé sa demande. Indicible, mais ce n'est pas une panne.
+
+    Troisième propriété, et elle manquait. « Dicible » et « indicible » ne
+    suffisent pas : un téléphone vide, un instant sans fuseau, une clé
+    d'idempotence réemployée sont des fautes de l'appelant — l'agent vocal, ou
+    la façade qui le sert. Elles ne se lisent pas au client, qui n'y peut rien,
+    mais les faire tomber dans le 500 générique annonce un backend en panne alors
+    que rien ne l'est. C'est inventer une cause, ce que le projet interdit
+    ailleurs sous le nom de repli — et ce que la façade REST faisait mot pour mot
+    jusqu'à la revue E1, en nommant le planning dans un message rendu pour
+    n'importe quel échec.
+
+    **Hérite de `ValueError` à dessein.** C'est ce qu'elles étaient toutes avant
+    d'avoir un nom, et ce que dit leur nature : une valeur inacceptable. Les
+    façades y répondent par un 4xx, l'exploitant les trouve au journal, et le
+    client entend une phrase qui ne prétend rien savoir.
+
+    Ce qui n'entre **pas** ici : les invariants internes, que personne ne peut
+    déclencher depuis l'extérieur. `Disponibilites.__post_init__` refusant un
+    couple incohérent, `_chauffeur` sur un identifiant que ce module vient de
+    lire — ce sont des bugs du dépôt, et un 500 est la bonne réponse.
+
+    Sans cette classe, la propriété existait quand même : la façade REST
+    énumérait `CleReutiliseeError` par son nom dans un `add_exception_handler`,
+    et la façade MCP du lot 5 aurait dû énumérer la même liste — le bug de
+    conception que ce module existe pour supprimer. Elle est ici inspectable,
+    donc `test_erreurs.py` la tient.
+    """

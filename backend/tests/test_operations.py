@@ -10,12 +10,13 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 import respx
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from taxi.adresses import Adresse
+from taxi.adresses import Adresse, rechercher_adresse
 from taxi.config import Settings
+from taxi.erreurs import FauteAppelantError
 from taxi.models import (
     Chauffeur,
     Client,
@@ -26,12 +27,14 @@ from taxi.models import (
 from taxi.operations import (
     FENETRE_RECHERCHE,
     MESSAGE_AUCUN_CHAUFFEUR,
+    MESSAGE_CHAUFFEUR_INCONNU,
     MESSAGE_COURSE_ANNULEE,
     MESSAGE_COURSE_INTROUVABLE,
     MESSAGE_COURSE_TERMINEE_ANNULATION,
     MESSAGE_COURSE_TERMINEE_DEPLACEMENT,
     MESSAGE_CRENEAU_PRIS,
     MESSAGE_MEME_ENDROIT,
+    MESSAGE_PROPOSITION_INCOHERENTE,
     MESSAGE_TRAJET_INCALCULABLE,
     MESSAGE_TROP_DE_DEMANDES,
     PAS_PROPOSITION,
@@ -48,6 +51,7 @@ from taxi.operations import (
     HorizonDepasseError,
     OperationError,
     Proposition,
+    PropositionInvalideError,
     RejeuPerimeError,
     Reservation,
     TropDeDemandesError,
@@ -62,6 +66,8 @@ from taxi.trajets import Point, ServiceTrajetsIndisponibleError
 
 BASE = "https://osrm.test"
 DEBUT_ROUTE = f"{BASE}/route/v1/driving/"
+BAN = "https://ban.test"
+RECHERCHE = f"{BAN}/search/"
 
 BASTILLE = Point(latitude=48.8532, longitude=2.3692)
 GARE_DE_LYON = Point(latitude=48.8443, longitude=2.3743)
@@ -72,6 +78,7 @@ REPUBLIQUE = Point(latitude=48.8675, longitude=2.3634)
 def reglages(**surcharges: object) -> Settings:
     champs: dict[str, object] = {
         "backend_token": "jeton-de-test",
+        "ban_base_url": BAN,
         "osrm_base_url": BASE,
         "marge_repositionnement_min": 5,
         "horizon_reservation_jours": 7,
@@ -102,7 +109,15 @@ def _segment(depart: Point, destination: Point) -> str:
 
 
 def osrm(duree_s: float = 600.0) -> respx.Route:
-    """Toute route interrogée dure `duree_s`, sauf mention contraire."""
+    """Toute route interrogée dure `duree_s`, sauf mention contraire.
+
+    Pose aussi le double de la BAN. Depuis le lot 3, `reserver` résout ses
+    adresses lui-même — après avoir lu sa clé d'idempotence —, donc la moitié des
+    tests de ce fichier en a besoin, et l'oublier fait échouer sur une URL non
+    simulée plutôt que sur ce que le test interroge. Les tests qui veulent une
+    BAN particulière reposent `ban(...)` par-dessus.
+    """
+    ban()
     return respx.get(url__startswith=DEBUT_ROUTE).mock(
         return_value=httpx.Response(200, json=itineraire(duree_s))
     )
@@ -667,14 +682,14 @@ async def test_un_instant_naif_est_une_faute_de_programmation(
     session: AsyncSession,
 ) -> None:
     """`ValueError`, donc pas rattrapée par l'agent : elle se corrige."""
-    with pytest.raises(ValueError, match="naïf"):
+    with pytest.raises(FauteAppelantError, match="naïf"):
         await chercher(session, datetime(2026, 6, 3, 14, 0))
 
 
 async def test_un_instant_de_reference_naif_est_refuse(
     session: AsyncSession,
 ) -> None:
-    with pytest.raises(ValueError, match="naïf"):
+    with pytest.raises(FauteAppelantError, match="naïf"):
         await chercher(session, a(14), instant_reference=datetime(2026, 6, 2, 12, 0))
 
 
@@ -686,6 +701,10 @@ def test_une_liste_vide_sans_motif_est_irrepresentable(motif: str | None) -> Non
     rien au client, et c'est le fait de n'avoir rien à dire que l'invariant
     interdit — pas l'absence d'un champ.
     """
+    # `ValueError` nue, et le test le dit : `Disponibilites` est construite par
+    # ce module, jamais par un appelant. Un couple incohérent est un bug d'ici,
+    # pas une faute d'appelant — c'est ce que cette assertion sépare, et sans
+    # elle une conversion en masse de la famille passerait inaperçue.
     with pytest.raises(ValueError, match="motif"):
         Disponibilites(propositions=(), motif=motif)
 
@@ -697,6 +716,10 @@ def test_un_motif_avec_des_propositions_est_refuse() -> None:
         chauffeur_id=1,
         chauffeur_nom="Karim",
     )
+    # `ValueError` nue, et le test le dit : `Disponibilites` est construite par
+    # ce module, jamais par un appelant. Un couple incohérent est un bug d'ici,
+    # pas une faute d'appelant — c'est ce que cette assertion sépare, et sans
+    # elle une conversion en masse de la famille passerait inaperçue.
     with pytest.raises(ValueError, match="motif"):
         Disponibilites(propositions=(proposition,), motif="quelque chose")
 
@@ -749,6 +772,67 @@ GARE_DE_LYON_ADRESSE = Adresse(
 )
 
 
+# Ce que le client dicte, et ce que `reserver` reçoit depuis le lot 3. Les
+# `Adresse` ci-dessus sont désormais ce que la BAN **rend** sur ces libellés —
+# elles ne franchissent plus la signature.
+FAUBOURG_DIT = "12 rue du faubourg saint antoine paris"
+REPUBLIQUE_DITE = "place de la republique paris"
+GARE_DE_LYON_DITE = "gare de lyon paris"
+
+
+def _feature(adresse: Adresse) -> dict[str, Any]:
+    """Une correspondance BAN qui, relue par `adresses.py`, rend cette `Adresse`.
+
+    Le `type` est dérivé de `douteuse` plutôt que fixé : c'est la granularité qui
+    porte le doute à score élevé — une commune rendue pour une voie inconnue —, et
+    coder « housenumber » en dur rendrait impossible de simuler ce cas.
+    """
+    return {
+        "type": "Feature",
+        # La BAN suit GeoJSON : [longitude, latitude].
+        "geometry": {
+            "type": "Point",
+            "coordinates": [adresse.longitude, adresse.latitude],
+        },
+        "properties": {
+            "label": adresse.libelle,
+            "score": adresse.score,
+            "postcode": adresse.code_postal,
+            "city": adresse.ville,
+            "type": "municipality" if adresse.douteuse else "housenumber",
+        },
+    }
+
+
+def ban(**rendus: Adresse) -> respx.Route:
+    """La BAN, qui rend sur chaque libellé dicté l'adresse attendue.
+
+    Une réponse unique ferait tomber toute réservation sur `MESSAGE_MEME_ENDROIT`
+    : le départ et la destination seraient au même point.
+
+    `rendus` remplace un libellé par une autre adresse — pour éprouver une
+    révision du référentiel, ou une correspondance douteuse — sans avoir à
+    remonter tout le double.
+    """
+    table = {
+        "faubourg": rendus.get("faubourg", FAUBOURG),
+        "republique": rendus.get("republique", REPUBLIQUE_ADRESSE),
+        "gare de lyon": rendus.get("gare_de_lyon", GARE_DE_LYON_ADRESSE),
+    }
+
+    def repondre(requete: httpx.Request) -> httpx.Response:
+        demande = requete.url.params["q"].lower()
+        for motif, adresse in table.items():
+            if motif in demande:
+                return httpx.Response(
+                    200,
+                    json={"type": "FeatureCollection", "features": [_feature(adresse)]},
+                )
+        raise AssertionError(f"libellé non prévu par le double BAN : {demande!r}")
+
+    return respx.get(url__startswith=RECHERCHE).mock(side_effect=repondre)
+
+
 def proposition_a(
     heure: datetime, chauffeur_id: int, nom: str = "Karim"
 ) -> Proposition:
@@ -786,8 +870,8 @@ async def test_reserver_pose_la_course(
         sessions_independantes,
         "+33600000009",
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -808,6 +892,110 @@ async def test_reserver_pose_la_course(
         # Le libellé stocké est celui que l'agent relira, pas des coordonnées.
         assert course.depart == FAUBOURG.libelle
         assert course.destination == REPUBLIQUE_ADRESSE.libelle
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("doutee", "temoin"), [("départ", "destination"), ("destination", "départ")]
+)
+async def test_une_adresse_douteuse_laisse_un_avertissement_nommant_la_course(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+    doutee: str,
+    temoin: str,
+) -> None:
+    """`douteuse` était calculé par `adresses.py` et lu par personne.
+
+    `reserver` se dit « frontière qui ne fait pas confiance » et posait la course
+    sans un mot : la BAN qui rend le centre de la commune pour une voie inconnue
+    faisait écrire « Paris » là où le client avait dit « 12 rue du Faubourg
+    Saint-Antoine », et rien ne permettait de le retrouver après coup.
+    `adresses.py` journalise bien le doute, mais en `info` et sans identifiant de
+    course — les deux moitiés du fait ne se rejoignaient nulle part.
+
+    Le score reste à 0,98 : une seule variable, `douteuse`. C'est aussi le cas
+    réel le plus gênant, celui que la granularité déclenche — la BAN rend
+    `type: municipality` avec un score excellent, et le score seul ne trahit rien.
+
+    Un avertissement, pas un refus : la story 7.6 a mesuré `douteuse=False` sur
+    une adresse fausse et 0,45 sur une adresse juste. La branche de rattrapage
+    appartient à l'agent, story 4.3.
+
+    Paramétré sur les deux rôles, et pas seulement le départ : la boucle qui
+    journalise a deux entrées, et un test qui n'en éprouve qu'une laisse retirer
+    l'autre sans rien casser. Le rôle sain sert de témoin dans chaque cas.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    # Le doute est posé dans le double de la BAN : depuis le lot 3, `reserver`
+    # résout lui-même et un appelant ne peut plus lui tendre une adresse.
+    if doutee == "départ":
+        attendue = replace(FAUBOURG, douteuse=True)
+        ban(faubourg=attendue)
+    else:
+        attendue = replace(REPUBLIQUE_ADRESSE, douteuse=True)
+        ban(republique=attendue)
+
+    with caplog.at_level("WARNING", logger="taxi.operations"):
+        reservation = await reserver(
+            sessions_independantes,
+            "+33600000009",
+            "Léa",
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert f"Course {reservation.course_id}" in caplog.text
+    assert f"({doutee})" in caplog.text
+    assert attendue.libelle in caplog.text
+    assert f"score {attendue.score:.2f}" in caplog.text
+    # L'autre rôle est sain : une ligne, pas deux. Sans cette assertion, un
+    # avertissement posé sans condition passerait aussi bien.
+    assert f"({temoin})" not in caplog.text
+
+
+@respx.mock
+async def test_un_rejeu_ne_resignale_pas_l_adresse_douteuse(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """La ligne dit « posée » : elle ne vaut que pour une course réellement posée.
+
+    Le rejeu sort de `reserver` par le `return connu` du contrôle d'idempotence,
+    bien avant la boucle qui journalise — il ne repose aucune course, il n'a donc
+    rien à signaler. Sans ce test, remonter la boucle au-dessus de ce retour ferait
+    écrire « Course 7 posée » à chaque rappel du client, sur une course posée une
+    seule fois, et personne ne le verrait : la suite entière resterait verte.
+
+    Une seule ligne attendue pour deux appels — c'est le décompte qui discrimine,
+    pas la présence.
+    """
+    osrm(600.0)
+    ban(faubourg=replace(FAUBOURG, douteuse=True))
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    async def poser() -> None:
+        await reserver(
+            sessions_independantes,
+            "+33600000009",
+            "Léa",
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+            cle_idempotence="appel-42",
+        )
+
+    with caplog.at_level("WARNING", logger="taxi.operations"):
+        await poser()
+        await poser()
+
+    assert caplog.text.count("adresse douteuse") == 1, caplog.text
+    assert await compter(sessions_independantes, Course) == 1
 
 
 @respx.mock
@@ -866,8 +1054,8 @@ async def test_deux_reservations_en_parallele_sur_le_meme_creneau(
             fabrique_synchronisee,
             numero,
             prenom,
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition,
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -911,8 +1099,8 @@ async def test_un_creneau_pris_entre_les_deux_passes_est_refuse(
         sessions_independantes,
         "+33600000001",
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -923,8 +1111,8 @@ async def test_un_creneau_pris_entre_les_deux_passes_est_refuse(
             sessions_independantes,
             "+33600000002",
             "Paul",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -951,8 +1139,8 @@ async def test_l_index_unique_rattrape_ce_que_la_regle_laisserait_passer(
         sessions_independantes,
         "+33600000001",
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -971,8 +1159,8 @@ async def test_l_index_unique_rattrape_ce_que_la_regle_laisserait_passer(
             sessions_independantes,
             "+33600000002",
             "Paul",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -1001,8 +1189,8 @@ async def test_un_chauffeur_retire_du_service_entre_temps_est_refuse(
             sessions_independantes,
             "+33600000001",
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -1023,8 +1211,8 @@ async def test_le_client_est_cree_une_fois_et_son_prenom_n_est_pas_ecrase(
         sessions_independantes,
         "+33600000001",
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), identifiants[0]),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -1033,8 +1221,8 @@ async def test_le_client_est_cree_une_fois_et_son_prenom_n_est_pas_ecrase(
         sessions_independantes,
         "+33600000001",
         "Leah",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(18), identifiants[1], "Sonia"),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -1056,12 +1244,17 @@ async def test_la_duree_est_tronquee_a_la_seconde_avant_verification(
     Vérifier une durée et en écrire une autre laisserait la course en base
     différer de celle qui a été jugée tenable. La troncature se fait donc en
     amont, et la confirmation annonce la durée réellement stockée.
+
+    La durée mesurée est celle d'OSRM, pas celle de la proposition — depuis le
+    lot 3, `reserver` mesure la sienne et ignore le champ reçu. Le test le dit en
+    donnant à la proposition une durée qui n'a rien à voir : c'est la seconde
+    fractionnaire du service qui doit se retrouver tronquée en base.
     """
-    osrm(600.0)
+    osrm(150.3)
     karim = (await poser_la_flotte(sessions_independantes))[0]
     proposition = Proposition(
         debut=a(14),
-        duree=timedelta(seconds=150, microseconds=300_000),
+        duree=timedelta(hours=3),
         chauffeur_id=karim,
         chauffeur_nom="Karim",
     )
@@ -1070,8 +1263,8 @@ async def test_la_duree_est_tronquee_a_la_seconde_avant_verification(
         sessions_independantes,
         "+33600000001",
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition,
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -1103,13 +1296,13 @@ async def test_un_appelant_sans_identite_est_une_faute_de_programmation(
     """`ValueError`, donc jamais lue au client : l'agent tient ces deux champs."""
     karim = (await poser_la_flotte(sessions_independantes))[0]
 
-    with pytest.raises(ValueError, match=motif):
+    with pytest.raises(FauteAppelantError, match=motif):
         await reserver(
             sessions_independantes,
             telephone,
             prenom,
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -1118,23 +1311,260 @@ async def test_un_appelant_sans_identite_est_une_faute_de_programmation(
     assert await compter(sessions_independantes, Course) == 0
 
 
-async def test_une_proposition_qui_nomme_un_chauffeur_inconnu_est_refusee(
-    sessions_independantes: async_sessionmaker[AsyncSession],
-) -> None:
-    """La proposition vient de ce module : un identifiant faux est un bug."""
-    await poser_la_flotte(sessions_independantes)
+def test_une_proposition_a_l_instant_naif_ne_se_construit_pas() -> None:
+    """Le refus est celui du type, et il n'y a plus rien à appeler.
 
-    with pytest.raises(ValueError, match="chauffeur"):
+    Il vivait dans `reserver`, et ce test s'appelait « refusé avant tout appel » :
+    il montait une base, simulait OSRM et comptait ses appels pour établir que le
+    refus tombait tôt. La garde est montée dans `Proposition.__post_init__` — elle
+    porte sur le type, donc sur toutes les façades —, et la construction elle-même
+    échoue désormais.
+
+    **Tout l'échafaudage est parti avec le compteur.** Celui-ci resterait à zéro
+    même sans aucune garde, puisqu'il n'y a plus d'appel à `reserver` du tout ; le
+    garder aurait donné l'apparence d'une mesure. Le double d'OSRM et la base
+    n'avaient plus rien à servir, et le nom promettait une propriété que le corps
+    n'établit plus. Reste ce qui est vrai : la construction refuse, et le refus
+    est une faute d'appelant, pas une panne.
+    """
+    with pytest.raises(FauteAppelantError, match="naïf"):
+        Proposition(
+            debut=datetime(2026, 6, 3, 14, 0),
+            duree=timedelta(minutes=10),
+            chauffeur_id=1,
+            chauffeur_nom="Karim",
+        )
+
+
+def test_une_proposition_au_chauffeur_absurde_ne_se_construit_pas() -> None:
+    """La seconde garde du type, celle que la façade REST tenait seule.
+
+    `Field(ge=1)` de `api.py` refuse déjà `chauffeur_id: 0` en 422, et il reste —
+    mais c'est un `Field` de modèle Pydantic, donc une garde de route. La façade
+    MCP du lot 5 n'en aura pas, et sans cette garde-ci un identifiant absurde
+    partirait jusqu'à la base pour en revenir en « je ne retrouve pas ce chauffeur
+    au planning » : une phrase dicible, lue au client, sur un appel que l'agent a
+    mal formé.
+    """
+    with pytest.raises(FauteAppelantError, match="absurde"):
+        Proposition(
+            debut=a(14),
+            duree=timedelta(minutes=10),
+            chauffeur_id=0,
+            chauffeur_nom="Karim",
+        )
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("heure", "refus"),
+    [
+        (MAINTENANT + timedelta(days=7, seconds=1), HorizonDepasseError),
+        (MAINTENANT - timedelta(hours=2), HeurePasseeError),
+    ],
+    ids=["horizon", "passe"],
+)
+async def test_une_demande_hors_bornes_est_refusee_sans_appeler_osrm(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    heure: datetime,
+    refus: type[Exception],
+) -> None:
+    """Deux bornes qui ne regardent que l'heure de départ, donc aucun réseau.
+
+    Les juger après la mesure de durée ferait entendre « le service de calcul
+    d'itinéraire ne répond pas » à un client dont la demande n'était de toute
+    façon pas recevable — une cause inventée, lue à voix haute — et paierait un
+    aller-retour à chaque demande absurde.
+
+    C'est `route.call_count` qui l'établit : `pytest.raises(HorizonDepasseError)`
+    seul passerait aussi bien avec les bornes posées après OSRM, puisque le refus
+    finirait par tomber.
+    """
+    route = osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    with pytest.raises(refus):
         await reserver(
             sessions_independantes,
             "+33600000001",
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
+            proposition_a(heure, karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert route.call_count == 0
+    assert await compter(sessions_independantes, Course) == 0
+
+
+@respx.mock
+async def test_une_proposition_qui_nomme_un_chauffeur_inconnu_est_refusee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Un refus rédigé, et non plus une `ValueError`.
+
+    Le test attendait `ValueError` tant que `chercher_disponibilite` était le
+    seul producteur de `Proposition` : l'identifiant venait de ce module, donc un
+    identifiant faux était un bug. Le lot 3 a périmé ce raisonnement, comme la
+    docstring de `_chauffeur` l'annonçait — l'API reconstruit la proposition
+    depuis du JSON, et le `chauffeur_id` devient une donnée d'appelant. Un 500
+    annoncerait une panne là où le planning va très bien.
+
+    **Et le refus tombe avant OSRM.** Une proposition qui ne désigne personne n'a
+    pas à coûter un appel réseau, ni à s'entendre répondre une panne
+    d'itinéraire à la place de son vrai motif. Le simulacre est posé pour que le
+    compteur ait un sens, pas parce que le code en aurait besoin.
+    """
+    await poser_la_flotte(sessions_independantes)
+    route = osrm(600.0)
+
+    with pytest.raises(PropositionInvalideError, match=MESSAGE_CHAUFFEUR_INCONNU):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), 9999),
             settings=reglages(),
             instant_reference=MAINTENANT,
         )
+
+    assert route.call_count == 0
+
+
+@respx.mock
+async def test_une_proposition_dont_le_nom_contredit_l_identifiant_est_refusee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le nom n'est pas décoratif : il doit désigner le même chauffeur que l'id.
+
+    Le chauffeur est celui que l'agent vient d'annoncer au client. Sans cette
+    confrontation, une proposition recopiée d'une autre recherche posait la
+    course chez Sonia après « ce sera Karim » — et la réponse, qui rend le nom
+    lu en base, le disait sans que personne n'ait de quoi s'en apercevoir avant
+    l'arrivée du taxi.
+    """
+    osrm(600.0)
+    identifiants = await poser_la_flotte(sessions_independantes)
+    sonia = identifiants[1]
+
+    with pytest.raises(PropositionInvalideError, match=MESSAGE_PROPOSITION_INCOHERENTE):
+        await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
+            proposition_a(a(14), sonia, "Karim"),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert await compter(sessions_independantes, Course) == 0
+
+
+@respx.mock
+async def test_un_nom_de_chauffeur_borde_d_espaces_reste_reservable(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La comparaison de noms portait sur des octets bruts, d'un seul côté nettoyés.
+
+    Le `strip` qui la rendait praticable vivait dans un alias Pydantic d'`api.py`,
+    donc dans la couche HTTP. Deux conséquences, et la seconde était atteignable
+    dès qu'un nom entrait en base autrement que par `amorcage.py` : la façade MCP
+    du lot 5 qui oublierait ce `strip` ferait entendre « cette proposition ne
+    correspond pas au planning » sur des appels corrects, et un chauffeur
+    enregistré `" Karim "` était purement irréservable — `unique=True` ne
+    rapproche pas les deux graphies, elles coexistent.
+
+    Le nom est écrit ici **en contournant l'ORM**, par un `INSERT` textuel : le
+    `@validates` de `Chauffeur` nettoie à l'écriture, et passer par lui rendrait
+    le montage impossible. C'est la situation réelle — un import d'exploitant, une
+    reprise de données — et c'est le seul chemin par lequel elle se reproduit.
+    """
+    osrm(600.0)
+    async with sessions_independantes() as session:
+        await session.execute(
+            text("INSERT INTO chauffeur (nom, actif) VALUES (' Karim ', 1)")
+        )
+        await session.commit()
+        karim = await session.scalar(select(Chauffeur.id))
+        brut = await session.scalar(select(Chauffeur.nom))
+    assert karim is not None
+    assert brut == " Karim ", "le montage doit poser un nom réellement bordé"
+
+    reservation = await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Léa",
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
+        # Ce que l'agent recopie : le nom tel que la façade le lui a nettoyé.
+        proposition_a(a(14), karim, "Karim"),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    assert reservation.chauffeur_id == karim
+    assert await compter(sessions_independantes, Course) == 1
+    # Le nom rendu est celui de la base, bordures comprises : `reserver` relit
+    # `chauffeur.nom` pour son résultat et ne le nettoie pas. Figé ici plutôt que
+    # laissé flottant — c'est ce que l'agent relirait au client, et le corriger
+    # serait une décision, pas un détail.
+    assert reservation.chauffeur_nom == " Karim "
+
+
+@respx.mock
+async def test_un_nom_recopie_avec_des_espaces_reste_accepte(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le pendant du test précédent, côté appelant, et il compte autant.
+
+    Les deux `.strip()` de `_chauffeur_propose` sont indépendants : le test
+    ci-dessus salit la base et ne tue que celui qui porte sur `chauffeur.nom`.
+    Mesuré — retirer le seul `proposition.chauffeur_nom.strip()` laissait les 480
+    tests verts. Une mutation qui retire les deux d'un coup ne le voit pas : elle
+    tombe pour la mauvaise raison et masque le mutant survivant.
+
+    Le chemin est réel dès le lot 5 : la façade REST nettoie `chauffeur_nom` par
+    son alias Pydantic, donc aucun appel HTTP ne peut l'atteindre, mais une façade
+    MCP qui n'a pas cet alias transmet la valeur telle qu'elle vient de l'agent.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    reservation = await reserver(
+        sessions_independantes,
+        "+33600000001",
+        "Léa",
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
+        proposition_a(a(14), karim, " Karim "),
+        settings=reglages(),
+        instant_reference=MAINTENANT,
+    )
+
+    assert reservation.chauffeur_nom == "Karim"
+    assert await compter(sessions_independantes, Course) == 1
+
+
+async def test_un_chauffeur_ecrit_par_l_orm_a_son_nom_nettoye(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La comparaison répare l'existant ; ce `@validates` ferme la porte d'entrée.
+
+    Sans lui, `" Karim "` et `"Karim"` sont deux lignes distinctes malgré
+    `unique=True` — et le dépôt n'a aucune migration pour rattraper la première.
+    """
+    async with sessions_independantes() as session:
+        session.add(Chauffeur(nom="  Karim  "))
+        await session.commit()
+
+    async with sessions_independantes() as session:
+        assert await session.scalar(select(Chauffeur.nom)) == "Karim"
 
 
 def test_la_fin_d_une_reservation_est_son_debut_plus_sa_duree() -> None:
@@ -1180,8 +1610,8 @@ async def test_un_verrou_inaccessible_se_dit_au_lieu_de_remonter(
             sessions_independantes,
             "+33600000001",
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -1249,8 +1679,8 @@ async def test_une_voisine_apparue_entre_les_passes_ne_fait_rien_echapper(
             fabrique_avec_intrus,
             "+33600000001",
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -1258,6 +1688,82 @@ async def test_une_voisine_apparue_entre_les_passes_ne_fait_rien_echapper(
 
     # La course de l'intrus, et rien d'autre : la nôtre n'a pas été posée.
     assert await compter(sessions_independantes, Course) == 1
+
+
+@respx.mock
+@pytest.mark.parametrize("annulee", [True, False], ids=["annulée", "témoin"])
+async def test_la_passe_1_voit_une_annulation_commitee_pendant_son_appel_reseau(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    annulee: bool,
+) -> None:
+    """Le bloc de lecture retient une connexion du pool, pas un verrou ni un instantané.
+
+    C'est ce qui autorise `reserver` à tenir ses appels réseau — deux à la BAN,
+    un à OSRM, plus ceux du repositionnement quand il y a une voisine — dans un
+    seul `async with fabrique() as lecture`. Le pilote SQLite n'ouvre de
+    transaction qu'avant une écriture : un `SELECT` de la passe 1 ne fige donc
+    rien, et la vérification qui suit les appels lit le planning tel qu'il est à
+    cet instant, pas tel qu'il était à l'ouverture du bloc.
+
+    Écrit parce que c'est la prémisse d'un arbitrage, et qu'une prémisse mesurée
+    une fois se périme sans bruit : le jour où la passe 1 prendrait une vraie
+    transaction, elle refuserait sur une course annulée depuis, ou ferait expirer
+    l'écrivain concurrent sur `database is locked`. Vérifié par mutation — un
+    `BEGIN IMMEDIATE` posé dans ce bloc fait tomber ce test, et lui seul des 176
+    de ce fichier.
+
+    Le témoin est l'autre moitié : sans l'annulation, le même montage refuse. Une
+    seule variable les sépare, l'annulation commitée pendant l'appel réseau.
+    """
+    ban()
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    voisine = await poser_course(sessions_independantes, "+33600000002", karim, a(14))
+    annulations: list[int] = []
+
+    async def repondre_apres_annulation(_requete: httpx.Request) -> httpx.Response:
+        # Commitée depuis une autre session pendant que le bloc de lecture est
+        # ouvert : le client de la course voisine annule au téléphone à la
+        # seconde où celui-ci confirme la sienne.
+        if annulee and not annulations:
+            async with sessions_independantes() as concurrente:
+                course = await concurrente.get(Course, voisine)
+                assert course is not None
+                course.statut = StatutCourse.ANNULEE
+                await concurrente.commit()
+            annulations.append(voisine)
+        return httpx.Response(200, json=itineraire(600.0))
+
+    route = respx.get(url__startswith=DEBUT_ROUTE).mock(
+        side_effect=repondre_apres_annulation
+    )
+
+    async def poser() -> Reservation:
+        return await reserver(
+            sessions_independantes,
+            "+33600000001",
+            "Léa",
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    if annulee:
+        reservation = await poser()
+        assert reservation.debut == a(14)
+        # La voisine annulée, et la nôtre : le créneau était rendu.
+        assert await compter(sessions_independantes, Course) == 2
+    else:
+        with pytest.raises(ConflitCreneauError):
+            await poser()
+        assert await compter(sessions_independantes, Course) == 1
+
+    # Montage : l'unique appel à OSRM est celui de la mesure de durée, tenu dans
+    # le bloc de lecture. Sans lui, l'annulation ne serait pas commitée là où le
+    # test la veut, et les deux branches vaudraient pour de mauvaises raisons.
+    assert route.call_count == 1
+    assert annulations == ([voisine] if annulee else [])
 
 
 @respx.mock
@@ -1294,8 +1800,8 @@ async def test_une_proposition_rancie_ou_hors_horizon_est_refusee(
             sessions_independantes,
             "+33600000001",
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(MAINTENANT + decalage, karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -1325,8 +1831,8 @@ async def test_les_deux_bornes_de_reserver_sont_inclusives(
         sessions_independantes,
         "+33600000001",
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(MAINTENANT + decalage, karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -1362,8 +1868,8 @@ async def test_une_base_mal_en_point_ne_se_dit_pas_saturee(
             sessions_independantes,
             "+33600000001",
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -1386,8 +1892,8 @@ async def test_reserver_accepte_encore_une_proposition_a_peine_rancie(
         sessions_independantes,
         "+33600000001",
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(MAINTENANT - timedelta(minutes=2), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -1425,8 +1931,8 @@ async def test_l_enchainement_tout_de_suite_va_de_bout_en_bout(
         sessions_independantes,
         "+33600000001",
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         trouve.propositions[0],
         settings=reglages(),
         # Le client a mis dix secondes à dire oui.
@@ -1443,13 +1949,13 @@ async def test_un_instant_de_reference_naif_est_refuse_par_reserver(
     """`astimezone` sur un naïf suppose l'heure locale : deux heures d'écart."""
     karim = (await poser_la_flotte(sessions_independantes))[0]
 
-    with pytest.raises(ValueError, match="naïf"):
+    with pytest.raises(FauteAppelantError, match="naïf"):
         await reserver(
             sessions_independantes,
             "+33600000001",
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=datetime(2026, 6, 2, 12, 0),
@@ -1486,8 +1992,8 @@ async def test_une_course_deja_terminee_est_refusee(
             sessions_independantes,
             "+33600000001",
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             partie,
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -1515,8 +2021,8 @@ async def test_une_course_en_cours_reste_reservable(
         sessions_independantes,
         "+33600000001",
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         en_cours,
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -1573,8 +2079,8 @@ async def test_une_course_finissant_a_la_seconde_presente_est_refusee(
             sessions_independantes,
             "+33600000001",
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             pile,
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -1841,7 +2347,7 @@ async def test_un_numero_vide_est_une_faute_de_programmation(
     de l'appelant, ce qui est un mensonge.
     """
     async with sessions_independantes() as session:
-        with pytest.raises(ValueError, match="téléphone"):
+        with pytest.raises(FauteAppelantError, match="téléphone"):
             await retrouver_courses(session, numero, instant_reference=MAINTENANT)
 
 
@@ -1849,7 +2355,7 @@ async def test_un_instant_de_reference_naif_est_refuse_par_retrouver(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:
     async with sessions_independantes() as session:
-        with pytest.raises(ValueError, match="naïf"):
+        with pytest.raises(FauteAppelantError, match="naïf"):
             await retrouver_courses(
                 session, "+33600000001", instant_reference=datetime(2026, 6, 2, 12, 0)
             )
@@ -2245,7 +2751,7 @@ async def test_un_instant_naif_est_refuse_par_deplacer(
     heure = naif if champ == "nouvelle_heure" else a(14)
     reference = naif if champ == "instant_reference" else MAINTENANT
 
-    with pytest.raises(ValueError, match="naïf"):
+    with pytest.raises(FauteAppelantError, match="naïf"):
         await deplacer(
             sessions_independantes,
             1,
@@ -2707,8 +3213,8 @@ async def test_annuler_libere_le_creneau_pour_la_recherche_suivante(
         sessions_independantes,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -2917,7 +3423,7 @@ async def test_un_instant_de_reference_naif_est_refuse_par_annuler(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:
     """`astimezone` sur un naïf suppose l'heure locale : deux heures d'écart."""
-    with pytest.raises(ValueError, match="naïf"):
+    with pytest.raises(FauteAppelantError, match="naïf"):
         await annuler(
             sessions_independantes, 1, instant_reference=datetime(2026, 6, 2, 12, 0)
         )
@@ -3224,8 +3730,8 @@ async def test_le_creneau_libere_est_reellement_reservable(
         sessions_independantes,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -3238,8 +3744,8 @@ async def test_le_creneau_libere_est_reellement_reservable(
         sessions_independantes,
         "+33600000002",
         "Paul",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -3292,8 +3798,8 @@ async def test_reserver_rejoue_avec_la_meme_cle_ne_cree_pas_de_doublon(
         sessions_independantes,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -3303,8 +3809,8 @@ async def test_reserver_rejoue_avec_la_meme_cle_ne_cree_pas_de_doublon(
         sessions_independantes,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -3332,8 +3838,8 @@ async def test_sans_cle_le_rejeu_se_voit_refuser_sa_propre_course(
         sessions_independantes,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -3344,8 +3850,8 @@ async def test_sans_cle_le_rejeu_se_voit_refuser_sa_propre_course(
             sessions_independantes,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -3370,8 +3876,8 @@ async def test_le_rejeu_d_une_reservation_ne_paie_pas_osrm(
             sessions_independantes,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -3478,15 +3984,15 @@ async def test_une_cle_reemployee_pour_une_autre_operation_est_un_bug(
         sessions_independantes,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
         cle_idempotence="appel-42",
     )
 
-    with pytest.raises(ValueError, match="réemployée par"):
+    with pytest.raises(FauteAppelantError, match="réemployée par"):
         await annuler(
             sessions_independantes,
             reservation.course_id,
@@ -3514,8 +4020,8 @@ async def _rejeu_tardif(
         fabrique,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition,
         settings=reglages(),
         instant_reference=a(13, 50),
@@ -3526,8 +4032,8 @@ async def _rejeu_tardif(
             fabrique,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition,
             settings=reglages(),
             instant_reference=plus_tard,
@@ -3537,8 +4043,8 @@ async def _rejeu_tardif(
         fabrique,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition,
         settings=reglages(),
         instant_reference=plus_tard,
@@ -3626,24 +4132,24 @@ async def test_une_cle_reemployee_avec_d_autres_arguments_est_un_bug(
         sessions_independantes,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
         cle_idempotence="appel-42",
     )
 
-    with pytest.raises(ValueError, match="idempotence"):
+    with pytest.raises(FauteAppelantError, match="idempotence"):
         await reserver(
             sessions_independantes,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
+            FAUBOURG_DIT,
             # Le client s'est ravisé : même appel, autre destination. L'heure ne
             # change PAS — sinon `debut` discriminerait à la place de la
             # destination, et retirer celle-ci de l'empreinte passerait au vert.
-            GARE_DE_LYON_ADRESSE,
+            GARE_DE_LYON_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -3675,28 +4181,32 @@ async def test_chaque_argument_de_reserver_entre_dans_l_empreinte(
     origine: dict[str, Any] = {
         "telephone": DEPLACEMENT_TELEPHONE,
         "prenom": "Léa",
-        "depart": FAUBOURG,
-        "destination": REPUBLIQUE_ADRESSE,
+        "depart": FAUBOURG_DIT,
+        "destination": REPUBLIQUE_DITE,
         "debut": a(14),
         "chauffeur": (karim, "Karim"),
     }
-    # Les deux adresses ne changent que par leur libellé, coordonnées comprises
-    # identiques. Sans cela, retirer le libellé de l'empreinte passerait au vert :
-    # la géométrie discriminerait à sa place, et le test croirait couvrir ce
-    # qu'il ne couvre pas. Mesuré — la mutation survivait.
+    # Les deux formulations désignent la même adresse pour la BAN — le double la
+    # reconnaît sur « faubourg » et « republique » —, et elles n'en restent pas
+    # moins deux demandes distinctes. C'est ce montage qui éprouve I1 : ce qui
+    # entre dans l'empreinte est ce que le client a dicté, jamais ce que la BAN en
+    # a dérivé. Si l'empreinte portait le libellé résolu, ces deux appels
+    # deviendraient un rejeu et le test tomberait.
     autre: dict[str, Any] = {
         "telephone": "+33600000002",
         "prenom": "Paul",
-        "depart": replace(FAUBOURG, libelle="14 Rue du Faubourg Saint-Antoine"),
-        "destination": replace(REPUBLIQUE_ADRESSE, libelle="Place de la Bastille"),
+        "depart": "12 faubourg saint antoine, paris 12e",
+        "destination": "republique, place, paris",
         "debut": a(16),
         "chauffeur": (sonia, "Sonia"),
     }
-    for cle in ("depart", "destination"):
-        assert (autre[cle].latitude, autre[cle].longitude) == (
-            origine[cle].latitude,
-            origine[cle].longitude,
-        ), "seul le libellé doit distinguer les deux adresses"
+    for cle, attendue in (("depart", FAUBOURG), ("destination", REPUBLIQUE_ADRESSE)):
+        for source in (origine, autre):
+            resolue = await rechercher_adresse(source[cle], settings=reglages())
+            assert resolue == attendue, (
+                "les deux formulations doivent résoudre vers la même adresse, "
+                "sinon c'est la résolution qui discrimine et non le libellé dicté"
+            )
 
     async def poser(arguments: dict[str, Any]) -> Reservation:
         identifiant, nom = arguments["chauffeur"]
@@ -3716,7 +4226,7 @@ async def test_chaque_argument_de_reserver_entre_dans_l_empreinte(
     modifie = {**origine, champ: autre[champ]}
     assert modifie != origine, "le montage doit bien changer quelque chose"
 
-    with pytest.raises(ValueError, match="idempotence"):
+    with pytest.raises(FauteAppelantError, match="idempotence"):
         await poser(modifie)
 
 
@@ -3740,7 +4250,7 @@ async def test_l_heure_visee_par_deplacer_entre_dans_l_empreinte(
         sessions_independantes, course_id, a(14), cle_idempotence="appel-7"
     )
 
-    with pytest.raises(ValueError, match="idempotence"):
+    with pytest.raises(FauteAppelantError, match="idempotence"):
         await deplacer_vers(
             sessions_independantes, course_id, a(16), cle_idempotence="appel-7"
         )
@@ -3772,7 +4282,7 @@ async def test_la_course_visee_par_annuler_entre_dans_l_empreinte(
         cle_idempotence="appel-9",
     )
 
-    with pytest.raises(ValueError, match="idempotence"):
+    with pytest.raises(FauteAppelantError, match="idempotence"):
         await annuler(
             sessions_independantes,
             seconde,
@@ -3793,6 +4303,12 @@ async def test_la_course_visee_par_annuler_entre_dans_l_empreinte(
         ("ville", "PARIS"),
         ("latitude", REPUBLIQUE.latitude + 0.00002),
         ("longitude", REPUBLIQUE.longitude + 0.00002),
+        # Le libellé, depuis le lot 3. Il était le seul champ que ce test devait
+        # épargner tant que l'empreinte portait ce que la BAN rendait ; c'est
+        # maintenant le libellé **dicté** qui identifie la demande, donc une
+        # révision du référentiel — « Rue » devenu « rue », un arrondissement
+        # ajouté — ne fait plus une autre course.
+        ("libelle", "Place de la République, 75003 Paris"),
     ],
 )
 async def test_le_jugement_de_la_ban_n_entre_pas_dans_l_empreinte(
@@ -3814,34 +4330,40 @@ async def test_le_jugement_de_la_ban_n_entre_pas_dans_l_empreinte(
     Si ces valeurs entraient dans l'empreinte, un rejeu suivant une simple
     re-résolution se verrait refuser — avec un message accusant l'appelant
     d'avoir réemployé sa clé, alors qu'il redemande exactement la même course.
-    Le libellé, lui, compte : c'est ce qu'on relit au client, et
-    `test_chaque_argument_de_reserver_entre_dans_l_empreinte` l'éprouve à
-    coordonnées identiques.
+    Ce qui compte, et que ce test n'atteint pas, est le libellé **dicté** :
+    `test_chaque_argument_de_reserver_entre_dans_l_empreinte` l'éprouve, sur deux
+    formulations que la BAN résout vers la même adresse.
+
+    La révision est posée **dans le double de la BAN**, entre les deux appels, et
+    non passée en argument : depuis le lot 3, `reserver` résout lui-même, et un
+    appelant ne peut plus lui tendre une adresse. C'est la situation réelle — le
+    référentiel a bougé entre l'appel et le rappel du client.
     """
     osrm(600.0)
     karim = (await poser_la_flotte(sessions_independantes))[0]
 
-    async def poser(destination: Adresse) -> Reservation:
+    async def poser() -> Reservation:
         return await reserver(
             sessions_independantes,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
-            destination,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
             cle_idempotence="appel-42",
         )
 
-    premier = await poser(REPUBLIQUE_ADRESSE)
+    premier = await poser()
     revisee = replace(REPUBLIQUE_ADRESSE, **{champ: valeur})
     assert revisee != REPUBLIQUE_ADRESSE, "le montage doit bien réviser quelque chose"
-    # Le libellé est le seul champ que la révision ne touche jamais : c'est lui
-    # qui identifie l'adresse, et son cas est éprouvé ailleurs.
-    assert revisee.libelle == REPUBLIQUE_ADRESSE.libelle
+    ban(republique=revisee)
+    assert await rechercher_adresse(REPUBLIQUE_DITE, settings=reglages()) == revisee, (
+        "le double doit réellement rendre l'adresse révisée"
+    )
 
-    rejeu = await poser(revisee)
+    rejeu = await poser()
 
     assert rejeu == premier, "une révision de la BAN ne fait pas une autre demande"
     assert await compter(sessions_independantes, Course) == 1
@@ -3866,8 +4388,8 @@ async def test_la_meme_demande_dans_un_autre_fuseau_reste_un_rejeu(
         sessions_independantes,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -3877,8 +4399,8 @@ async def test_la_meme_demande_dans_un_autre_fuseau_reste_un_rejeu(
         sessions_independantes,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14).astimezone(paris), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -3905,8 +4427,8 @@ async def test_deux_cles_distinctes_posent_deux_courses(
         sessions_independantes,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -3916,8 +4438,8 @@ async def test_deux_cles_distinctes_posent_deux_courses(
         sessions_independantes,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), sonia, "Sonia"),
         settings=reglages(),
         instant_reference=MAINTENANT,
@@ -3970,8 +4492,8 @@ async def test_deux_rejeux_simultanes_ne_posent_qu_une_course(
             fabrique_synchronisee,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -4025,8 +4547,8 @@ async def test_reserver_rejoue_ne_confirme_pas_une_course_annulee(
         sessions_independantes,
         DEPLACEMENT_TELEPHONE,
         "Léa",
-        FAUBOURG,
-        REPUBLIQUE_ADRESSE,
+        FAUBOURG_DIT,
+        REPUBLIQUE_DITE,
         proposition_a(a(14), karim),
         **args,
     )
@@ -4042,8 +4564,8 @@ async def test_reserver_rejoue_ne_confirme_pas_une_course_annulee(
             sessions_independantes,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             **args,
         )
@@ -4105,8 +4627,8 @@ async def test_un_rejeu_dont_la_course_tient_toujours_reste_servi(
             sessions_independantes,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             **args,
         )
@@ -4180,8 +4702,8 @@ async def test_une_cle_apparue_pendant_la_passe_1_est_relue_sous_le_verrou(
                 sessions_independantes,
                 DEPLACEMENT_TELEPHONE,
                 "Léa",
-                FAUBOURG,
-                REPUBLIQUE_ADRESSE,
+                FAUBOURG_DIT,
+                REPUBLIQUE_DITE,
                 proposition_a(a(14), karim),
                 cle_idempotence="appel-42",
                 **args,
@@ -4199,8 +4721,8 @@ async def test_une_cle_apparue_pendant_la_passe_1_est_relue_sous_le_verrou(
             fabrique_avec_jumeau,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             cle_idempotence="appel-42",
             **args,
@@ -4294,8 +4816,8 @@ async def test_un_rejeu_ne_confirme_pas_un_horaire_qui_a_bouge(
             sessions_independantes,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             cle_idempotence="appel-42",
             **args,
@@ -4324,8 +4846,8 @@ async def test_un_rejeu_ne_confirme_pas_un_horaire_qui_a_bouge(
                 sessions_independantes,
                 DEPLACEMENT_TELEPHONE,
                 "Léa",
-                FAUBOURG,
-                REPUBLIQUE_ADRESSE,
+                FAUBOURG_DIT,
+                REPUBLIQUE_DITE,
                 proposition_a(a(14), karim),
                 cle_idempotence="appel-42",
                 **args,
@@ -4365,8 +4887,8 @@ async def test_un_rejeu_ne_confirme_pas_une_duree_qui_a_change(
             sessions_independantes,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             **args,
         )
@@ -4419,7 +4941,7 @@ async def test_la_course_visee_par_deplacer_entre_dans_l_empreinte(
         sessions_independantes, premiere, a(14), cle_idempotence="appel-7"
     )
 
-    with pytest.raises(ValueError, match="d'autres arguments"):
+    with pytest.raises(FauteAppelantError, match="d'autres arguments"):
         await deplacer_vers(
             sessions_independantes, seconde, a(14), cle_idempotence="appel-7"
         )
@@ -4663,23 +5185,23 @@ async def test_une_cle_d_idempotence_vide_est_une_faute_de_programmation(
         sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
     )
 
-    with pytest.raises(ValueError, match="idempotence vide"):
+    with pytest.raises(FauteAppelantError, match="idempotence vide"):
         await reserver(
             sessions_independantes,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
             cle_idempotence=cle,
         )
-    with pytest.raises(ValueError, match="idempotence vide"):
+    with pytest.raises(FauteAppelantError, match="idempotence vide"):
         await deplacer_vers(
             sessions_independantes, course_id, a(14), cle_idempotence=cle
         )
-    with pytest.raises(ValueError, match="idempotence vide"):
+    with pytest.raises(FauteAppelantError, match="idempotence vide"):
         await annuler(
             sessions_independantes,
             course_id,
@@ -4713,8 +5235,8 @@ async def test_une_cle_entouree_d_espaces_reste_le_meme_rejeu(
             sessions_independantes,
             DEPLACEMENT_TELEPHONE,
             "Léa",
-            FAUBOURG,
-            REPUBLIQUE_ADRESSE,
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
             proposition_a(a(14), karim),
             settings=reglages(),
             instant_reference=MAINTENANT,
@@ -4729,3 +5251,52 @@ async def test_une_cle_entouree_d_espaces_reste_le_meme_rejeu(
     async with sessions_independantes() as session:
         trace = await session.get(OperationIdempotente, "appel-42")
         assert trace is not None, "la clé est stockée nettoyée"
+
+
+@respx.mock
+@pytest.mark.parametrize("role", ["depart", "destination"])
+async def test_un_libelle_borde_d_espaces_reste_la_meme_demande(
+    sessions_independantes: async_sessionmaker[AsyncSession], role: str
+) -> None:
+    """Le pendant du test ci-dessus, sur les libellés dictés.
+
+    Depuis le lot 3, `reserver` prend des libellés et les fait entrer dans son
+    empreinte. Le nettoyage qu'il leur applique était sans test : mesuré, le
+    retirer laissait les 483 tests verts. Sans lui, `" Bastille "` et
+    `"Bastille"` font deux empreintes pour une seule demande, et le rejeu du
+    second s'entend refuser sa propre course avec le message qui accuse
+    l'appelant d'avoir réemployé sa clé — le mode d'échec que le lot 3 vient de
+    fermer, rouvert par la porte d'à côté.
+
+    Le chemin n'est pas atteignable par la façade REST, dont l'alias `Libelle`
+    nettoie déjà ; il l'est dès qu'une seconde façade appelle `reserver`, et la
+    garde vit dans le domaine précisément pour cela.
+
+    Paramétré sur les deux rôles : les deux `strip` sont indépendants, et un test
+    qui n'éprouve que le départ laisse retirer celui de la destination sans rien
+    casser — mesuré.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    async def poser(*, borde: bool) -> Reservation:
+        libelles = {"depart": FAUBOURG_DIT, "destination": REPUBLIQUE_DITE}
+        if borde:
+            libelles[role] = f"  {libelles[role]}  "
+        return await reserver(
+            sessions_independantes,
+            DEPLACEMENT_TELEPHONE,
+            "Léa",
+            libelles["depart"],
+            libelles["destination"],
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+            cle_idempotence="appel-42",
+        )
+
+    premier = await poser(borde=False)
+    rejeu = await poser(borde=True)
+
+    assert rejeu == premier, "un espace de bord ne fait pas une autre adresse"
+    assert await compter(sessions_independantes, Course) == 1

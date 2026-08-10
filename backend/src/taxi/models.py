@@ -20,7 +20,13 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.engine import Dialect
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    mapped_column,
+    relationship,
+    validates,
+)
 from sqlalchemy.types import TypeDecorator
 
 
@@ -62,6 +68,32 @@ def maintenant() -> datetime:
     return datetime.now(UTC)
 
 
+# Les cinq longueurs qu'une façade doit connaître, et elles seules. SQLite ne
+# fait rien respecter d'un `String(20)` : ce sont les validateurs des façades qui
+# protègent la colonne, et ils recopiaient ces nombres à la main — deux
+# exemplaires aujourd'hui, un troisième programmé avec la façade MCP du lot 5. Le
+# jour où une colonne s'élargit, la copie oubliée continue de refuser en 422 sans
+# qu'aucune erreur ne le signale, et personne n'a de raison d'aller regarder la
+# façade.
+#
+# Les autres colonnes de texte gardent leur longueur écrite sur place —
+# `calendrier_google`, `operation`, `empreinte`… Rien hors de ce module n'a à les
+# connaître, et les remonter ici en ferait une liste où l'on ne verrait plus ce
+# qui est un contrat de frontière.
+#
+# `LONGUEUR_TELEPHONE` sert aussi à `Chauffeur.telephone`, qu'aucune façade ne
+# valide : elle nomme le format d'un numéro, pas le contrat d'une route. Laisser
+# un `20` nu à côté d'elle inviterait à « corriger » l'un des deux.
+#
+# Les tests, eux, écrivent ces valeurs en dur et doivent continuer : les importer
+# d'ici ferait comparer une valeur à elle-même.
+LONGUEUR_TELEPHONE = 20
+LONGUEUR_PRENOM = 80
+LONGUEUR_NOM_CHAUFFEUR = 80
+LONGUEUR_LIBELLE = 300
+LONGUEUR_CLE_IDEMPOTENCE = 80
+
+
 class StatutCourse(StrEnum):
     PREVUE = "prevue"
     ANNULEE = "annulee"
@@ -76,8 +108,10 @@ class Chauffeur(Base):
     __tablename__ = "chauffeur"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    nom: Mapped[str] = mapped_column(String(80), unique=True)
-    telephone: Mapped[str | None] = mapped_column(String(20), default=None)
+    nom: Mapped[str] = mapped_column(String(LONGUEUR_NOM_CHAUFFEUR), unique=True)
+    telephone: Mapped[str | None] = mapped_column(
+        String(LONGUEUR_TELEPHONE), default=None
+    )
     actif: Mapped[bool] = mapped_column(default=True)
     # Renseigné au lot 6, quand le chauffeur autorise l'accès à son agenda.
     calendrier_google: Mapped[str | None] = mapped_column(String(200), default=None)
@@ -91,6 +125,20 @@ class Chauffeur(Base):
         back_populates="chauffeur", lazy="raise_on_sql", passive_deletes="all"
     )
 
+    @validates("nom")
+    def _nom_sans_bords(self, _cle: str, valeur: str) -> str:
+        """Le nom est une clé de comparaison, pas seulement un libellé.
+
+        `_chauffeur_propose` confronte ce nom à celui que l'appelant recopie, et
+        `unique=True` ne rapproche pas `" Karim "` de `"Karim"` : les deux lignes
+        coexisteraient. Normaliser à l'écriture ferme la porte par où la donnée
+        sale entrerait — un import d'exploitant, l'onboarding du lot 6 —, là où la
+        comparaison ne fait que réparer les dégâts après coup.
+
+        Ne répare pas les lignes déjà posées : le dépôt n'a pas de migration.
+        """
+        return valeur.strip()
+
     def __repr__(self) -> str:
         return f"Chauffeur(id={self.id!r}, nom={self.nom!r})"
 
@@ -99,8 +147,10 @@ class Client(Base):
     __tablename__ = "client"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    telephone: Mapped[str] = mapped_column(String(20), unique=True, index=True)
-    prenom: Mapped[str] = mapped_column(String(80))
+    telephone: Mapped[str] = mapped_column(
+        String(LONGUEUR_TELEPHONE), unique=True, index=True
+    )
+    prenom: Mapped[str] = mapped_column(String(LONGUEUR_PRENOM))
     cree_le: Mapped[datetime] = mapped_column(InstantUTC, default=maintenant)
 
     courses: Mapped[list["Course"]] = relationship(
@@ -193,10 +243,10 @@ class Course(Base):
     client_id: Mapped[int] = mapped_column(ForeignKey("client.id"))
     chauffeur_id: Mapped[int] = mapped_column(ForeignKey("chauffeur.id"))
 
-    depart: Mapped[str] = mapped_column(String(300))
+    depart: Mapped[str] = mapped_column(String(LONGUEUR_LIBELLE))
     depart_latitude: Mapped[float]
     depart_longitude: Mapped[float]
-    destination: Mapped[str] = mapped_column(String(300))
+    destination: Mapped[str] = mapped_column(String(LONGUEUR_LIBELLE))
     destination_latitude: Mapped[float]
     destination_longitude: Mapped[float]
 
@@ -287,7 +337,7 @@ class OperationIdempotente(Base):
 
     __tablename__ = "idempotence"
 
-    cle: Mapped[str] = mapped_column(String(80), primary_key=True)
+    cle: Mapped[str] = mapped_column(String(LONGUEUR_CLE_IDEMPOTENCE), primary_key=True)
     operation: Mapped[str] = mapped_column(String(60))
     empreinte: Mapped[str] = mapped_column(String(64))
     resultat: Mapped[str] = mapped_column(Text)
