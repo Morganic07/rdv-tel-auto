@@ -650,7 +650,10 @@ async def test_le_deplacement_rend_l_ancien_et_le_nouveau_debut(
         posee = await poser_une_course(appelant)
         reponse = await appelant.post(
             f"/courses/{posee['course_id']}/deplacement",
-            json={"nouvelle_heure": "2026-06-03T17:00:00"},
+            json={
+                "telephone": "+33600000001",
+                "nouvelle_heure": "2026-06-03T17:00:00",
+            },
         )
 
     assert reponse.status_code == 200, reponse.text
@@ -681,10 +684,12 @@ async def test_l_annulation_libere_le_creneau_et_se_redit_a_l_identique(
     async with ouvrir_api(sessions_independantes) as appelant:
         posee = await poser_une_course(appelant)
         premiere = await appelant.post(
-            f"/courses/{posee['course_id']}/annulation", json={}
+            f"/courses/{posee['course_id']}/annulation",
+            json={"telephone": "+33600000001"},
         )
         seconde = await appelant.post(
-            f"/courses/{posee['course_id']}/annulation", json={}
+            f"/courses/{posee['course_id']}/annulation",
+            json={"telephone": "+33600000001"},
         )
         rendu = await chercher_un_creneau(appelant)
 
@@ -732,7 +737,8 @@ async def test_l_annulation_rend_la_course_entiere_et_pas_seulement_son_debut(
     async with ouvrir_api(sessions_independantes) as appelant:
         posee = await poser_une_course(appelant)
         reponse = await appelant.post(
-            f"/courses/{posee['course_id']}/annulation", json={}
+            f"/courses/{posee['course_id']}/annulation",
+            json={"telephone": "+33600000001"},
         )
 
     assert reponse.status_code == 200, reponse.text
@@ -874,7 +880,10 @@ async def test_un_deplacement_en_conflit_rend_le_motif_a_lire_au_client(
 
         reponse = await appelant.post(
             f"/courses/{posee['course_id']}/deplacement",
-            json={"nouvelle_heure": "2026-06-03T16:50:00"},
+            json={
+                "telephone": "+33600000001",
+                "nouvelle_heure": "2026-06-03T16:50:00",
+            },
         )
 
     assert reponse.status_code == 409, reponse.text
@@ -893,10 +902,79 @@ async def test_une_course_inconnue_est_un_refus_et_non_une_panne(
     simuler_services()
 
     async with ouvrir_api(sessions_independantes) as appelant:
-        reponse = await appelant.post("/courses/4242/annulation", json={})
+        reponse = await appelant.post(
+            "/courses/4242/annulation", json={"telephone": "+33600000001"}
+        )
 
     assert reponse.status_code == 409
     assert reponse.json() == {"message": MESSAGE_COURSE_INTROUVABLE}
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("chemin", "corps"),
+    [
+        ("deplacement", {"nouvelle_heure": "2026-06-03T17:00:00"}),
+        ("annulation", {}),
+    ],
+    ids=["deplacement", "annulation"],
+)
+async def test_la_course_d_un_autre_numero_est_introuvable_par_la_route(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    flotte: list[int],
+    chemin: str,
+    corps: dict[str, Any],
+) -> None:
+    """La garde de propriété (4.0) traverse la façade sans se reformuler.
+
+    Même code et même message que la course inconnue du test précédent : côté
+    REST aussi, les deux refus sont indiscernables. Un 403 les séparerait — et un
+    403 sur un identifiant qu'on énumère dit « celle-ci existe ».
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant)
+        reponse = await appelant.post(
+            f"/courses/{posee['course_id']}/{chemin}",
+            json={"telephone": "+33699999999", **corps},
+        )
+
+    assert reponse.status_code == 409, reponse.text
+    assert reponse.json() == {"message": MESSAGE_COURSE_INTROUVABLE}
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("chemin", "corps"),
+    [
+        ("deplacement", {"nouvelle_heure": "2026-06-03T17:00:00"}),
+        ("annulation", {}),
+    ],
+    ids=["deplacement", "annulation"],
+)
+async def test_les_deux_routes_exigent_le_numero(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    flotte: list[int],
+    chemin: str,
+    corps: dict[str, Any],
+) -> None:
+    """Sans numéro, la demande est inexploitable — pas servie sans garde.
+
+    Le champ est obligatoire dans le corps : s'il devenait optionnel, l'omettre
+    suffirait à contourner la propriété, et c'est le seul contournement qui ne
+    demande pas même de connaître un autre numéro.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant)
+        reponse = await appelant.post(
+            f"/courses/{posee['course_id']}/{chemin}", json=corps
+        )
+
+    assert reponse.status_code == 422, reponse.text
+    assert reponse.json() == {"message": MESSAGE_DEMANDE_ILLISIBLE}
 
 
 @respx.mock
@@ -1078,7 +1156,8 @@ async def test_un_rejeu_dont_la_course_a_ete_annulee_est_refuse_et_non_confirme(
         premiere = await reserver_le_creneau(appelant, creneau, cle="appel-42")
         assert premiere.status_code == 201, premiere.text
         annulation = await appelant.post(
-            f"/courses/{premiere.json()['course_id']}/annulation", json={}
+            f"/courses/{premiere.json()['course_id']}/annulation",
+            json={"telephone": "+33600000001"},
         )
         assert annulation.status_code == 200, annulation.text
         rejeu = await reserver_le_creneau(appelant, creneau, cle="appel-42")
@@ -1135,7 +1214,7 @@ async def test_une_cle_reemployee_d_une_operation_a_l_autre_est_refusee_de_meme(
         assert posee.status_code == 201, posee.text
         reponse = await appelant.post(
             f"/courses/{posee.json()['course_id']}/annulation",
-            json={"cle_idempotence": "appel-42"},
+            json={"telephone": "+33600000001", "cle_idempotence": "appel-42"},
         )
 
     assert reponse.status_code == 422, reponse.text
@@ -1279,7 +1358,9 @@ async def test_une_panne_ne_dit_rien_de_la_panne(
         sessions_independantes, remonter_les_pannes=False
     ) as appelant:
         with caplog.at_level(logging.ERROR, logger="taxi.api"):
-            reponse = await appelant.post("/courses/1/annulation", json={})
+            reponse = await appelant.post(
+                "/courses/1/annulation", json={"telephone": "+33600000001"}
+            )
 
     assert reponse.status_code == 500
     assert reponse.json() == {"message": MESSAGE_PANNE}
@@ -2104,9 +2185,15 @@ async def test_chaque_operation_laisse_sa_trace(
         await appelant.post("/courses/recherche", json={"telephone": "+33600000001"})
         await appelant.post(
             f"/courses/{posee['course_id']}/deplacement",
-            json={"nouvelle_heure": "2026-06-03T17:00:00"},
+            json={
+                "telephone": "+33600000001",
+                "nouvelle_heure": "2026-06-03T17:00:00",
+            },
         )
-        await appelant.post(f"/courses/{posee['course_id']}/annulation", json={})
+        await appelant.post(
+            f"/courses/{posee['course_id']}/annulation",
+            json={"telephone": "+33600000001"},
+        )
 
     traces = await lire_journal(sessions_independantes)
 
@@ -2151,7 +2238,10 @@ async def test_une_trace_porte_ses_arguments_sa_reponse_et_sa_duree(
         posee = await poser_une_course(appelant)
         await appelant.post(
             f"/courses/{posee['course_id']}/deplacement",
-            json={"nouvelle_heure": "2026-06-03T17:00:00"},
+            json={
+                "telephone": "+33600000001",
+                "nouvelle_heure": "2026-06-03T17:00:00",
+            },
         )
 
     trace = (await lire_journal(sessions_independantes))[-1]
@@ -2361,7 +2451,9 @@ async def test_un_refus_laisse_une_trace_qui_nomme_sa_cause(
     simuler_services()
 
     async with ouvrir_api(sessions_independantes) as appelant:
-        reponse = await appelant.post("/courses/4242/annulation", json={})
+        reponse = await appelant.post(
+            "/courses/4242/annulation", json={"telephone": "+33600000001"}
+        )
 
     assert reponse.status_code == 409
     traces = await lire_journal(sessions_independantes)
@@ -2402,7 +2494,9 @@ async def test_une_panne_indicible_laisse_aussi_sa_trace(
     async with ouvrir_api(
         sessions_independantes, remonter_les_pannes=False
     ) as appelant:
-        reponse = await appelant.post("/courses/7/annulation", json={})
+        reponse = await appelant.post(
+            "/courses/7/annulation", json={"telephone": "+33600000001"}
+        )
 
     assert reponse.status_code == 500
     traces = await lire_journal(sessions_independantes)

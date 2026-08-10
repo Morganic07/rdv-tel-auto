@@ -1218,6 +1218,7 @@ async def deplacer(
     course_id: int,
     nouvelle_heure: datetime,
     *,
+    telephone: str,
     settings: Settings | None = None,
     client: httpx.AsyncClient | None = None,
     instant_reference: datetime | None = None,
@@ -1274,9 +1275,26 @@ async def deplacer(
     créneau tient —, mais `ancien_debut` vaudrait alors la nouvelle heure, et
     l'agent lirait « votre course de 15 heures est décalée à 15 heures ». La clé
     rend le résultat d'origine, celui qui oppose les deux horaires.
+
+    **`telephone` est ce qui autorise le déplacement (4.0).** Une course qui
+    n'appartient pas au numéro présenté est introuvable, du même refus et du même
+    message qu'un identifiant qui ne désigne rien — voir `_course`. Le paramètre
+    est nommé et sans valeur par défaut : un défaut ferait de l'oubli une garde
+    silencieusement désarmée, là où l'absence lève un `TypeError` au premier
+    appel.
     """
     reglages = settings or get_settings()
     cle_idempotence = _cle_valide(cle_idempotence)
+
+    # Comme dans `reserver`, et pas seulement par symétrie : sans cette garde le
+    # numéro vide descend jusqu'à la requête, n'y trouve aucun client, et
+    # ressort en `CourseIntrouvableError` — dicible, donc lue au client, à qui
+    # l'agent annoncerait la disparition d'une course bien présente.
+    numero = telephone.strip()
+    if not numero:
+        raise FauteAppelantError(
+            "téléphone vide : aucune course ne peut lui être rattachée"
+        )
 
     # Avant tout `astimezone`, qui sur un instant naïf suppose silencieusement
     # l'heure locale de la machine — deux heures d'écart en été, sur les deux
@@ -1298,7 +1316,16 @@ async def deplacer(
     # les appels réseau que la clé sert justement à ne pas repayer. Et avant
     # `_verifier_bornes`, qui vit dans la passe 1 : sur un rejeu il n'y a rien à
     # écrire, donc rien à borner — voir `reserver` pour le détail.
-    empreinte = _empreinte({"course_id": course_id, "nouvelle_heure": nouvelle_heure})
+    # `telephone` entre dans l'empreinte : sans lui, un rejeu sous la même clé
+    # avec un autre numéro rendrait le résultat mémorisé d'autrui. C'est bien ce
+    # que le client a présenté, pas ce qu'un service en a dérivé.
+    empreinte = _empreinte(
+        {
+            "course_id": course_id,
+            "nouvelle_heure": nouvelle_heure,
+            "telephone": numero,
+        }
+    )
     if cle_idempotence is not None:
         async with fabrique() as relecture:
             connu = await _resultat_memorise(
@@ -1311,7 +1338,7 @@ async def deplacer(
     # Passe 1, hors transaction : c'est celle qui parle à OSRM. Elle refuse tôt,
     # avant d'avoir pris le moindre verrou, et remplit le cache pour la seconde.
     async with fabrique() as lecture:
-        course = await _course_deplacable(lecture, course_id, instant)
+        course = await _course_deplacable(lecture, course_id, numero, instant)
         creneau = _creneau_de(course, nouvelle_heure)
         _verifier_bornes(creneau, instant, reglages)
         chauffeur = await _chauffeur(lecture, course.chauffeur_id)
@@ -1343,7 +1370,7 @@ async def deplacer(
             # Relue et non transportée depuis la passe 1 : entre les deux, elle a
             # pu être annulée, ou déplacée par le pont Google du lot 6. Un objet
             # ORM détaché de sa session dirait l'état d'avant.
-            course = await _course_deplacable(ecriture, course_id, instant)
+            course = await _course_deplacable(ecriture, course_id, numero, instant)
             creneau = _creneau_de(course, nouvelle_heure)
             _verifier_bornes(creneau, instant, reglages)
             chauffeur = await _chauffeur(ecriture, course.chauffeur_id)
@@ -1411,6 +1438,7 @@ async def annuler(
     fabrique: async_sessionmaker[AsyncSession],
     course_id: int,
     *,
+    telephone: str,
     instant_reference: datetime | None = None,
     cle_idempotence: str | None = None,
 ) -> Annulation:
@@ -1468,8 +1496,22 @@ async def annuler(
     aucun réglage et n'ouvre aucune connexion sortante. Les porter pour aligner
     les cinq signatures ferait deux paramètres morts, que le lot 3 croirait
     utiles.
+
+    **`telephone` est ce qui autorise l'annulation (4.0).** Même garde et même
+    refus que dans `deplacer` : une course qui n'appartient pas au numéro
+    présenté est introuvable, mot pour mot. La garde porte ici plus loin que le
+    refus — annuler la course d'autrui la retire du planning pour de bon, là où
+    la déplacer laisse au moins une trace déplaçable.
     """
     cle_idempotence = _cle_valide(cle_idempotence)
+
+    # Voir `deplacer` : un numéro vide ressortirait en refus dicible, et l'agent
+    # annoncerait au client la disparition d'une course qui n'a pas bougé.
+    numero = telephone.strip()
+    if not numero:
+        raise FauteAppelantError(
+            "téléphone vide : aucune course ne peut lui être rattachée"
+        )
 
     # Avant tout `astimezone`, qui sur un naïf suppose l'heure locale de la
     # machine : la garde « déjà terminée » porterait deux heures à côté en été.
@@ -1479,7 +1521,9 @@ async def annuler(
             "fournir un datetime avec fuseau"
         )
     instant = (instant_reference or maintenant()).astimezone(UTC)
-    empreinte = _empreinte({"course_id": course_id})
+    # Voir `deplacer` : le numéro entre dans l'empreinte, sans quoi un rejeu sous
+    # la même clé avec un autre numéro rendrait l'annulation d'autrui.
+    empreinte = _empreinte({"course_id": course_id, "telephone": numero})
 
     try:
         async with fabrique() as ecriture, transaction_ecriture(ecriture):
@@ -1493,7 +1537,7 @@ async def annuler(
                 )
                 if connu is not None:
                     return connu
-            course = await _course(ecriture, course_id)
+            course = await _course(ecriture, course_id, numero)
             # Avant la garde sur l'heure, et non après : une course annulée le
             # reste quoi qu'il arrive, et le client qui rappelle le lendemain
             # doit s'entendre confirmer son annulation — pas « cette course est
@@ -1699,7 +1743,7 @@ async def _chauffeur_propose(
 
 
 async def _course_deplacable(
-    session: AsyncSession, course_id: int, instant: datetime
+    session: AsyncSession, course_id: int, numero: str, instant: datetime
 ) -> Course:
     """Charge la course à déplacer, ou dit au client pourquoi elle ne l'est pas.
 
@@ -1713,7 +1757,7 @@ async def _course_deplacable(
     `TERMINEE`, et s'y fier laisserait déplacer une course d'avant-hier restée
     `PREVUE`. C'est l'heure qui tranche, le statut qui distingue le motif.
     """
-    course = await _course(session, course_id)
+    course = await _course(session, course_id, numero)
     if course.statut is StatutCourse.ANNULEE:
         raise CourseNonDeplacableError(MESSAGE_COURSE_ANNULEE)
     if course.statut is StatutCourse.TERMINEE or course.fin <= instant:
@@ -1788,14 +1832,31 @@ async def _refuser_si_rejeu_perime(
         raise RejeuPerimeError(MESSAGE_REJEU_PERIME)
 
 
-async def _course(session: AsyncSession, course_id: int) -> Course:
-    """Charge une course, ou dit au client qu'elle n'existe pas.
+async def _course(session: AsyncSession, course_id: int, numero: str) -> Course:
+    """Charge la course de ce numéro, ou dit au client qu'elle n'existe pas.
 
     Séparé de `_course_deplacable` parce qu'`annuler` a besoin du chargement et
     de ce refus-là, mais pas des deux gardes qui suivent : une course annulée lui
     est un succès, pas une impasse.
+
+    **La propriété se filtre dans la requête, pas après le chargement.** Charger
+    par clé primaire puis comparer `client_id` donnerait le même refus, mais deux
+    états y sont confondus : la course d'autrui et la course inexistante. Le
+    prédicat les rend indistinguables jusque dans le plan d'exécution — il n'y a
+    pas de branche où la ligne d'autrui a été lue.
+
+    **Le refus est celui de « course introuvable », mot pour mot.** Un refus
+    propre — « cette course n'est pas la vôtre » — confirmerait à l'appelant que
+    l'identifiant désigne une course réelle, et les identifiants sont des entiers
+    séquentiels : il suffirait de compter pour cartographier le planning. Ce que
+    l'agent dit du numéro qu'on lui a présenté ne doit pas dépendre de ce qui
+    existe derrière.
     """
-    course = await session.get(Course, course_id)
+    course = await session.scalar(
+        select(Course)
+        .join(Client, Course.client_id == Client.id)
+        .where(Course.id == course_id, Client.telephone == numero)
+    )
     if course is None:
         raise CourseIntrouvableError(MESSAGE_COURSE_INTROUVABLE)
     return course

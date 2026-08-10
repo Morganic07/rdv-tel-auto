@@ -411,6 +411,15 @@ class CoursesTrouvees(BaseModel):
 
 
 class DemandeDeplacement(BaseModel):
+    """`telephone` désigne le propriétaire, pas l'appelant technique (4.0).
+
+    Le jeton de la story 3.2 authentifie l'agent, pas le client : il ne dit rien
+    de la personne au bout du fil. C'est ce numéro-là qui décide si la course est
+    déplaçable, et son absence est un 422 — un champ optionnel rendrait la garde
+    contournable en l'omettant.
+    """
+
+    telephone: Telephone
     nouvelle_heure: datetime
     cle_idempotence: CleIdempotence | None = None
 
@@ -451,6 +460,9 @@ class CourseDeplacee(BaseModel):
 
 
 class DemandeAnnulation(BaseModel):
+    """Voir `DemandeDeplacement` : le numéro décide, le jeton ne dit rien."""
+
+    telephone: Telephone
     cle_idempotence: CleIdempotence | None = None
 
 
@@ -1121,6 +1133,7 @@ def creer_app(
                 sessions,
                 course_id,
                 _en_utc(demande.nouvelle_heure, reglages),
+                telephone=demande.telephone,
                 settings=reglages,
                 client=client_http,
                 cle_idempotence=demande.cle_idempotence,
@@ -1145,7 +1158,10 @@ def creer_app(
         arguments = {"course_id": course_id, **demande.model_dump(mode="json")}
         async with _tracer(sessions, "annuler", arguments) as trace:
             annulation: Annulation = await operations.annuler(
-                sessions, course_id, cle_idempotence=demande.cle_idempotence
+                sessions,
+                course_id,
+                telephone=demande.telephone,
+                cle_idempotence=demande.cle_idempotence,
             )
             rendu = CourseAnnulee.depuis(annulation, reglages)
             trace.reponse = rendu

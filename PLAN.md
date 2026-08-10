@@ -71,8 +71,14 @@ opérations et rien d'autre :
 | `chercher_disponibilite(départ, destination, heure_souhaitée)` | Créneaux possibles avec le chauffeur pressenti |
 | `reserver(téléphone, prénom, départ, destination, créneau)` | Identifiant de course, ou refus si le créneau vient d'être pris |
 | `retrouver_courses(téléphone)` | Les courses à venir de ce numéro |
-| `deplacer(course_id, nouvelle_heure)` | Accord, ou **refus motivé** nommant la course suivante et le temps qui manque |
-| `annuler(course_id)` | Confirmation et libération du créneau |
+| `deplacer(téléphone, course_id, nouvelle_heure)` | Accord, ou **refus motivé** nommant la course suivante et le temps qui manque |
+| `annuler(téléphone, course_id)` | Confirmation et libération du créneau |
+
+Le numéro figure dans les quatre opérations qui touchent à une course parce que
+c'est lui qui désigne le client : le jeton de service authentifie l'agent, pas la
+personne au bout du fil. Une course qui n'appartient pas au numéro présenté est
+introuvable, du même refus qu'un identifiant qui ne désigne rien — les
+identifiants se suivent, et un refus distinct les rendrait énumérables.
 
 **La BAN et OSRM** règlent les deux problèmes que le métier ne peut pas trancher :
 transformer une adresse dictée au téléphone en adresse réelle, et savoir combien de
