@@ -93,11 +93,22 @@ fichier par nœud. **Une modification faite dans l'interface n'est pas terminée
 tant qu'elle n'est pas réexportée dans le dépôt** — et une story qui s'appuie
 dessus n'est pas cochable avant.
 
-Le mécanisme d'export reste à établir au moment où le premier agent existe : le
-schéma OpenAPI de l'API Dograh, interrogé sur une pile levée le 10 août 2026,
-n'expose aucune route (`paths` vide), donc rien ne dit ici s'il faut passer par
-un bouton de l'interface, une route non documentée ou un export en base. À
-trancher en 4.7, qui porte précisément la définition versionnée du workflow.
+L'export se fait par l'API, et la marche à suivre vit dans `agent/README.md` —
+pas ici, pour n'avoir qu'un endroit à corriger.
+
+Deux pièges de la pile, en revanche, sont à leur place ici :
+
+**Le schéma complet est sur `/api/v1/openapi.json`, pas sur `/openapi.json`.** Ce
+dernier répond `200` avec un document vide — `paths` à zéro —, ce qui se lit comme
+« cette API n'expose rien » alors qu'elle expose 136 routes. La première version
+de ce fichier en avait tiré la conclusion inverse, et rien dans la réponse ne
+signalait l'erreur.
+
+**L'en-tête d'authentification est `X-API-Key`, pas `Authorization`.** Une clé
+créée depuis l'interface (`POST /api/v1/user/api-keys`) présentée en
+`Authorization: Bearer` rend `401 Invalid or expired token` — un message qui
+accuse la clé alors que c'est l'en-tête qui est faux. Vérifié : la même clé en
+`X-API-Key` rend `200`.
 
 ## `--env-file`, et pourquoi il n'est pas facultatif
 

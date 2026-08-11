@@ -98,7 +98,7 @@ avant que le précédent soit entièrement coché.
       des fichiers disjoints sert à ce qu'un lot se vérifie en clôture sans rouvrir
       le précédent, et celle-ci est justement un report du lot 3, rattaché au lot
       qui la rend nécessaire.
-- [ ] **4.1 Dograh en local**
+- [x] **4.1 Dograh en local**
       `docker compose up` démarre la pile ; un agent décroche en français dans le
       panneau de test et tient une conversation d'accueil.
 - [ ] **4.2 Identification de l'appelant**
