@@ -53,15 +53,29 @@ Contrôle plus étroit, et utile après une édition d'un `.md` : le prompt d'un
 existe à deux endroits — son `.md` et l'export —, donc il peut dériver. **Il ne
 porte que sur le prompt**, rien d'autre :
 
+Il porte sur **tous** les nœuds décrits par un `.md`, et il part des fichiers
+présents sur le disque, pas d'une liste tenue à la main : un prompt ajouté puis
+oublié dans la table ressort en `SANS PAIRE` au lieu de passer inaperçu.
+
 ```bash
 python3 -c "
 import json, pathlib, re
+PAIRES = {
+    'identification-appelant': \"Identification de l'appelant\",
+    'nouvelle-course': 'Nouvelle course',
+    'autres-demandes': 'Autres demandes',
+}
 n = json.loads(pathlib.Path('agent/workflow.json').read_text())
-noeud = [x for x in n['workflow_definition']['nodes']
-         if x['data'].get('name') == \"Identification de l'appelant\"][0]
-md = pathlib.Path('agent/prompts/identification-appelant.md').read_text()
-source = re.findall(r'^\`\`\`\n(.*?)^\`\`\`', md, re.S | re.M)[0].strip()
-print('concordant' if noeud['data']['prompt'] == source else 'DIVERGENT')
+noeuds = {x['data'].get('name'): x for x in n['workflow_definition']['nodes']}
+for chemin in sorted(pathlib.Path('agent/prompts').glob('*.md')):
+    nom = PAIRES.get(chemin.stem)
+    if nom is None:
+        print(f'{chemin.name} : SANS PAIRE — nœud inconnu, table à compléter'); continue
+    if nom not in noeuds:
+        print(f'{chemin.name} : ABSENT du graphe ({nom})'); continue
+    source = re.findall(r'^\`\`\`\n(.*?)^\`\`\`', chemin.read_text(), re.S | re.M)[0].strip()
+    verdict = 'concordant' if noeuds[nom]['data']['prompt'] == source else 'DIVERGENT'
+    print(f'{chemin.name} : {verdict}')
 "
 ```
 
@@ -77,15 +91,37 @@ l'organisation dans Dograh, pas dans le graphe. Repartir de ce seul fichier sur
 une installation vierge rendrait donc le bon enchaînement de nœuds avec les
 réglages par défaut — pas le même agent.
 
+**Les outils non plus.** Un nœud ne porte que des `tool_uuids` opaques : l'URL
+appelée, la méthode, le `timeout_ms`, l'identifiant de connexion et le schéma des
+arguments vivent ailleurs, et rien de tout cela n'est versionné. Sur une
+installation vierge, les UUID de l'export ne désignent rien. `GET /api/v1/tools/`
+les rend, et `GET /api/v1/credentials/` liste les identifiants — sans leurs
+secrets, ce qui est heureux.
+
 La story 4.7 demande de « recréer l'agent depuis zéro sur une installation
 vierge » : elle n'est pas tenue par ce fichier seul, et il faudra y joindre les
 réglages d'organisation. `GET /api/v1/user/configurations/user` les rend.
 
 ## Version exportée
 
-L'export ci-joint vient de la **version 2, publiée le 11 août 2026** — celle qui
-porte le nœud d'identification et sur laquelle la story 4.2 a été éprouvée. La
-version 1, sans ce nœud, est archivée.
+L'export ci-joint est celui de la version **publiée** au moment du dernier
+réexport. Son numéro n'est pas recopié ici, et c'est délibéré : il change à chaque
+publication, et une section qui le cite se périme dans le commit même qui la
+touche — c'est arrivé deux fois.
+
+La question « quelle version est servie ? » a une réponse qui ne se périme pas :
+
+```bash
+curl -s -H "X-API-Key: $DOGRAH_API_KEY" \
+  http://127.0.0.1:8000/api/v1/workflow/1/versions | python3 -c "
+import json, sys
+for v in json.load(sys.stdin):
+    print(v['version_number'], v['status'], v['published_at'])
+"
+```
+
+Et « le dépôt est-il à jour ? » se tranche par le `diff` ci-dessus, pas par un
+numéro écrit à la main.
 
 Dograh versionne : une modification par `PUT /api/v1/workflow/{id}` crée un
 **brouillon**, elle ne remplace pas ce qui est servi. Le panneau de test exécute

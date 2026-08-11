@@ -60,25 +60,30 @@ depuis le conteneur**, sur la passerelle du pont par défaut comme sur celle du
 réseau de la pile. `ufw` était actif. Un port fermé rendrait un refus immédiat ;
 une expiration est un paquet jeté, la signature d'un filtrage.
 
-Le diagnostic tient en une commande, backend levé :
+Le diagnostic tient en une commande, backend levé. Elle suppose d'appartenir au
+groupe `docker` — sinon elle échoue sur la socket, bien avant d'atteindre le test
+réseau, et le message parle de permissions et non de pare-feu :
 
 ```bash
 docker exec deploy-api-1 python -c "import socket; s=socket.socket(); s.settimeout(4); s.connect(('host.docker.internal', 8080)); print('joignable')"
 ```
 
-Si elle expire, ouvrir le port aux réseaux Docker — au plus étroit, jamais au
-monde :
+Trois issues, et elles ne disent pas la même chose : `joignable` tout va bien ;
+un refus immédiat signifie que le pare-feu laisse passer mais que rien n'écoute
+sur 8080 ; une **expiration** signifie que les paquets sont jetés. Dans ce dernier
+cas, ouvrir le port aux réseaux Docker — au plus étroit, jamais au monde :
 
 ```bash
 sudo ufw allow from 172.17.0.0/16 to any port 8080 proto tcp
 sudo ufw allow from 172.18.0.0/16 to any port 8080 proto tcp
 ```
 
-Ces sous-réseaux sont attribués dynamiquement par Docker : un réseau recréé peut
-en changer, et la règle devient muette sans prévenir. Le figer dans le compose
-(`networks.app-network.ipam`) est la parade, à peser au moment où la story 4.3
-en aura besoin — c'est elle qui fera passer le premier appel réel de l'agent vers
-le backend.
+Ces règles portent sur des plages fixes, alors que Docker attribue les
+sous-réseaux dynamiquement : un réseau recréé peut se déplacer en 172.19 et les
+règles deviendraient muettes sans prévenir. Le sous-réseau de la pile est donc
+**figé à 172.18.0.0/16** dans `networks.app-network.ipam` du compose. La seconde
+règle le couvre ; la première couvre le pont Docker par défaut, que
+`host-gateway` désigne.
 
 ## Ce qui est construit dans l'interface n'existe nulle part
 

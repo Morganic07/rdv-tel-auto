@@ -83,6 +83,7 @@ from taxi.models import (
     LONGUEUR_PRENOM,
     LONGUEUR_TELEPHONE,
     EntreeJournal,
+    maintenant,
 )
 from taxi.operations import (
     Annulation,
@@ -263,6 +264,57 @@ class CreneauPropose(BaseModel):
             chauffeur_id=proposition.chauffeur_id,
             chauffeur_nom=proposition.chauffeur_nom,
         )
+
+
+JOURS_SEMAINE = (
+    "lundi",
+    "mardi",
+    "mercredi",
+    "jeudi",
+    "vendredi",
+    "samedi",
+    "dimanche",
+)
+"""Les jours en français, indexés comme `datetime.weekday()`.
+
+Écrits à la main plutôt que tirés de `%A` : ce dernier dépend de la locale du
+système, absente de l'image Docker aussi bien que d'une machine anglophone, et
+rendrait « Tuesday » sans prévenir. Sept mots contre une dépendance à
+l'environnement.
+"""
+
+
+class MaintenantRendu(BaseModel):
+    """L'horloge de la compagnie, telle que l'agent doit la lire.
+
+    **Le seul but est de retirer une invention à l'agent.** Un modèle de langue
+    ne sait pas quel jour on est : mesuré sur un appel réel, il annonçait
+    « mercredi 11 août » un mardi, et résolvait « demain » sur sa mémoire
+    d'entraînement. Toute date absolue qu'il produisait était une supposition, et
+    une supposition qui tombe dans la fenêtre des sept jours pose la course le
+    mauvais jour sans que rien ne le signale.
+
+    `horizon_maximum` est rendu avec, parce que sans lui l'agent apprend la borne
+    en se faisant refuser : il peut désormais le dire avant.
+
+    **C'est un instant, et non une date, parce que la garde en est un.**
+    `chercher_disponibilite` refuse dès que l'heure demandée dépasse
+    `maintenant() + horizon_reservation`. Rendre la seule date promettait la
+    journée entière : à 13 h 37 le 11, l'agent annonçait « jusqu'au 18 août » et
+    la réservation du 18 à 18 h était refusée après avoir été dite possible —
+    exactement la fausse promesse que ce champ existe pour empêcher. Le premier
+    jet faisait cette faute.
+
+    Tout est en heure de la compagnie, et sous forme de chaînes : ce sont des
+    valeurs à énoncer, pas à recalculer. Un `datetime` inviterait l'agent à faire
+    de l'arithmétique de fuseau, ce que cette route existe pour lui éviter.
+    """
+
+    date: str
+    heure: str
+    jour_semaine: str
+    horizon_maximum: str
+    horizon_maximum_heure: str
 
 
 class DemandeDisponibilite(BaseModel):
@@ -988,6 +1040,36 @@ def creer_app(
     app.add_exception_handler(StarletteHTTPException, _sur_erreur_http)
     app.add_exception_handler(Exception, _sur_panne)
 
+    @app.get(
+        "/maintenant",
+        response_model=MaintenantRendu,
+        summary="Dire la date et l'heure de la compagnie",
+    )
+    async def dire_maintenant(reglages: Reglages) -> MaintenantRendu:
+        """Rend l'horloge, et rien d'autre.
+
+        **Ce n'est pas une sixième opération métier** : rien n'est lu en base,
+        rien n'est écrit, et la réponse ne dépend d'aucun client. C'est un
+        service rendu à l'agent vocal, qui n'a aucun autre moyen de savoir quel
+        jour on est — voir `MaintenantRendu`.
+
+        Pas de trace au journal, à la différence des cinq opérations : le journal
+        existe pour rejouer une conversation, et savoir que l'agent a lu
+        l'horloge n'aide à rejouer rien du tout. L'y écrire noierait les
+        invocations qui comptent.
+        """
+        ici = _a_dire(maintenant(), reglages)
+        # La même addition que `chercher_disponibilite`, au même grain : la borne
+        # est un instant, et la rendre à la journée près la rendrait optimiste.
+        limite = ici + reglages.horizon_reservation
+        return MaintenantRendu(
+            date=ici.date().isoformat(),
+            heure=ici.strftime("%H:%M"),
+            jour_semaine=JOURS_SEMAINE[ici.weekday()],
+            horizon_maximum=limite.date().isoformat(),
+            horizon_maximum_heure=limite.strftime("%H:%M"),
+        )
+
     @app.post(
         "/disponibilites",
         response_model=DisponibilitesRendues,
@@ -1004,7 +1086,10 @@ def creer_app(
             sessions, "chercher_disponibilite", demande.model_dump(mode="json")
         ) as trace:
             depart = await rechercher_adresse(
-                demande.depart, settings=reglages, client=client_http
+                demande.depart,
+                prise_en_charge=True,
+                settings=reglages,
+                client=client_http,
             )
             destination = await rechercher_adresse(
                 demande.destination, settings=reglages, client=client_http

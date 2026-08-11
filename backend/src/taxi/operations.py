@@ -1035,7 +1035,7 @@ async def reserver(
         # relire `chauffeur` dans une seconde session — le porter détaché n'étant
         # pas une option — pour ne rendre qu'une connexion sur quinze.
         depart_adresse = await rechercher_adresse(
-            depart_dit, settings=reglages, client=client
+            depart_dit, prise_en_charge=True, settings=reglages, client=client
         )
         destination_adresse = await rechercher_adresse(
             destination_dit, settings=reglages, client=client

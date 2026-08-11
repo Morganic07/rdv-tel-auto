@@ -523,3 +523,98 @@ async def test_une_coordonnee_aberrante_est_refusee_ici(coordonnees: str) -> Non
 
     with pytest.raises(ServiceAdressesIndisponibleError, match="incompréhensible"):
         await rechercher_adresse(DEMANDE, settings=reglages())
+
+
+# --- La voie : un seuil plus haut, et un doute quand on y attend quelqu'un ----
+#
+# Les scores de ces quatre tests sont relevés sur la vraie BAN le 11 août 2026,
+# et non choisis pour arranger les seuils : « place de la republique paris »
+# rend une voie à 0,97, « gare de lyon paris » rend « Rue de Lyon » à 0,67.
+
+
+def voie(label: str, score: float) -> dict[str, Any]:
+    return collection(correspondance(label=label, score=score, granularite="street"))
+
+
+@respx.mock
+async def test_une_voie_qui_ressemble_mal_est_douteuse() -> None:
+    """« gare de lyon paris » rend « Rue de Lyon » à 0,67, et il faut en douter.
+
+    Sous l'ancien seuil unique de 0,6, ce score passait : le lieu nommé par son
+    usage était rattaché à la voie qui porte son nom, sans le moindre signal.
+    """
+    respx.get(RECHERCHE).mock(
+        return_value=httpx.Response(200, json=voie("Rue de Lyon 75012 Paris", 0.67))
+    )
+
+    adresse = await rechercher_adresse("gare de lyon paris", settings=reglages())
+
+    assert adresse.douteuse is True
+
+
+@respx.mock
+async def test_une_voie_qui_ressemble_bien_ne_l_est_pas() -> None:
+    """« place de la République » à 0,97 est une destination parfaitement valable.
+
+    Contrepartie du test précédent : durcir le seuil ne doit pas faire douter de
+    tout ce qui n'est pas un numéro, sans quoi l'agent réclamerait un code postal
+    à chaque appel et la garde deviendrait du bruit.
+    """
+    respx.get(RECHERCHE).mock(
+        return_value=httpx.Response(
+            200, json=voie("Place de la République 75011 Paris", 0.97)
+        )
+    )
+
+    adresse = await rechercher_adresse(
+        "place de la republique paris", settings=reglages()
+    )
+
+    assert adresse.douteuse is False
+
+
+@respx.mock
+async def test_un_numero_garde_le_seuil_bas() -> None:
+    """Le seuil durci ne vaut que pour la voie, et ce test le tient.
+
+    Sans lui, remonter `ban_score_minimum` au lieu d'ajouter un seuil propre à la
+    voie passerait inaperçu : les deux tests précédents seraient verts, et des
+    adresses précises mais moyennement ressemblantes deviendraient douteuses.
+    """
+    respx.get(RECHERCHE).mock(
+        return_value=httpx.Response(
+            200, json=collection(correspondance(score=0.7, granularite="housenumber"))
+        )
+    )
+
+    adresse = await rechercher_adresse(DEMANDE, settings=reglages())
+
+    assert adresse.douteuse is False
+
+
+@respx.mock
+async def test_une_voie_ou_le_taxi_attend_est_douteuse_meme_a_score_parfait() -> None:
+    """Le cas mesuré sur un appel réel, et qu'aucun score ne rattrape.
+
+    « douze rue du Faubourg Saint-Antoine » dicté, la BAN rend la voie entière à
+    0,98 quand le numéro s'est perdu en route. Le score est excellent : la voie
+    correspond. Elle n'est simplement pas un point où attendre quelqu'un — une
+    rue d'un kilomètre —, et seul le fait qu'il s'agisse du départ le dit.
+
+    La même adresse en destination reste acceptable : on dépose au bout d'une
+    rue, on n'y cherche personne. Une seule chose varie donc entre les deux
+    appels, et c'est `prise_en_charge`.
+    """
+    respx.get(RECHERCHE).mock(
+        return_value=httpx.Response(
+            200, json=voie("Rue du Faubourg Saint-Antoine 75011 Paris", 0.98)
+        )
+    )
+
+    depart = await rechercher_adresse(
+        DEMANDE, prise_en_charge=True, settings=reglages()
+    )
+    destination = await rechercher_adresse(DEMANDE, settings=reglages())
+
+    assert depart.douteuse is True
+    assert destination.douteuse is False

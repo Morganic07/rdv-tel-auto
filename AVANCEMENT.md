@@ -101,10 +101,10 @@ avant que le précédent soit entièrement coché.
 - [x] **4.1 Dograh en local**
       `docker compose up` démarre la pile ; un agent décroche en français dans le
       panneau de test et tient une conversation d'accueil.
-- [ ] **4.2 Identification de l'appelant**
+- [x] **4.2 Identification de l'appelant**
       L'agent obtient le numéro : automatiquement au téléphone, en le demandant et le
       faisant confirmer chiffre par chiffre en navigateur.
-- [ ] **4.3 Branche « nouvelle course »** *(situation 1)*
+- [x] **4.3 Branche « nouvelle course »** *(situation 1)*
       Une conversation complète pose une course réelle en base. Chaque adresse est
       validée par la BAN et relue à voix haute pour confirmation ; sous le score
       minimum, l'agent demande le code postal plutôt que de faire répéter à
