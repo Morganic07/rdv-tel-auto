@@ -64,6 +64,7 @@ PAIRES = {
     'identification-appelant': \"Identification de l'appelant\",
     'nouvelle-course': 'Nouvelle course',
     'autres-demandes': 'Autres demandes',
+    'changement-horaire': \"Changement d'horaire\",
 }
 n = json.loads(pathlib.Path('agent/workflow.json').read_text())
 noeuds = {x['data'].get('name'): x for x in n['workflow_definition']['nodes']}
