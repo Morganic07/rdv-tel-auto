@@ -119,6 +119,33 @@ avant que le précédent soit entièrement coché.
 - [ ] **4.4 Branche « changement d'horaire »** *(situation 2)*
       L'agent retrouve la réservation par le numéro, la fait désigner si le client en
       a plusieurs, et la déplace.
+      **Deux écarts au périmètre déclaré du lot**, tous deux dans `backend/`, tous
+      deux imposés par ce que l'agent peut réellement faire :
+      1. `/courses/{course_id}/deplacement` et `/courses/{course_id}/annulation`
+         deviennent `/courses/deplacement` et `/courses/annulation`, l'identifiant
+         passant dans le corps. Un outil Dograh ne sait pas construire une URL :
+         son champ `url` est une chaîne fixe et ses `parameters` ne remplissent que
+         le corps — mesuré avec une sonde, `{{course_id}}` comme `{course_id}`
+         partent littéralement. La forme en chemin rendait les deux opérations
+         inappelables par l'agent. Décidé une fois pour les deux, la story 4.6
+         butant sur le même mur ; `PLAN.md` annonce cinq opérations, et il y en a
+         toujours cinq. Les **deux** nouvelles formes sont éprouvées par un appel
+         d'agent, pas seulement par les tests : `deplacer_course` en outil câblé,
+         et `/courses/annulation` par une sonde `http_api` jetable, créée puis
+         supprimée. C'est un appel d'agent qui a invalidé la forme en chemin ;
+         seul un appel d'agent pouvait valider celle-ci.
+      2. `operations.py` normalise le téléphone lui-même (`_numero_valide`). C'est
+         la décision que la story 4.2 laissait ouverte « avant la 4.4 » : la règle
+         vivait dans le prompt d'identification, donc dans le modèle, et la 4.4 est
+         la première story où son échec s'entend — le client s'entend dire qu'il
+         n'a rien réservé. Elle vaut désormais aussi pour la façade MCP du lot 5.
+         *Sa limite, mesurée et éprouvée* : la façade borne `telephone` à
+         `LONGUEUR_TELEPHONE`, ornements compris, et rend 422 avant que la
+         normalisation ne s'applique. `+33 (0)6 00 00 00 01` fait vingt
+         caractères et passe, `0033 (0)6 00 00 00 01` en fait vingt et un et
+         n'entre pas — deux écritures voisines du même numéro. Sans effet sur
+         l'agent, qui en envoie douze. Relever la borne demanderait de toucher la
+         colonne, que `Chauffeur.telephone` partage.
 - [ ] **4.5 Branche « retard »** *(situation 3)*
       Sur refus du backend, l'agent restitue le motif au client — le chauffeur, la
       course suivante, le temps qui manque — et propose une alternative. Il ne
@@ -272,6 +299,19 @@ avant que le précédent soit entièrement coché.
       ment sur la sienne. Le nom est donc le seul dispositif — le jour où
       `reserver` relira ce champ, c'est lui qui dira que la valeur est fausse.
       Ne pas écrire ce test ; ne pas remplacer la constante par un littéral.
+      Huitième garde, venue de la story 4.4 : **l'ordre des alternatives de
+      `_NUMERO_FRANCAIS`**, dans `operations.py`. Le commentaire qui l'accompagnait
+      affirmait que « 0033 » devait précéder « 0 », faute de quoi le préfixe court
+      gagnerait et laisserait douze chiffres. C'est vrai d'un modèle qui applique
+      la règle une fois ; c'est faux d'un moteur d'expressions régulières, qui
+      revient en arrière jusqu'à ce que le motif entier s'accorde. Mesuré en
+      remettant les sept alternatives dans l'ordre inverse : les neuf cas de
+      `test_toutes_les_ecritures_d_un_numero_retrouvent_la_meme_course` restent
+      verts. Aucune mutation de l'ordre ne peut donc rien tuer, parce que l'ordre
+      ne fait rien. Ce qui compte est la **présence** de chaque alternative, et
+      elle, elle est éprouvée : les retirer une à une fait tomber un cas
+      nommément. Ne pas écrire de test d'ordre ; ne pas réintroduire le
+      commentaire qui l'affirmait.
 
 ## Lot 8 — Téléphonie et mise en ligne
 

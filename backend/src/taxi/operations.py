@@ -16,6 +16,7 @@ accepte une réservation, et ce qu'on répond quand on n'a rien à proposer.
 import hashlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
@@ -919,7 +920,7 @@ async def reserver(
     reglages = settings or get_settings()
     cle_idempotence = _cle_valide(cle_idempotence)
 
-    numero = telephone.strip()
+    numero = _numero_valide(telephone)
     nom = prenom.strip()
     if not numero:
         raise FauteAppelantError("téléphone vide : la course serait irretrouvable")
@@ -1290,7 +1291,7 @@ async def deplacer(
     # numéro vide descend jusqu'à la requête, n'y trouve aucun client, et
     # ressort en `CourseIntrouvableError` — dicible, donc lue au client, à qui
     # l'agent annoncerait la disparition d'une course bien présente.
-    numero = telephone.strip()
+    numero = _numero_valide(telephone)
     if not numero:
         raise FauteAppelantError(
             "téléphone vide : aucune course ne peut lui être rattachée"
@@ -1507,7 +1508,7 @@ async def annuler(
 
     # Voir `deplacer` : un numéro vide ressortirait en refus dicible, et l'agent
     # annoncerait au client la disparition d'une course qui n'a pas bougé.
-    numero = telephone.strip()
+    numero = _numero_valide(telephone)
     if not numero:
         raise FauteAppelantError(
             "téléphone vide : aucune course ne peut lui être rattachée"
@@ -1610,7 +1611,7 @@ async def retrouver_courses(
     `db.transaction_ecriture` l'exigeant vierge. Vérifié — sans session neuve,
     l'appel lève `InvalidRequestError`.
     """
-    numero = telephone.strip()
+    numero = _numero_valide(telephone)
     if not numero:
         raise FauteAppelantError("téléphone vide : il n'y a personne à retrouver")
 
@@ -1775,8 +1776,11 @@ def _cle_valide(cle_idempotence: str | None) -> str | None:
        sans rapport l'auraient partagée ;
     2. `"appel-42"` et `"appel-42 "` sont deux clés distinctes. Rendre la valeur
        nettoyée au lieu de la seule décision évite qu'un espace de bord pose la
-       deuxième course que la clé existe pour empêcher. `reserver` normalise déjà
-       `telephone`, `prenom` et les deux libellés d'adresse de la même façon.
+       deuxième course que la clé existe pour empêcher. `reserver` nettoie déjà
+       `prenom` et les deux libellés d'adresse de la même façon ; `telephone`,
+       lui, passe par `_numero_valide`, qui va plus loin — la story 4.4 en a fait
+       une clé de propriété, et un espace de bord n'était plus le seul écart à
+       craindre.
 
     La clé voyage dans le **corps** de la demande, pas dans un en-tête : les
     façades la reçoivent comme un champ ordinaire, et c'est aussi bien — un
@@ -1795,6 +1799,60 @@ def _cle_valide(cle_idempotence: str | None) -> str | None:
             "deux demandes sans rapport"
         )
     return nettoyee
+
+
+# Ce qui orne un numéro sans le composer. `\s` plutôt qu'une liste d'espaces :
+# il couvre l'insécable et l'espace fine, que produisent les numéros recopiés
+# depuis une page web — et aucune de ces trois-là ne se distingue d'une espace
+# ordinaire dans le source, ce qui rend la liste explicite illisible autant
+# qu'incomplète.
+_ORNEMENTS = re.compile(r"[\s.\-/()]")
+
+# Les écritures d'un même numéro français.
+#
+# Les trois variantes en « …0 » sont le zéro de départ conservé derrière
+# l'indicatif, l'écriture « +33 (0)6 39 … » des papiers à en-tête. Sans elles,
+# les parenthèses tombent avec les autres ornements et il reste `+330639987654`,
+# soit dix chiffres après l'indicatif : le numéro ressortirait tel quel, donc
+# distinct de lui-même écrit autrement — précisément ce que cette fonction
+# existe pour empêcher.
+#
+# **L'ordre des alternatives ne veut rien dire ici**, et le premier jet de ce
+# commentaire affirmait le contraire — que « 0033 » devait précéder « 0 », sans
+# quoi le préfixe court gagnerait et laisserait douze chiffres. C'est vrai d'un
+# modèle qui applique la règle une fois ; c'est faux d'un moteur d'expressions
+# régulières, qui revient en arrière jusqu'à ce que le motif entier s'accorde.
+# Mesuré : les sept alternatives remises dans l'ordre inverse laissent les neuf
+# cas de test verts. Ce qui tranche est la longueur totale, pas le préfixe
+# essayé d'abord.
+_NUMERO_FRANCAIS = re.compile(r"(?:\+330|00330|330|\+33|0033|33|0)(\d{9})")
+
+
+def _numero_valide(telephone: str) -> str:
+    """Ramène un numéro français à `+33` suivi de neuf chiffres.
+
+    **La normalisation appartient au domaine, pas au prompt de l'agent.** Depuis
+    la story 4.0 le numéro est la clé de propriété d'une course, et la
+    comparaison se fait par égalité exacte de chaîne : un client qui réserve en
+    `0639987654` puis rappelle depuis son téléphone, qui transmettra
+    `+33639987654` (story 8.2), serait un autre client — ses courses
+    introuvables, et l'agent lui dirait qu'il n'a rien réservé.
+
+    Tant que la règle vivait dans le prompt, elle reposait sur le modèle et
+    n'était pas testable. C'est la décision que la story 4.2 laissait ouverte
+    « avant la 4.4 », première story à retrouver une course par le numéro ; elle
+    est tranchée ici, où elle vaut aussi pour la façade MCP du lot 5.
+
+    Ce qui n'est pas un numéro français ressort **débarrassé de ses ornements et
+    rien de plus** : lui inventer un indicatif serait pire que de laisser deux
+    écritures distinctes. Le vide ressort vide — chaque opération a son propre
+    refus à formuler, et il n'a pas à être uniformisé ici.
+    """
+    nettoye = _ORNEMENTS.sub("", telephone)
+    francais = _NUMERO_FRANCAIS.fullmatch(nettoye)
+    if francais is None:
+        return nettoye
+    return f"+33{francais.group(1)}"
 
 
 async def _refuser_si_rejeu_perime(

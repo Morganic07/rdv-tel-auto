@@ -5761,3 +5761,115 @@ async def test_un_numero_vide_ne_se_dit_pas_au_client(
                 telephone=numero,
                 instant_reference=MAINTENANT,
             )
+
+
+# --- Story 4.4 : un seul numéro, plusieurs écritures -------------------------
+
+
+@pytest.mark.parametrize(
+    "ecriture",
+    [
+        "0639987654",
+        "+33639987654",
+        "0033639987654",
+        "33639987654",
+        "06 39 98 76 54",
+        "06.39.98.76.54",
+        "(0)6-39-98-76-54",
+        "+33 (0)6 39 98 76 54",
+        "0033 (0)6 39 98 76 54",
+    ],
+    ids=[
+        "national",
+        "international",
+        "double-zero",
+        "sans-prefixe",
+        "espaces",
+        "points",
+        "parentheses-tirets",
+        "zero-de-depart-conserve",
+        "double-zero-et-zero-de-depart",
+    ],
+)
+async def test_toutes_les_ecritures_d_un_numero_retrouvent_la_meme_course(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    ecriture: str,
+) -> None:
+    """La normalisation vaut dans le domaine, pas seulement dans le prompt.
+
+    C'est la décision que la story 4.2 laissait ouverte « avant la 4.4 » : tant
+    qu'elle vivait dans le prompt du nœud d'identification, elle reposait sur le
+    modèle et rien ne la tenait. Un client qui réserve en `0639987654` puis
+    rappelle depuis son téléphone, qui transmettra `+33639987654` (story 8.2),
+    serait un autre client — et la story 4.4 est la première où cela s'entend :
+    l'agent lui dirait qu'il n'a rien réservé.
+
+    Aucun de ces cas ne discrimine l'**ordre** des alternatives du motif : il
+    n'a aucun effet, `fullmatch` revenant en arrière jusqu'à ce que le motif
+    entier s'accorde. Mesuré en les remettant dans l'ordre inverse — les neuf
+    cas restent verts. Ce qu'ils discriminent est la présence de chaque
+    écriture, et c'est tout ce qu'il y a à discriminer.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await poser_course(sessions_independantes, "+33639987654", karim, a(14))
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, ecriture, instant_reference=MAINTENANT
+        )
+
+    assert [course.debut for course in trouvees] == [a(14)]
+
+
+async def test_un_numero_etranger_ne_recoit_pas_d_indicatif_invente(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La limite de la normalisation, énoncée plutôt que subie.
+
+    Les ornements tombent — c'est du nettoyage, pas de l'interprétation —, mais
+    aucun indicatif n'est ajouté ni traduit : `0044…` et `+44…` restent deux
+    numéros distincts. Deviner que le premier désigne le second demanderait de
+    connaître le plan de numérotation de chaque pays, et se tromper donnerait à
+    un appelant les courses d'un autre. Mieux vaut deux écritures séparées qu'un
+    rapprochement inventé.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await poser_course(sessions_independantes, "+442071234567", karim, a(14))
+
+    async with sessions_independantes() as session:
+        avec_espaces = await retrouver_courses(
+            session, "+44 20 7123 4567", instant_reference=MAINTENANT
+        )
+        avec_double_zero = await retrouver_courses(
+            session, "00442071234567", instant_reference=MAINTENANT
+        )
+
+    assert [course.debut for course in avec_espaces] == [a(14)]
+    assert avec_double_zero == ()
+
+
+@respx.mock
+async def test_la_propriete_d_une_course_survit_au_changement_d_ecriture(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La garde de la story 4.0 lue à travers la normalisation.
+
+    `retrouver_courses` seul ne suffirait pas à l'établir : c'est `_course` qui
+    porte le prédicat de propriété, et il compare le numéro à sa façon. Un
+    déplacement demandé sous l'écriture nationale sur une course posée en
+    international doit passer — sans quoi l'agent retrouverait la course à
+    l'étape précédente et se verrait refuser de la déplacer, ce qui est le pire
+    des deux : il l'a annoncée au client.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+
+    deplacement = await deplacer_vers(
+        sessions_independantes, course_id, a(14), telephone="06 00 00 00 01"
+    )
+
+    assert deplacement.course_id == course_id
+    assert deplacement.debut == a(14)

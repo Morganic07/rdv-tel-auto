@@ -125,11 +125,32 @@ SINON :
   laisserait passer, sur la branche téléphonie, exactement le client dédoublé que
   ce fichier existe pour empêcher.
 
-## Limite connue
+## La normalisation ne repose plus sur ce prompt seul
 
-La normalisation vers `+33` repose ici sur le prompt, donc sur le modèle. C'est
-le maillon faible : rien ne l'empêche d'écrire `0639987654` un jour sur dix. La
-parade robuste serait de normaliser dans le backend, où la règle serait testable
-et vaudrait pour toutes les façades — mais cela touche `operations.py` et change
-la clé de propriété de la story 4.0. À trancher avant la story 4.4, qui est la
-première à retrouver une course par le numéro.
+Elle y reposait, et c'était le maillon faible : rien n'empêchait le modèle
+d'écrire `0639987654` un jour sur dix, et le client s'entendait alors dire qu'il
+n'avait rien réservé. **Tranché à la story 4.4** — `operations.py` normalise
+désormais lui-même, par `_numero_valide`, appelé par les quatre opérations qui
+prennent un téléphone. Les écritures nationale, internationale, en `0033`, en
+`33`, avec ou sans espaces, points, tirets, parenthèses et zéro de départ
+conservé désignent le même client, et la règle est éprouvée par un test au lieu
+de l'être par un paragraphe.
+
+Ce qui suit reste vrai malgré tout, et c'est pourquoi la consigne ne bouge pas :
+la garde du domaine rattrape une écriture, elle ne rattrape pas un chiffre mal
+entendu. C'est ce que la relecture chiffre par chiffre existe pour attraper, et
+elle n'a pas d'équivalent côté backend — le numéro dicté est la seule source.
+
+Reste hors de portée de `_numero_valide` : un numéro étranger, qui ressort
+nettoyé de ses séparateurs et rien de plus. Aucun indicatif n'est deviné ni
+traduit, et `0044…` reste distinct de `+44…`. C'est délibéré — se tromper de plan
+de numérotation donnerait à un appelant les courses d'un autre.
+
+**Et la garantie s'arrête à vingt caractères.** La façade REST borne `telephone`
+à `LONGUEUR_TELEPHONE`, la largeur de la colonne, **ornements compris** : au-delà
+elle rend 422 et `_numero_valide` n'est jamais atteint. La borne tombe entre deux
+écritures voisines du même numéro — `+33 (0)6 00 00 00 01` fait exactement vingt
+et passe, `0033 (0)6 00 00 00 01` en fait vingt et un et n'entre pas. Sans
+conséquence pour ce nœud, qui produit `+33` suivi de neuf chiffres, soit douze
+caractères ; la dire évite que « toutes les écritures » se lise comme « sans
+limite ».

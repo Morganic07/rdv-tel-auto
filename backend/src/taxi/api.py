@@ -469,8 +469,16 @@ class DemandeDeplacement(BaseModel):
     de la personne au bout du fil. C'est ce numéro-là qui décide si la course est
     déplaçable, et son absence est un 422 — un champ optionnel rendrait la garde
     contournable en l'omettant.
+
+    `course_id` est dans le corps et non dans le chemin, contre l'usage REST :
+    un outil Dograh ne sait pas construire une URL. Son champ `url` est une
+    chaîne fixe et ses `parameters` ne remplissent que le corps — mesuré le
+    10 août 2026 avec une sonde, `{{course_id}}` comme `{course_id}` partent
+    littéralement et le backend rend 422. La forme en chemin rendait donc les
+    deux opérations de la story 4.4 et de la 4.6 inappelables par l'agent.
     """
 
+    course_id: int
     telephone: Telephone
     nouvelle_heure: datetime
     cle_idempotence: CleIdempotence | None = None
@@ -512,8 +520,10 @@ class CourseDeplacee(BaseModel):
 
 
 class DemandeAnnulation(BaseModel):
-    """Voir `DemandeDeplacement` : le numéro décide, le jeton ne dit rien."""
+    """Voir `DemandeDeplacement` : le numéro décide, le jeton ne dit rien, et
+    `course_id` voyage dans le corps pour la même raison."""
 
+    course_id: int
     telephone: Telephone
     cle_idempotence: CleIdempotence | None = None
 
@@ -1198,25 +1208,23 @@ def creer_app(
             return rendu
 
     @app.post(
-        "/courses/{course_id}/deplacement",
+        "/courses/deplacement",
         response_model=CourseDeplacee,
         responses=REPONSES_REFUS,
         summary="Décaler une course déjà posée",
     )
     async def deplacer(
-        course_id: int,
         demande: DemandeDeplacement,
         reglages: Reglages,
         sessions: Sessions,
         client_http: ClientHttp,
     ) -> CourseDeplacee:
-        # Le `course_id` vient du chemin, pas du corps : sans lui, les arguments
-        # journalisés ne diraient pas quelle course on a voulu déplacer.
-        arguments = {"course_id": course_id, **demande.model_dump(mode="json")}
-        async with _tracer(sessions, "deplacer", arguments) as trace:
+        async with _tracer(
+            sessions, "deplacer", demande.model_dump(mode="json")
+        ) as trace:
             deplacement: Deplacement = await operations.deplacer(
                 sessions,
-                course_id,
+                demande.course_id,
                 _en_utc(demande.nouvelle_heure, reglages),
                 telephone=demande.telephone,
                 settings=reglages,
@@ -1229,22 +1237,22 @@ def creer_app(
             return rendu
 
     @app.post(
-        "/courses/{course_id}/annulation",
+        "/courses/annulation",
         response_model=CourseAnnulee,
         responses=REPONSES_REFUS,
         summary="Retirer une course du planning",
     )
     async def annuler(
-        course_id: int,
         demande: DemandeAnnulation,
         reglages: Reglages,
         sessions: Sessions,
     ) -> CourseAnnulee:
-        arguments = {"course_id": course_id, **demande.model_dump(mode="json")}
-        async with _tracer(sessions, "annuler", arguments) as trace:
+        async with _tracer(
+            sessions, "annuler", demande.model_dump(mode="json")
+        ) as trace:
             annulation: Annulation = await operations.annuler(
                 sessions,
-                course_id,
+                demande.course_id,
                 telephone=demande.telephone,
                 cle_idempotence=demande.cle_idempotence,
             )

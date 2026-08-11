@@ -657,8 +657,9 @@ async def test_le_deplacement_rend_l_ancien_et_le_nouveau_debut(
     async with ouvrir_api(sessions_independantes) as appelant:
         posee = await poser_une_course(appelant)
         reponse = await appelant.post(
-            f"/courses/{posee['course_id']}/deplacement",
+            "/courses/deplacement",
             json={
+                "course_id": posee["course_id"],
                 "telephone": "+33600000001",
                 "nouvelle_heure": "2026-06-03T17:00:00",
             },
@@ -692,12 +693,12 @@ async def test_l_annulation_libere_le_creneau_et_se_redit_a_l_identique(
     async with ouvrir_api(sessions_independantes) as appelant:
         posee = await poser_une_course(appelant)
         premiere = await appelant.post(
-            f"/courses/{posee['course_id']}/annulation",
-            json={"telephone": "+33600000001"},
+            "/courses/annulation",
+            json={"course_id": posee["course_id"], "telephone": "+33600000001"},
         )
         seconde = await appelant.post(
-            f"/courses/{posee['course_id']}/annulation",
-            json={"telephone": "+33600000001"},
+            "/courses/annulation",
+            json={"course_id": posee["course_id"], "telephone": "+33600000001"},
         )
         rendu = await chercher_un_creneau(appelant)
 
@@ -745,8 +746,8 @@ async def test_l_annulation_rend_la_course_entiere_et_pas_seulement_son_debut(
     async with ouvrir_api(sessions_independantes) as appelant:
         posee = await poser_une_course(appelant)
         reponse = await appelant.post(
-            f"/courses/{posee['course_id']}/annulation",
-            json={"telephone": "+33600000001"},
+            "/courses/annulation",
+            json={"course_id": posee["course_id"], "telephone": "+33600000001"},
         )
 
     assert reponse.status_code == 200, reponse.text
@@ -779,8 +780,8 @@ async def test_les_cinq_operations_ont_un_schema_declare(
         "/disponibilites",
         "/courses",
         "/courses/recherche",
-        "/courses/{course_id}/deplacement",
-        "/courses/{course_id}/annulation",
+        "/courses/deplacement",
+        "/courses/annulation",
         # Sixième chemin, et non sixième opération : il ne lit ni n'écrit rien
         # du domaine, il rend l'horloge. Il est là parce que l'agent vocal n'a
         # aucun autre moyen de savoir quel jour on est.
@@ -952,8 +953,8 @@ OPERATIONS_ET_SUCCES = {
     "/disponibilites": "200",
     "/courses": "201",
     "/courses/recherche": "200",
-    "/courses/{course_id}/deplacement": "200",
-    "/courses/{course_id}/annulation": "200",
+    "/courses/deplacement": "200",
+    "/courses/annulation": "200",
 }
 
 
@@ -1034,8 +1035,9 @@ async def test_un_deplacement_en_conflit_rend_le_motif_a_lire_au_client(
             await session.commit()
 
         reponse = await appelant.post(
-            f"/courses/{posee['course_id']}/deplacement",
+            "/courses/deplacement",
             json={
+                "course_id": posee["course_id"],
                 "telephone": "+33600000001",
                 "nouvelle_heure": "2026-06-03T16:50:00",
             },
@@ -1058,7 +1060,8 @@ async def test_une_course_inconnue_est_un_refus_et_non_une_panne(
 
     async with ouvrir_api(sessions_independantes) as appelant:
         reponse = await appelant.post(
-            "/courses/4242/annulation", json={"telephone": "+33600000001"}
+            "/courses/annulation",
+            json={"course_id": 4242, "telephone": "+33600000001"},
         )
 
     assert reponse.status_code == 409
@@ -1091,8 +1094,12 @@ async def test_la_course_d_un_autre_numero_est_introuvable_par_la_route(
     async with ouvrir_api(sessions_independantes) as appelant:
         posee = await poser_une_course(appelant)
         reponse = await appelant.post(
-            f"/courses/{posee['course_id']}/{chemin}",
-            json={"telephone": "+33699999999", **corps},
+            f"/courses/{chemin}",
+            json={
+                "course_id": posee["course_id"],
+                "telephone": "+33699999999",
+                **corps,
+            },
         )
 
     assert reponse.status_code == 409, reponse.text
@@ -1125,11 +1132,94 @@ async def test_les_deux_routes_exigent_le_numero(
     async with ouvrir_api(sessions_independantes) as appelant:
         posee = await poser_une_course(appelant)
         reponse = await appelant.post(
-            f"/courses/{posee['course_id']}/{chemin}", json=corps
+            f"/courses/{chemin}", json={"course_id": posee["course_id"], **corps}
         )
 
     assert reponse.status_code == 422, reponse.text
     assert reponse.json() == {"message": MESSAGE_DEMANDE_ILLISIBLE}
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("chemin", "corps"),
+    [
+        ("deplacement", {"nouvelle_heure": "2026-06-03T17:00:00"}),
+        ("annulation", {}),
+    ],
+    ids=["deplacement", "annulation"],
+)
+async def test_les_deux_routes_exigent_la_course(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    chemin: str,
+    corps: dict[str, Any],
+) -> None:
+    """`course_id` a quitté le chemin ; il faut donc que le corps l'exige.
+
+    Tant qu'il était un segment d'URL, l'omettre rendait 404 sans rien coder.
+    Dans le corps, c'est Pydantic qui le tient : rendu optionnel, il vaudrait
+    `None`, et tous les autres tests continueraient de passer puisqu'ils le
+    fournissent tous. C'est la garde que le déménagement a créée.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            f"/courses/{chemin}", json={"telephone": "+33600000001", **corps}
+        )
+
+    assert reponse.status_code == 422, reponse.text
+    assert reponse.json() == {"message": MESSAGE_DEMANDE_ILLISIBLE}
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("ecriture", "attendu"),
+    [
+        ("0600000001", 200),
+        ("+33 (0)6 00 00 00 01", 200),
+        ("0033 (0)6 00 00 00 01", 422),
+    ],
+    ids=["national", "orne-vingt-caracteres", "orne-vingt-et-un"],
+)
+async def test_la_facade_borne_le_telephone_avant_de_le_normaliser(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    flotte: list[int],
+    ecriture: str,
+    attendu: int,
+) -> None:
+    """La normalisation du domaine vue depuis la seule porte qu'emprunte l'agent.
+
+    `test_toutes_les_ecritures_d_un_numero_retrouvent_la_meme_course` appelle
+    `retrouver_courses` directement et ne dit donc rien de ce que la façade
+    laisse passer. Or elle borne avant de transmettre : `Telephone` vaut au plus
+    `LONGUEUR_TELEPHONE`, soit 20 caractères, **ornements compris** — c'est la
+    largeur de la colonne, et `Chauffeur.telephone` la partage.
+
+    Les trois cas désignent le même numéro et la borne tombe entre les deux
+    derniers : `+33 (0)6 00 00 00 01` fait exactement 20 et passe,
+    `0033 (0)6 00 00 00 01` fait 21 et n'atteint jamais `_numero_valide`. La
+    garantie « toutes les écritures désignent le même client » vaut donc à
+    l'intérieur de cette borne, et le dire est le seul moyen qu'elle ne se lise
+    pas comme sans limite.
+
+    Sans conséquence pour l'agent, qui envoie `+33` suivi de neuf chiffres, soit
+    douze caractères. Relever la borne demanderait de toucher la colonne.
+    """
+    simuler_services()
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        posee = await poser_une_course(appelant)
+        reponse = await appelant.post(
+            "/courses/recherche", json={"telephone": ecriture}
+        )
+
+    assert reponse.status_code == attendu, reponse.text
+    if attendu == 200:
+        assert [c["course_id"] for c in reponse.json()["courses"]] == [
+            posee["course_id"]
+        ]
+    else:
+        assert reponse.json() == {"message": MESSAGE_DEMANDE_ILLISIBLE}
 
 
 @respx.mock
@@ -1311,8 +1401,11 @@ async def test_un_rejeu_dont_la_course_a_ete_annulee_est_refuse_et_non_confirme(
         premiere = await reserver_le_creneau(appelant, creneau, cle="appel-42")
         assert premiere.status_code == 201, premiere.text
         annulation = await appelant.post(
-            f"/courses/{premiere.json()['course_id']}/annulation",
-            json={"telephone": "+33600000001"},
+            "/courses/annulation",
+            json={
+                "course_id": premiere.json()["course_id"],
+                "telephone": "+33600000001",
+            },
         )
         assert annulation.status_code == 200, annulation.text
         rejeu = await reserver_le_creneau(appelant, creneau, cle="appel-42")
@@ -1368,8 +1461,12 @@ async def test_une_cle_reemployee_d_une_operation_a_l_autre_est_refusee_de_meme(
         posee = await reserver_le_creneau(appelant, creneau, cle="appel-42")
         assert posee.status_code == 201, posee.text
         reponse = await appelant.post(
-            f"/courses/{posee.json()['course_id']}/annulation",
-            json={"telephone": "+33600000001", "cle_idempotence": "appel-42"},
+            "/courses/annulation",
+            json={
+                "course_id": posee.json()["course_id"],
+                "telephone": "+33600000001",
+                "cle_idempotence": "appel-42",
+            },
         )
 
     assert reponse.status_code == 422, reponse.text
@@ -1514,7 +1611,8 @@ async def test_une_panne_ne_dit_rien_de_la_panne(
     ) as appelant:
         with caplog.at_level(logging.ERROR, logger="taxi.api"):
             reponse = await appelant.post(
-                "/courses/1/annulation", json={"telephone": "+33600000001"}
+                "/courses/annulation",
+                json={"course_id": 1, "telephone": "+33600000001"},
             )
 
     assert reponse.status_code == 500
@@ -1955,8 +2053,8 @@ ROUTES = [
     ("POST", "/disponibilites"),
     ("POST", "/courses"),
     ("POST", "/courses/recherche"),
-    ("POST", "/courses/1/deplacement"),
-    ("POST", "/courses/1/annulation"),
+    ("POST", "/courses/deplacement"),
+    ("POST", "/courses/annulation"),
     ("GET", "/maintenant"),
     ("GET", "/openapi.json"),
     # Les trois pages de documentation en font partie. Les exclure au motif
@@ -2009,11 +2107,9 @@ async def test_aucune_route_n_echappe_a_la_garde(
         for route in app.routes
         if (chemin := getattr(route, "path", None)) is not None
     }
-    # Les chemins paramétrés sont éprouvés avec une valeur concrète ; le montage,
-    # lui, compare les motifs que FastAPI déclare.
-    couvertes = {
-        chemin.replace("/courses/1/", "/courses/{course_id}/") for _, chemin in ROUTES
-    }
+    # Comparaison directe : plus aucune route n'a de segment variable depuis que
+    # `course_id` voyage dans le corps, donc plus de motif à reconstituer.
+    couvertes = {chemin for _, chemin in ROUTES}
 
     assert exposees == couvertes, (
         f"non éprouvées : {exposees - couvertes} ; "
@@ -2341,15 +2437,16 @@ async def test_chaque_operation_laisse_sa_trace(
         posee = await poser_une_course(appelant)
         await appelant.post("/courses/recherche", json={"telephone": "+33600000001"})
         await appelant.post(
-            f"/courses/{posee['course_id']}/deplacement",
+            "/courses/deplacement",
             json={
+                "course_id": posee["course_id"],
                 "telephone": "+33600000001",
                 "nouvelle_heure": "2026-06-03T17:00:00",
             },
         )
         await appelant.post(
-            f"/courses/{posee['course_id']}/annulation",
-            json={"telephone": "+33600000001"},
+            "/courses/annulation",
+            json={"course_id": posee["course_id"], "telephone": "+33600000001"},
         )
 
     traces = await lire_journal(sessions_independantes)
@@ -2383,7 +2480,7 @@ async def test_une_trace_porte_ses_arguments_sa_reponse_et_sa_duree(
 ) -> None:
     """Les trois champs que la story nomme, sur un appel qui aboutit.
 
-    Le `course_id` du chemin entre dans les arguments : sans lui, la trace d'un
+    Le `course_id` entre dans les arguments : sans lui, la trace d'un
     déplacement ne dirait pas quelle course a bougé, et le rejeu serait
     impossible. La colonne `course_id`, elle, ne se remplit qu'au succès — elle
     porte une clé étrangère, et un identifiant inventé ferait échouer l'écriture
@@ -2394,8 +2491,9 @@ async def test_une_trace_porte_ses_arguments_sa_reponse_et_sa_duree(
     async with ouvrir_api(sessions_independantes) as appelant:
         posee = await poser_une_course(appelant)
         await appelant.post(
-            f"/courses/{posee['course_id']}/deplacement",
+            "/courses/deplacement",
             json={
+                "course_id": posee["course_id"],
                 "telephone": "+33600000001",
                 "nouvelle_heure": "2026-06-03T17:00:00",
             },
@@ -2609,7 +2707,8 @@ async def test_un_refus_laisse_une_trace_qui_nomme_sa_cause(
 
     async with ouvrir_api(sessions_independantes) as appelant:
         reponse = await appelant.post(
-            "/courses/4242/annulation", json={"telephone": "+33600000001"}
+            "/courses/annulation",
+            json={"course_id": 4242, "telephone": "+33600000001"},
         )
 
     assert reponse.status_code == 409
@@ -2652,7 +2751,8 @@ async def test_une_panne_indicible_laisse_aussi_sa_trace(
         sessions_independantes, remonter_les_pannes=False
     ) as appelant:
         reponse = await appelant.post(
-            "/courses/7/annulation", json={"telephone": "+33600000001"}
+            "/courses/annulation",
+            json={"course_id": 7, "telephone": "+33600000001"},
         )
 
     assert reponse.status_code == 500
