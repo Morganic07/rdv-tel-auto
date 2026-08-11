@@ -284,3 +284,14 @@ volumes:
 networks:
   app-network:
     driver: bridge
+    # Sous-réseau figé, et ce n'est pas de la coquetterie. Le backend de ce dépôt
+    # tourne sur l'hôte, derrière un pare-feu qui doit laisser entrer les paquets
+    # venus d'ici — deux règles `ufw` portant sur des plages précises. Laissé à
+    # Docker, ce réseau prend la première plage libre : un `down` puis `up` peut
+    # le déplacer en 172.19, et les règles deviennent muettes sans rien dire. Le
+    # symptôme est alors une expiration des outils de l'agent au bout de leur
+    # délai, qui ne désigne pas le pare-feu.
+    # Prend effet à la recréation du réseau, pas sur une pile déjà levée.
+    ipam:
+      config:
+        - subnet: 172.18.0.0/16

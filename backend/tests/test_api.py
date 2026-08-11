@@ -16,7 +16,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
 
@@ -112,7 +112,12 @@ def reglages(**surcharges: object) -> Settings:
 
 
 def correspondance(
-    *, label: str, longitude: float, latitude: float, score: float = 0.96
+    *,
+    label: str,
+    longitude: float,
+    latitude: float,
+    score: float = 0.96,
+    granularite: str = "housenumber",
 ) -> dict[str, Any]:
     return {
         "type": "Feature",
@@ -123,7 +128,10 @@ def correspondance(
             "score": score,
             "postcode": "75012",
             "city": "Paris",
-            "type": "housenumber",
+            # « housenumber » est la valeur nominale : une adresse précise. Un
+            # test la fait varier pour éprouver la règle du point de prise en
+            # charge, qui ne regarde que ce champ-là.
+            "type": granularite,
         },
     }
 
@@ -773,6 +781,10 @@ async def test_les_cinq_operations_ont_un_schema_declare(
         "/courses/recherche",
         "/courses/{course_id}/deplacement",
         "/courses/{course_id}/annulation",
+        # Sixième chemin, et non sixième opération : il ne lit ni n'écrit rien
+        # du domaine, il rend l'horloge. Il est là parce que l'agent vocal n'a
+        # aucun autre moyen de savoir quel jour on est.
+        "/maintenant",
     }
     reponses_reservation = schema["paths"]["/courses"]["post"]["responses"]
     assert "201" in reponses_reservation
@@ -787,6 +799,149 @@ async def test_les_cinq_operations_ont_un_schema_declare(
         "chauffeur_nom",
     }
     assert modeles["Refus"]["properties"]["message"]["type"] == "string"
+
+
+@respx.mock
+async def test_la_facade_demande_la_precision_pour_le_depart_seulement(
+    sessions_independantes: async_sessionmaker[AsyncSession], flotte: list[int]
+) -> None:
+    """C'est la façade qui sait lequel des deux bouts est le point de rendez-vous.
+
+    `rechercher_adresse` ne peut pas le deviner : elle voit deux libellés. Le
+    drapeau `prise_en_charge` est donc posé ici, et ce test est le seul endroit
+    qui vérifie qu'il l'est. Sans lui, le retirer de la route ne cassait rien —
+    mesuré : les 540 tests restaient verts, alors que la garde de la story 4.3
+    avait disparu.
+
+    Le montage rend la MÊME voie pour les deux adresses, à un score excellent :
+    seule leur place dans la course les distingue. Une rue entière n'est pas un
+    endroit où attendre quelqu'un ; c'en est un où le déposer.
+    """
+    voie = correspondance(
+        label="Rue du Faubourg Saint-Antoine 75011 Paris",
+        longitude=2.3757,
+        latitude=48.8517,
+        score=0.98,
+        granularite="street",
+    )
+    simuler_services(reponse_ban=_ban_rendant(voie))
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/disponibilites",
+            json={
+                "depart": BASTILLE,
+                "destination": GARE_DE_LYON,
+                "heure_souhaitee": "2026-06-03T16:00:00",
+            },
+        )
+
+    assert reponse.status_code == 200, reponse.text
+    corps = reponse.json()
+    assert corps["depart"]["douteuse"] is True
+    assert corps["destination"]["douteuse"] is False
+
+
+@respx.mock
+async def test_maintenant_rend_l_heure_de_la_compagnie_pas_l_utc(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L'instant est choisi pour que les deux fuseaux ne soient pas le même jour.
+
+    23 h 30 UTC le 11 août, c'est 1 h 30 le 12 à Paris. Une route qui rendrait
+    l'UTC dirait « mardi 11 » — et l'agent, qui ne sait rien d'autre, résoudrait
+    « demain » sur un jour de retard. C'est tout l'intérêt de la route : une
+    seule horloge, celle que le client a en tête.
+    """
+    monkeypatch.setattr(
+        api, "maintenant", lambda: datetime(2026, 8, 11, 23, 30, tzinfo=UTC)
+    )
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        reponse = await appelant.get("/maintenant")
+
+    assert reponse.status_code == 200, reponse.text
+    assert reponse.json() == {
+        "date": "2026-08-12",
+        "heure": "01:30",
+        "jour_semaine": "mercredi",
+        # Sept jours plus loin, la borne que la recherche fait respecter. Elle
+        # porte son heure : la garde est un instant, pas une journée.
+        "horizon_maximum": "2026-08-19",
+        "horizon_maximum_heure": "01:30",
+    }
+
+
+@respx.mock
+async def test_l_horizon_annonce_est_celui_que_la_recherche_accepte(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    flotte: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ce que `/maintenant` promet, `/disponibilites` doit le tenir.
+
+    Le premier jet ne rendait que la date de l'horizon, et la promesse était
+    fausse d'une journée : à 13 h 37, il annonçait « jusqu'au 18 août » alors que
+    la garde s'arrête au 18 à 13 h 37. Une demande le 18 au soir était refusée
+    après avoir été dite possible.
+
+    L'heure de l'après-midi est choisie exprès : à minuit, date et instant
+    coïncideraient et le défaut ne se verrait pas.
+
+    **Les deux horloges sont gelées, et il le faut.** `api` et `operations`
+    importent chacun `maintenant` : n'en geler qu'une fait comparer l'horizon
+    annoncé par la première à la garde appliquée par la seconde, sur deux instants
+    sans rapport. Le premier jet de ce test ne gelait que celle d'`api` et
+    échouait sur un refus qui ne prouvait rien.
+    """
+    simuler_services()
+    fige = datetime(2026, 6, 3, 11, 37, tzinfo=UTC)
+    monkeypatch.setattr(api, "maintenant", lambda: fige)
+    monkeypatch.setattr(operations, "maintenant", lambda: fige)
+
+    async with ouvrir_api(sessions_independantes) as appelant:
+        horloge = (await appelant.get("/maintenant")).json()
+        # Reconstruit par arithmétique de date et non par découpage de chaîne :
+        # « 23:59 » plus une minute donnait « 23:60 », refusé par la validation
+        # du corps. Le test tombait alors sur un 422 au lieu de la garde, et
+        # aurait signalé un défaut qui n'était pas celui qu'il vise.
+        limite = datetime.fromisoformat(
+            f"{horloge['horizon_maximum']}T{horloge['horizon_maximum_heure']}:00"
+        )
+        reponses = [
+            await appelant.post(
+                "/disponibilites",
+                json={
+                    "depart": BASTILLE,
+                    "destination": GARE_DE_LYON,
+                    "heure_souhaitee": instant.isoformat(),
+                },
+            )
+            for instant in (limite, limite + timedelta(minutes=1))
+        ]
+
+    accepte, au_dela = reponses
+    assert accepte.status_code == 200, accepte.text
+    # Une minute plus tard, la garde refuse : c'est ce qui prouve que la borne
+    # annoncée est exactement la borne appliquée, et non une journée entière.
+    assert au_dela.status_code == 409, au_dela.text
+    assert "7 jours" in au_dela.json()["message"]
+
+
+@respx.mock
+async def test_maintenant_ne_laisse_aucune_trace_au_journal(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le journal sert à rejouer une conversation ; lire l'horloge n'en fait pas partie.
+
+    La décision est écrite dans la route ; sans ce test, l'y brancher un jour
+    passerait inaperçu et noierait les invocations qui comptent.
+    """
+    async with ouvrir_api(sessions_independantes) as appelant:
+        assert (await appelant.get("/maintenant")).status_code == 200
+
+    assert await lire_journal(sessions_independantes) == []
 
 
 # Les cinq opérations et le code qu'elles rendent lorsqu'elles aboutissent. La
@@ -1796,11 +1951,13 @@ async def test_une_cle_bordee_d_espaces_reste_la_meme_cle(
 # `test_aucune_route_n_echappe_a_la_garde` — sinon une route ajoutée plus tard
 # resterait ouverte sans que rien ne le dise.
 ROUTES = [
+    # Les cinq opérations, l'horloge, et le document qui les décrit.
     ("POST", "/disponibilites"),
     ("POST", "/courses"),
     ("POST", "/courses/recherche"),
     ("POST", "/courses/1/deplacement"),
     ("POST", "/courses/1/annulation"),
+    ("GET", "/maintenant"),
     ("GET", "/openapi.json"),
     # Les trois pages de documentation en font partie. Les exclure au motif
     # qu'elles ne montrent rien sans le document serait un raisonnement, pas une

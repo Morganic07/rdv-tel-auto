@@ -958,6 +958,57 @@ async def test_une_adresse_douteuse_laisse_un_avertissement_nommant_la_course(
 
 
 @respx.mock
+async def test_reserver_signale_une_voie_sans_numero_au_depart_seulement(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`reserver` doit dire à la BAN lequel des deux libellés est le point d'attente.
+
+    Sans ce test, retirer `prise_en_charge=True` de `reserver` ne cassait rien —
+    mesuré : la suite entière restait verte. La règle vivait dans `adresses.py`
+    et personne ne vérifiait qu'on la lui demandait ici.
+
+    Le double rend la MÊME voie pour les deux bouts, à un score excellent : c'est
+    donc uniquement leur rôle qui les sépare. Une rue entière n'est pas un
+    endroit où attendre quelqu'un ; c'en est un où le déposer.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    def voie(adresse: Adresse) -> dict[str, Any]:
+        brut = _feature(adresse)
+        brut["properties"]["type"] = "street"
+        brut["properties"]["score"] = 0.98
+        return brut
+
+    def repondre(requete: httpx.Request) -> httpx.Response:
+        demande = requete.url.params["q"].lower()
+        adresse = FAUBOURG if "faubourg" in demande else REPUBLIQUE_ADRESSE
+        return httpx.Response(
+            200, json={"type": "FeatureCollection", "features": [voie(adresse)]}
+        )
+
+    respx.get(url__startswith=RECHERCHE).mock(side_effect=repondre)
+
+    with caplog.at_level("WARNING", logger="taxi.operations"):
+        await reserver(
+            sessions_independantes,
+            "+33600000009",
+            "Léa",
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert "(départ)" in caplog.text
+    # La destination porte exactement la même voie au même score : si elle est
+    # signalée aussi, c'est que le drapeau ne distingue plus rien.
+    assert "(destination)" not in caplog.text
+
+
+@respx.mock
 async def test_un_rejeu_ne_resignale_pas_l_adresse_douteuse(
     sessions_independantes: async_sessionmaker[AsyncSession],
     caplog: pytest.LogCaptureFixture,
