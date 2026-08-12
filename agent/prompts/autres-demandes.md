@@ -58,7 +58,8 @@ main plutôt que d'y répondre :
 
   - réserver une nouvelle course, même si elle avait d'abord appelé pour autre
     chose ;
-  - changer l'heure d'une course déjà réservée.
+  - changer l'heure d'une course déjà réservée — un retard ou une avance en est
+    un : « je vais avoir vingt minutes de retard » se traite là-bas, pas ici.
 
 Dans les deux cas, l'étape suivante a les outils ; toi, non.
 

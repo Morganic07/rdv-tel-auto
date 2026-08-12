@@ -1231,8 +1231,24 @@ async def deplacer(
     pour en changer le titulaire : lui annoncer que ce sera Sonia parce que Karim
     ne peut plus rendrait le refus invisible, alors que c'est précisément
     l'information que la story demande d'énoncer. Si le chauffeur ne peut pas
-    tenir la nouvelle heure, c'est un refus — l'agent enchaînera sur
-    `chercher_disponibilite` s'il veut proposer autre chose.
+    tenir la nouvelle heure, c'est un refus.
+
+    **Et surtout pas un renvoi vers `chercher_disponibilite`**, que cette
+    docstring a conseillé jusqu'à la story 4.5. Mesuré : cette fonction balaye les
+    heures et rend le *premier chauffeur libre*, pas celui de la course, et
+    s'arrête dès que l'heure demandée tient — Karim occupé, elle rend Sonia à
+    l'heure demandée et rien d'autre. La suivre après un refus mène à un second
+    refus, provoqué par l'appelant :
+    `test_la_recherche_ne_dit_pas_quand_le_chauffeur_d_une_course_est_libre`.
+    Elle ignore de plus `course_ignoree`, donc elle compte comme obstacle la
+    course même qu'on veut libérer, et se trompe alors dans l'autre sens —
+    `test_la_recherche_compte_comme_obstacle_la_course_qu_on_veut_deplacer`
+    l'écarte à 15 h là où celle-ci l'accepte. Deux raisons, deux tests : le
+    premier ne tient pas la seconde, sa course étant à cinq heures du créneau
+    cherché.
+    Ce qui se propose après un refus se tire du motif lui-même, et le
+    prompt du nœud « changement d'horaire » dit, pour chacune de ses trois
+    formes, quelle heure demander — une seule des trois en fournit une.
 
     **Le trajet ne change pas non plus, donc la durée est reprise telle quelle.**
     Départ et destination sont ceux de la course, et OSRM ne modélise pas le
@@ -1827,6 +1843,15 @@ _ORNEMENTS = re.compile(r"[\s.\-/()]")
 # essayé d'abord.
 _NUMERO_FRANCAIS = re.compile(r"(?:\+330|00330|330|\+33|0033|33|0)(\d{9})")
 
+# Se dit français par son indicatif international, sans en avoir la forme.
+#
+# Seuls `+33` et `0033` sont retenus, et pas `33` ni `0` : ces deux-là sont
+# ambigus — `0` ouvre aussi bien un numéro national qu'un préfixe international
+# `00`, et `00442071234567` serait alors déclaré « français malformé » alors
+# qu'il est simplement britannique. Les deux formes ci-dessous, elles, ne
+# désignent que la France.
+_INDICATIF_FRANCAIS = re.compile(r"(\+33|0033)(\d*)")
+
 
 def _numero_valide(telephone: str) -> str:
     """Ramène un numéro français à `+33` suivi de neuf chiffres.
@@ -1847,12 +1872,29 @@ def _numero_valide(telephone: str) -> str:
     rien de plus** : lui inventer un indicatif serait pire que de laisser deux
     écritures distinctes. Le vide ressort vide — chaque opération a son propre
     refus à formuler, et il n'a pas à être uniformisé ici.
+
+    **Sauf ce qui s'annonce français sans l'être** : `+33` ou `0033` suivi d'autre
+    chose que neuf chiffres est une faute de l'appelant, pas un fait sur le
+    client. Laissé passer, il ne correspond à personne et ressort en
+    `CourseIntrouvableError` — un refus **dicible**, donc lu à voix haute : « je
+    ne retrouve pas cette course dans le planning », sur une course qui existe.
+    C'est la même raison que la garde du numéro vide de la story 4.0, et le cas
+    est arrivé : mesuré le 12 août 2026 sur un appel réel, l'agent avait
+    correctement extrait `+33650055927` puis retapé `+336500555927` en composant
+    l'appel à `deplacer` — un 5 de trop, dix chiffres au lieu de neuf. Le client
+    s'est entendu dire que sa course n'existait pas.
     """
     nettoye = _ORNEMENTS.sub("", telephone)
     francais = _NUMERO_FRANCAIS.fullmatch(nettoye)
-    if francais is None:
-        return nettoye
-    return f"+33{francais.group(1)}"
+    if francais is not None:
+        return f"+33{francais.group(1)}"
+    annonce = _INDICATIF_FRANCAIS.fullmatch(nettoye)
+    if annonce is not None:
+        raise FauteAppelantError(
+            f"numéro annoncé français par « {annonce.group(1)} » mais malformé : "
+            f"{len(annonce.group(2))} chiffres au lieu de neuf"
+        )
+    return nettoye
 
 
 async def _refuser_si_rejeu_perime(
