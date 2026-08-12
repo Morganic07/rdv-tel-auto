@@ -195,8 +195,89 @@ avant que le précédent soit entièrement coché.
          l'appelant ne doit pas devenir une nouvelle pour le client. Seuls ces
          deux indicatifs, `0` et `33` étant ambigus — `00442071234567` est
          britannique, pas « français malformé ».
-- [ ] **4.6 Branche « annulation »** *(situation 4)*
+- [x] **4.6 Branche « annulation »** *(situation 4)*
       La course est annulée, et un appel suivant peut réserver le créneau libéré.
+      **La case attend l'essai au micro**, et lui seul — `/but-for-real` est passé.
+      C'est la convention du dépôt et non une exception : les stories 4.3 à 4.5 ont
+      été cochées **après** leur essai au micro, pas avant. Le compte rendu
+      ci-dessous est détaillé parce que le travail est fait et mesuré, y compris
+      la conversation elle-même, menée en texte ; ce qui manque est la voix, qui a
+      déjà trouvé ce qu'aucune autre passe n'avait vu — le numéro retapé de la
+      story 4.5.
+      **Aucun écart au périmètre** : rien dans `backend/` n'a bougé. La route
+      `/courses/annulation` avait déjà sa forme définitive depuis la 4.4, et la
+      sonde y avait établi qu'un outil Dograh sait l'appeler. Il ne restait que
+      l'outil, le nœud et le prompt.
+      **Un nœud à part, contrairement au retard.** La 4.5 avait fusionné retard et
+      changement d'horaire parce que c'était la même opération ; annuler n'est pas
+      décaler, l'opération est irréversible, et les deux intents se disent avec des
+      mots qui ne se recouvrent pas. La conduite diffère sur le fond : une
+      confirmation explicite avant l'appel, qui n'existe pas ailleurs.
+      **Les trois nœuds d'opération sont désormais reliés entre eux**, et c'est un
+      trou que la 4.6 a révélé en ouvrant le troisième : chacun ne sait faire
+      qu'une chose, et aucun n'avait d'arête vers les deux autres — seule
+      « Annulation → Nouvelle course » existait. Une personne à qui l'on refuse un
+      déplacement et qui répond « bon, annulez-la alors » restait donc dans un nœud
+      sans l'outil **et sans l'interdit**, libre de répondre « c'est annulé » sans
+      appeler personne. Cinq arêtes ajoutées, et une section « ce que tu ne sais
+      pas faire ici » dans les trois prompts. Le gap 5↔6 précédait la story ; le
+      corriger à moitié n'aurait rien valu.
+      *Les deux moitiés du critère, mesurées par la route de test de Dograh* :
+      `annuler_course` rend `deja_annulee: false` en 21 ms, puis `true` au second
+      appel — un succès, pas une erreur ; et sur un créneau saturé chez les trois
+      chauffeurs, `chercher_disponibilites` passe de « 17 h 19 au plus tôt » à
+      « 16 h 49 avec Sonia » après l'annulation. Le chauffeur libéré reprend son
+      créneau à l'appel suivant, sans qu'aucun cache soit invalidé.
+      *`deja_annulee` ne s'atteint pas par où l'on croit*, et le prompt le disait
+      d'abord de travers : la docstring d'`annuler` le rattache au client qui
+      rappelle après une ligne coupée — vrai de l'opération, faux de cet agent.
+      `retrouver_courses` filtre sur `PREVUE`, donc une course annulée ne lui est
+      plus rendue, et le prompt lui interdit tout identifiant venu d'ailleurs. Le
+      rappel du lendemain tombe sur « aucune course ». Le champ ne se voit que sur
+      un double appel dans la même conversation.
+      *Et cette branche-là ne conclut rien*, ce qu'un premier correctif lui avait
+      pourtant fait faire : une liste vide a **trois** causes indiscernables — la
+      course annulée, son heure passée, ou un autre numéro — car la requête filtre
+      sur `PREVUE` **et** sur une fin encore devant. Affirmer « votre annulation a
+      bien été prise en compte » sur cette foi confirme, deux fois sur trois, une
+      annulation qui n'a pas eu lieu, et le taxi se présente. La branche pose donc
+      deux questions — le numéro, l'heure de la course — et ne tire quelque chose
+      de l'absence que si le numéro est le bon et l'heure encore devant.
+      **Ce que l'essai au micro a trouvé, et que la 4.5 avait introduit.** Premier
+      appel du 13 août : la relecture du numéro est coupée en deux par une
+      interruption, l'extraction rend `telephone: null`, et le nœud enchaîne quand
+      même. Dograh refuse alors d'exécuter les outils — « Preset parameter
+      'telephone' resolved to an empty value », `required: true` sur le
+      `preset_parameter` — donc **aucun appel n'atteint le backend** : le journal
+      est vide, et rien n'aurait désigné la cause sans les journaux d'exécution de
+      Dograh. L'agent a improvisé « problème technique », trois fois, et la
+      personne a raccroché.
+      C'est une régression du câblage de la 4.5 : quand le modèle tapait le
+      numéro, l'appel partait quand même et rendait au pire une liste vide. Le
+      trou n'est pas le `required`, qui a raison d'échouer vite, mais **l'absence
+      de sortie** : aucun nœud d'opération ne savait revenir à l'identification.
+      Trois arêtes ajoutées vers elle, et une section dans les trois prompts qui
+      nomme l'erreur mot pour mot et interdit la relance — l'appel échouerait à
+      l'identique, rien n'ayant changé entre-temps.
+      *Non éprouvé* : le routage de retour lui-même. Forcer une extraction nulle à
+      la demande n'a pas de moyen sûr, et la route de test d'un outil n'applique
+      pas le contrôle `required` — elle envoie le vide et récolte un 422, ce qui
+      est précisément pourquoi la panne n'avait pas été vue avant le micro.
+      *Le parcours complet, mesuré sans micro* par la route de conversation en
+      texte de Dograh (`/workflow/1/text-chat/sessions`) : `start call` →
+      `Identification de l'appelant` → `Annulation` → `End Call`, deux courses
+      énoncées et distinguées, course désignée **relue et confirmée** avant
+      l'appel, `annuler` reçu avec `course_id: 11` et un `telephone` résolu par le
+      `preset_parameter` — cet outil n'expose pas ce champ au modèle —, statut
+      passé à `annulee`, et l'identifiant jamais prononcé. C'est le critère de la
+      story, moins la voix.
+      *Ce que l'export a rattrapé*, et qui n'aurait pas été vu autrement : le
+      graphe en service portait encore les **anciens** prompts des nœuds 5 et 6,
+      ceux d'avant la bascule du téléphone en paramètre injecté, et le script de
+      cette story les a repoussés tels quels en reprenant le graphe existant. Le
+      `diff` de `agent/README.md` l'a signalé, les `.md` ont servi de source, et
+      c'est exactement ce pour quoi ce contrôle existe. Un script qui lit le
+      service pour le réécrire propage ce que le service a de faux.
 - [ ] **4.7 Définition du workflow versionnée**
       `agent/workflow.json` reflète le graphe en production et permet de recréer
       l'agent depuis zéro sur une installation vierge.

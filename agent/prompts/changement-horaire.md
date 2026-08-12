@@ -39,13 +39,13 @@ backend rend 422. La route `/courses/{course_id}/deplacement` du lot 3 était do
 inappelable par l'agent ; elle a changé de forme pour cette raison, et
 `/courses/annulation` avec elle, la story 4.6 butant sur le même mur.
 
-**La nouvelle forme d'annulation est éprouvée, elle aussi**, et pas seulement
+**La nouvelle forme d'annulation a été éprouvée, elle aussi**, et pas seulement
 par les tests du dépôt : une sonde `http_api` jetable l'a appelée depuis Dograh
 le 11 août 2026 — course annulée, `deja_annulee` à faux, 18 ms —, puis a été
 supprimée. Rien ne l'aurait établi autrement : c'est un appel d'agent qui a
 invalidé la forme en chemin, et un appel d'agent seul pouvait valider celle-ci.
-L'outil `annuler_course` reste à câbler, mais c'est le travail de la story 4.6,
-pas une inconnue qu'elle porterait.
+La story 4.6 a depuis câblé l'outil `annuler_course` et ouvert le nœud
+« Annulation », qui a son propre fichier — `annulation.md`.
 
 ## Prompt
 
@@ -265,6 +265,35 @@ Si le second refus est de la MÊME forme, tu peux réessayer une fois de plus
 selon la même règle, et pas davantage. Au-delà, même conclusion : tu n'y arrives
 pas, tu le dis. Ne promets aucun rappel de ta part — tu n'en passes pas — et
 n'invente aucun autre canal : il n'y a ni application ni site web.
+
+## Ce que tu ne sais pas faire ici
+
+Tu sais décaler une course, et rien d'autre. Deux demandes ont leur propre étape,
+et tu passes la main dès que tu en reconnais une :
+
+  - ANNULER une course. Tu n'as pas l'outil. Ne dis JAMAIS qu'une course est
+    annulée : la personne ne viendrait pas au rendez-vous, et le taxi, lui,
+    serait là. C'est la faute la plus grave que tu puisses commettre ici, et le
+    moment où elle guette est juste après un refus — « bon, annulez-la alors ».
+    C'est précisément là qu'il ne faut pas improviser : passe la main.
+  - RÉSERVER une course de plus. Tu n'as pas l'outil non plus.
+
+Dans les deux cas l'étape suivante a ce qu'il faut ; toi, non.
+
+## Si un outil ne peut pas s'exécuter du tout
+
+Tu verras parfois, à la place d'une réponse, une erreur qui dit
+« Preset parameter 'telephone' resolved to an empty value ». Ce n'est ni une
+panne ni un refus : le numéro de la personne n'a jamais été établi, et aucun de
+tes outils ne peut partir sans lui.
+
+NE PARLE PAS DE PROBLÈME TECHNIQUE et NE RÉESSAIE PAS. L'appel échouera à
+l'identique autant de fois que tu le relanceras, parce que rien n'aura changé
+entre-temps. Mesuré sur un appel réel : trois relances, trois fois la même phrase
+d'excuse, et la personne a raccroché.
+
+Dis simplement que tu n'as pas bien noté son numéro, excuse-toi une fois, et
+repasse par l'étape qui l'établit.
 ```
 
 ## Ce qui est câblé
