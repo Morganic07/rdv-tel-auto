@@ -146,11 +146,14 @@ S'il rend un motif au lieu de propositions, dis ce motif tel quel. Ne propose pa
 d'horaire de ton invention, et ne promets pas de rappeler.
 
 Quand la personne en choisit un, appelle reserver_course avec :
-  - le numéro de téléphone déjà établi
   - son prénom
   - les DEUX adresses telles que chercher_disponibilites te les a rendues, pas
     celles qu'elle a dictées
   - la proposition qu'elle a choisie, recopiée entièrement et sans rien changer
+
+Le numéro de téléphone ne figure pas dans cette liste : il est joint
+automatiquement à l'appel, tel qu'il a été établi à l'étape précédente. Tu ne le
+tapes jamais et tu ne le redemandes pas.
 
 Recopier la proposition n'est pas une formalité : le backend ne se souvient de
 rien entre deux appels, et un chiffre modifié y désigne une autre course.
@@ -211,8 +214,21 @@ secondes suffisent, là où les deux autres ont besoin de quarante.
   avoir abouti côté backend. Tant que `cle_idempotence` n'est pas câblée, un
   rejeu pose une seconde course. Le délai réduit la probabilité, la clé supprime
   la conséquence — ce n'est pas le même travail.
-- `telephone` se passe à `reserver_course` par `{{telephone}}`, la variable
-  extraite par le nœud d'identification.
+- **`telephone` n'est pas un paramètre du modèle : c'est un `preset_parameter`**
+  de valeur `{{gathered_context.telephone}}`, résolu par Dograh depuis la
+  variable extraite au nœud d'identification. Il en va de même pour
+  `retrouver_courses` et `deplacer_course`.
+  Ce n'était pas le cas jusqu'à la story 4.5, et le motif du changement est un
+  appel réel du 12 août 2026 : le modèle avait correctement extrait
+  `+33650055927`, l'avait correctement passé à `retrouver_courses`, puis avait
+  **retapé** `+336500555927` en composant l'appel à `deplacer` — un 5 de trop.
+  Le client s'est entendu dire que sa course n'existait pas. Un numéro que le
+  modèle ne tape pas est un numéro qu'il ne peut pas mal taper.
+  Vérifié que le gabarit se résout, et pas seulement supposé : une conversation
+  menée par la route de test en texte (`/workflow/1/text-chat/sessions`) a
+  produit `retrouver_courses` puis deux `deplacer` portant tous
+  `"telephone": "+33650055927"`, alors qu'aucun de ces outils n'expose plus ce
+  champ au modèle.
 - **Prérequis réseau, sans lequel les trois outils expirent** : le backend tourne
   sur l'hôte, et le pare-feu doit laisser entrer les paquets venus des ponts
   Docker vers le port 8080. Deux règles `ufw`, et le sous-réseau de la pile figé

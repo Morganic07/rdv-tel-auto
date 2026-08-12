@@ -261,7 +261,8 @@ async def verifier_creneau(
             raise ConflitCreneauError(
                 f"{chauffeur.nom} termine une course "
                 f"à {heure_parlee(precedente.fin, fuseau)} et ne peut pas être "
-                f"sur place avant {heure_parlee(disponible_a, fuseau)} : "
+                f"sur place avant "
+                f"{heure_parlee(_minute_atteignable(disponible_a), fuseau)} : "
                 f"il lui manque {_minutes_parlees(manque)}.",
                 course_id=precedente.id,
                 manque=manque,
@@ -354,6 +355,38 @@ def heure_parlee(instant: datetime, fuseau: ZoneInfo) -> str:
             return "midi"
         case _:
             return f"{locale.hour} heures"
+
+
+def _minute_atteignable(instant: datetime) -> datetime:
+    """Première minute pleine à partir de laquelle l'instant est atteint.
+
+    Même correctif que `_minutes_parlees`, sur l'heure au lieu de la durée, et
+    pour la même raison — celle-là avait été manquée. `heure_parlee` tronque les
+    secondes : un chauffeur disponible à 16 h 48 mn 23 s s'annonçait « pas avant
+    16 h 48 », et demander 16 h 48 se faisait refuser. **Mesuré le 11 août 2026
+    contre le vrai backend** : « ne peut pas être sur place avant 16 h 48 », puis
+    la demande à 16 h 48 rendue avec « il lui manque 1 minute ». Le second refus
+    était provoqué par la phrase du premier.
+
+    Cela compte depuis la story 4.5 : le prompt du retard dit à l'agent de
+    proposer l'heure que le motif nomme. Il faut donc que cette heure-là ne soit
+    plus refusée **par l'obstacle que le motif nomme**, et c'est tout ce que
+    cette fonction garantit — le premier jet de cette docstring promettait
+    qu'elle serait « acceptée », ce qui est faux. Un chauffeur serré entre deux
+    courses la refuse encore, cette fois au titre de la **suivante** :
+    `test_l_heure_que_le_refus_nomme_ne_promet_que_de_lever_son_obstacle` en
+    tient le contre-exemple, où l'intervalle tenable est vide. Ce qui change pour
+    l'agent est qu'un second refus de forme différente lui dit « pas de place »
+    au lieu de lui faire rejouer le même mur.
+
+    L'arrondi va vers le haut, jamais vers le bas : annoncer une minute plus
+    tard que la vérité coûte au pire cinquante-neuf secondes d'attente, annoncer
+    une minute plus tôt coûte un appel de plus au client. Et il ne porte que sur
+    la phrase — la comparaison qui décide, elle, reste à la seconde.
+    """
+    if instant.second == 0 and instant.microsecond == 0:
+        return instant
+    return (instant + timedelta(minutes=1)).replace(second=0, microsecond=0)
 
 
 def _minutes_parlees(duree: timedelta) -> str:

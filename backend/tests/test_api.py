@@ -2569,8 +2569,15 @@ async def test_les_bornes_de_longueur_sont_celles_des_colonnes(
 
     Le test porte sur la **frontière** et non sur la démesure : un corps de mille
     caractères survivrait à une mutation qui remplacerait 20 par 500.
+
+    Le bourrage est un `9` et non un `3`, et ce n'est pas indifférent : `+333…`
+    s'annonce français par son indicatif sans en avoir la forme, et
+    `_numero_valide` le refuse désormais en 422 — le cas mesuré du 12 août 2026.
+    Ce test tomberait alors pour la mauvaise raison, en disant « borne » là où le
+    refus dirait « numéro malformé ». Un chiffre qui ne compose aucun indicatif
+    laisse la borne seule en cause.
     """
-    valeur = "+" + "3" * (longueur - 1)
+    valeur = "+" + "9" * (longueur - 1)
     assert len(valeur) == longueur
 
     async with ouvrir_api(sessions_independantes) as appelant:

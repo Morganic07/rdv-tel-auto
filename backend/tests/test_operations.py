@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from taxi.adresses import Adresse, rechercher_adresse
 from taxi.config import Settings
-from taxi.erreurs import FauteAppelantError
+from taxi.erreurs import DicibleError, FauteAppelantError
 from taxi.models import (
     Chauffeur,
     Client,
@@ -5849,6 +5849,77 @@ async def test_un_numero_etranger_ne_recoit_pas_d_indicatif_invente(
 
 
 @respx.mock
+@pytest.mark.parametrize(
+    "malforme",
+    ["+336500555927", "+3365005592", "+33", "0033650055927654"],
+    ids=["un-chiffre-de-trop", "un-de-moins", "indicatif-seul", "bien-trop-long"],
+)
+async def test_un_numero_annonce_francais_et_malforme_ne_se_dit_pas_au_client(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    malforme: str,
+) -> None:
+    """Le cas mesuré du 12 août 2026, sur un appel réel au micro.
+
+    L'agent avait correctement extrait `+33650055927` — la relecture chiffre par
+    chiffre était juste, et `retrouver_courses` avait rendu les deux courses —
+    puis a **retapé** le numéro en composant l'appel à `deplacer` :
+    `+336500555927`, un 5 de trop. Dix chiffres après l'indicatif au lieu de
+    neuf : `_numero_valide` ne reconnaissait pas cette forme, la laissait passer
+    telle quelle, aucun client ne correspondait, et le refus qui remontait était
+    `CourseIntrouvableError` — **dicible**, donc lu à voix haute. Le client s'est
+    entendu dire « je ne retrouve pas cette course dans le planning » sur une
+    course bien présente.
+
+    Même raisonnement que la garde du numéro vide de la story 4.0 : ce qui est
+    une faute de l'appelant ne doit pas devenir une nouvelle pour le client. La
+    cause première est traitée ailleurs — le numéro ne se retape plus, il vient
+    de la variable extraite —, mais la façade MCP du lot 5 n'aura pas ce
+    garde-fou-là, et un chiffre de travers ne doit jamais faire disparaître une
+    course.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+
+    with pytest.raises(FauteAppelantError, match="malformé") as faute:
+        await deplacer_vers(
+            sessions_independantes, course_id, a(14), telephone=malforme
+        )
+
+    # Le discriminant : indicible, donc jamais lu au client. Un
+    # `CourseIntrouvableError` passerait `raises` sur le message mais pas ici.
+    assert not isinstance(faute.value, DicibleError)
+
+
+@respx.mock
+async def test_un_numero_etranger_reste_lisible_malgre_la_garde_du_francais(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La garde ne doit pas emporter ce qui n'a jamais prétendu être français.
+
+    `0` et `33` seuls sont ambigus — `00442071234567` commence par un zéro sans
+    être national —, donc seuls `+33` et `0033` déclenchent le refus. Sans cette
+    restriction, tout numéro international écrit en `00…` serait déclaré
+    « français malformé », ce qui est faux et refuserait un client réel.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await poser_course(sessions_independantes, "+442071234567", karim, a(14))
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, "+44 20 7123 4567", instant_reference=MAINTENANT
+        )
+        muet = await retrouver_courses(
+            session, "00442071234567", instant_reference=MAINTENANT
+        )
+
+    assert [course.debut for course in trouvees] == [a(14)]
+    assert muet == ()
+
+
+@respx.mock
 async def test_la_propriete_d_une_course_survit_au_changement_d_ecriture(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -5873,3 +5944,192 @@ async def test_la_propriete_d_une_course_survit_au_changement_d_ecriture(
 
     assert deplacement.course_id == course_id
     assert deplacement.debut == a(14)
+
+
+# --- Story 4.5 : ce que la recherche ne sait pas dire -------------------------
+
+
+@respx.mock
+async def test_la_recherche_ne_dit_pas_quand_le_chauffeur_d_une_course_est_libre(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Pourquoi le prompt du retard interdit `chercher_disponibilites`.
+
+    La story 4.5 demande qu'un refus s'accompagne d'une alternative, et jamais
+    d'une alternative inventée. Le réflexe est d'aller la chercher avec l'outil
+    qui rend des créneaux — c'est ce que la docstring de `deplacer` suggère elle
+    aussi (« l'agent enchaînera sur `chercher_disponibilite` »). **Mesuré ici :
+    cet outil répond à une autre question.**
+
+    Il balaye les *heures*, pas les *chauffeurs* : `_premier_disponible` rend le
+    premier libre et la boucle s'arrête dès que l'heure demandée tient. Karim
+    occupé, Sonia libre, la recherche rend donc Sonia à l'heure demandée, une
+    proposition et une seule — et pas un mot sur le moment où Karim, lui, serait
+    libre.
+
+    Or un déplacement **garde son chauffeur**, par décision explicite de
+    `deplacer`. Suivre cette proposition mène donc à un second refus, celui-là
+    provoqué par l'agent : c'est la vérification qui suit, et elle est le vrai
+    sujet du test. Sans elle, la première moitié se lirait comme une curiosité.
+
+    La seconde raison — la recherche compte la course qu'on déplace comme un
+    obstacle — a son test à elle, juste en dessous : ici les cinq heures qui
+    séparent la course du créneau cherché l'empêchent de jouer.
+    """
+    osrm(600.0)
+    karim, _, _ = await poser_la_flotte(sessions_independantes)
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    # Karim recouvre 15 h de plein fouet : le déplacement à cette heure est
+    # impossible pour lui, et pour lui seul.
+    await poser_course(sessions_independantes, "+33699999999", karim, a(14, 40), 40)
+
+    async with sessions_independantes() as session:
+        trouve = await chercher(session, a(15))
+
+    assert trouve.motif is None
+    assert [(p.debut, p.chauffeur_nom) for p in trouve.propositions] == [
+        (a(15), "Sonia")
+    ]
+
+    # Et suivre cette proposition ne déplace rien : le chauffeur ne change pas.
+    with pytest.raises(ConflitCreneauError):
+        await deplacer_vers(
+            sessions_independantes, course_id, trouve.propositions[0].debut
+        )
+
+
+@respx.mock
+async def test_la_recherche_compte_comme_obstacle_la_course_qu_on_veut_deplacer(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La seconde raison d'écarter `chercher_disponibilites`, exercée pour de bon.
+
+    Elle n'a pas de `course_ignoree` — ce paramètre n'existe que pour le
+    déplacement —, donc elle compte la course qu'on cherche à libérer parmi les
+    obstacles de son propre chauffeur. Elle est pessimiste sur le seul chauffeur
+    qui compte ici, et le contre-exemple est direct : **la recherche écarte Karim
+    à 15 h, et `deplacer` y met la course de Karim sans broncher.**
+
+    Le montage : la course du client va de 14 h 45 à 14 h 55 ; le créneau cherché
+    part à 15 h. Repositionnement dix minutes, marge cinq — Karim ne serait libre
+    qu'à 15 h 10 tant qu'on compte cette course-là, et la recherche propose Sonia.
+    `deplacer`, qui l'ignore, ne trouve plus aucune voisine et accepte.
+
+    Le test précédent ne pouvait pas l'établir : sa course est à 10 h, cinq heures
+    avant le créneau, donc jamais contraignante. Retirer `course_ignoree` de
+    `_courses_voisines` l'aurait laissé vert — c'est ici que la clause meurt.
+    """
+    osrm(600.0)
+    karim, _, _ = await poser_la_flotte(sessions_independantes)
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14, 45)
+    )
+
+    async with sessions_independantes() as session:
+        trouve = await chercher(session, a(15))
+
+    assert [(p.debut, p.chauffeur_nom) for p in trouve.propositions] == [
+        (a(15), "Sonia")
+    ]
+
+    # Le même créneau, le même chauffeur écarté par la recherche — et pourtant
+    # le déplacement passe, parce que l'obstacle était la course elle-même.
+    deplacement = await deplacer_vers(sessions_independantes, course_id, a(15))
+
+    assert deplacement.debut == a(15)
+    assert deplacement.chauffeur_id == karim
+
+
+@respx.mock
+async def test_l_heure_que_le_refus_nomme_n_est_pas_tronquee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La seule alternative que le prompt du retard a le droit de proposer.
+
+    N'ayant pas d'outil de recherche à cette étape, l'agent tire l'heure de
+    repli du motif lui-même — « ne peut pas être sur place avant 16 h 53 ». Cette
+    phrase n'est donc plus seulement informative : elle est une instruction, et
+    il faut au moins que **l'obstacle qu'elle nomme cesse de s'y opposer**. C'est
+    tout ce qui est vérifié ici ; le test suivant montre que ce n'est pas la même
+    chose qu'« acceptée », et le nom de celui-ci l'a d'abord prétendu.
+
+    Elle ne l'était pas. `heure_parlee` tronque les secondes : disponible à
+    16 h 52 mn 53 s, le refus annonçait « pas avant 16 h 52 », et demander
+    16 h 52 se faisait refuser une seconde fois. Mesuré le 11 août 2026 contre le
+    vrai backend, par l'outil Dograh : « avant 16 h 48 » puis, à 16 h 48, « il lui
+    manque 1 minute ». `_minute_atteignable` arrondit vers le haut.
+
+    L'arithmétique du montage : la course qui gêne finit à 14 h 40 UTC, le
+    repositionnement dure 473 s — sept minutes cinquante-trois —, la marge cinq
+    minutes. Le chauffeur est donc disponible à 14 h 52 mn 53 s UTC, soit
+    16 h 52 mn 53 s à Paris ; la minute atteignable est 16 h 53. Les secondes
+    viennent d'OSRM et non de la course, dont la durée est en minutes pleines :
+    sans elles, la troncature ne se verrait pas et ce test passerait à vide.
+    """
+    osrm(473.0)
+    karim, _, _ = await poser_la_flotte(sessions_independantes)
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    await poser_course(sessions_independantes, "+33699999999", karim, a(14, 30))
+
+    with pytest.raises(ConflitCreneauError) as refus:
+        await deplacer_vers(sessions_independantes, course_id, a(14, 45))
+
+    assert "sur place avant 16 h 53" in str(refus.value)
+
+    # L'autre côté de la borne, sans quoi « 16 h 53 » pourrait être vrai par
+    # hasard : la minute tronquée, elle, est bien refusée. C'est la phrase que
+    # l'agent aurait prononcée avant le correctif.
+    with pytest.raises(ConflitCreneauError):
+        await deplacer_vers(sessions_independantes, course_id, a(14, 52))
+
+    # Et l'heure annoncée aboutit — ici, où elle n'a que cet obstacle-là.
+    deplacement = await deplacer_vers(sessions_independantes, course_id, a(14, 53))
+
+    assert deplacement.debut == a(14, 53)
+
+
+@respx.mock
+async def test_l_heure_que_le_refus_nomme_ne_promet_que_de_lever_son_obstacle(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La borne de la garantie précédente, et elle avait été surestimée.
+
+    `_minute_atteignable` fait que l'heure annoncée n'est plus refusée **par la
+    course précédente**. Elle ne promet rien de plus, et deux textes affirmaient
+    le contraire — la docstring de la fonction (« il faut donc que cette heure-là
+    soit acceptée si on la demande, et c'est ce que cette fonction garantit ») et
+    le prompt du nœud (« la seule heure qu'un motif te donne qui soit acceptée »).
+
+    Contre-exemple : un chauffeur serré entre deux courses. La précédente le rend
+    disponible à 16 h 52 mn 53 s, donc « pas avant 16 h 53 » ; mais à 16 h 53 la
+    course finirait trop tard pour celle de 17 h 10. Le refus revient, sous
+    l'autre forme.
+
+    L'intervalle tenable est ici **vide** — 16 h 52 mn 53 s au plus tôt,
+    16 h 47 mn 07 s au plus tard —, et c'est le vrai enseignement pour l'agent :
+    quand le second refus change de forme, ce n'est pas qu'il a mal choisi
+    l'heure, c'est que la journée du chauffeur n'a pas de place. Reculer comme le
+    dit la règle (b) le ramènerait dans le mur de la règle (a).
+    """
+    osrm(473.0)
+    karim, _, _ = await poser_la_flotte(sessions_independantes)
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    await poser_course(sessions_independantes, "+33699999999", karim, a(14, 30))
+    await poser_course(sessions_independantes, "+33699999999", karim, a(15, 10))
+
+    with pytest.raises(ConflitCreneauError) as premier:
+        await deplacer_vers(sessions_independantes, course_id, a(14, 45))
+
+    assert "sur place avant 16 h 53" in str(premier.value)
+
+    with pytest.raises(ConflitCreneauError) as second:
+        await deplacer_vers(sessions_independantes, course_id, a(14, 53))
+
+    # Même course, heure annoncée, et pourtant refus — d'une autre forme.
+    assert "doit prendre en charge un autre client à 17 h 10" in str(second.value)

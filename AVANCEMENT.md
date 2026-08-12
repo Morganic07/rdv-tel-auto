@@ -116,7 +116,7 @@ avant que le précédent soit entièrement coché.
       demandes correctes mal dictées. Rien dans le protocole n'oblige à passer par
       `/disponibilites` — cette garde n'existe que dans le prompt, et c'est ici
       qu'elle s'écrit.
-- [ ] **4.4 Branche « changement d'horaire »** *(situation 2)*
+- [x] **4.4 Branche « changement d'horaire »** *(situation 2)*
       L'agent retrouve la réservation par le numéro, la fait désigner si le client en
       a plusieurs, et la déplace.
       **Deux écarts au périmètre déclaré du lot**, tous deux dans `backend/`, tous
@@ -146,10 +146,55 @@ avant que le précédent soit entièrement coché.
          n'entre pas — deux écritures voisines du même numéro. Sans effet sur
          l'agent, qui en envoie douze. Relever la borne demanderait de toucher la
          colonne, que `Chauffeur.telephone` partage.
-- [ ] **4.5 Branche « retard »** *(situation 3)*
+- [x] **4.5 Branche « retard »** *(situation 3)*
       Sur refus du backend, l'agent restitue le motif au client — le chauffeur, la
       course suivante, le temps qui manque — et propose une alternative. Il ne
       calcule rien lui-même : à vérifier dans le journal des appels d'outils.
+      **Pas de nœud à elle**, et c'est une décision : « retard » et « changement
+      d'horaire » sont la même opération, et deux nœuds auraient créé deux arêtes
+      revendiquant le même intent depuis l'identification — le défaut que la
+      relecture de la 4.4 a relevé sur l'arête 3-2. Le nœud de la 4.4 gagne donc
+      une section « quand deplacer_course refuse ».
+      **Un écart au périmètre déclaré du lot**, dans `backend/planning.py`, et il
+      vient de la mesure : le motif annonçait « ne peut pas être sur place avant
+      16 h 48 », et demander 16 h 48 rendait « il lui manque 1 minute ».
+      `heure_parlee` tronque les secondes là où la comparaison porte à la seconde.
+      Or le prompt de cette story fait de cette phrase une instruction — c'est la
+      seule alternative que l'agent a le droit de proposer, faute d'outil de
+      recherche à cette étape. `_minute_atteignable` arrondit donc cette heure, et
+      elle seule, à la minute supérieure. C'est le correctif que `_minutes_parlees`
+      appliquait déjà à la durée, avec le même motif dans sa docstring — manqué
+      sur l'heure une ligne plus haut.
+      *Sa portée, mesurée et d'abord surestimée* : elle lève l'obstacle que le
+      motif nomme, elle ne rend pas l'heure acceptable pour autant. Un chauffeur
+      serré entre deux courses la refuse encore, au titre de la suivante, et
+      l'intervalle tenable peut être vide. D'où la règle donnée à l'agent : un
+      second refus **de forme différente** veut dire « pas de place », pas
+      « mauvaise heure ».
+      *Ce qui reste à vérifier au micro*, et que le code ne dit pas : le critère
+      demande le **journal des appels d'outils**. La table `journal` porte chaque
+      appel avec ses arguments ; toute heure annoncée au client doit y être
+      précédée d'un `deplacer` qui l'a acceptée. Une confirmation sans appel
+      correspondant est une invention.
+      **Un second écart au périmètre, trouvé par l'essai au micro du 12 août**, et
+      c'est lui qui justifie l'essai : le modèle avait correctement extrait
+      `+33650055927` et correctement appelé `retrouver_courses`, puis a **retapé**
+      `+336500555927` en composant `deplacer` — un 5 de trop. Dix chiffres après
+      l'indicatif : le numéro ne correspondait à personne et le refus qui remontait
+      était `CourseIntrouvableError`, **dicible**. Le client s'est entendu dire
+      que sa course n'existait pas alors qu'elle était là. Deux corrections :
+      1. `telephone` n'est plus un paramètre du modèle mais un `preset_parameter`
+         `{{gathered_context.telephone}}` sur les trois outils qui le prennent,
+         `reserver_course` compris — ce dernier relève de la story 4.3, mais le
+         défaut y est identique et le laisser ouvert n'aurait rien valu. Le
+         gabarit est vérifié résolu par une conversation menée en texte
+         (`/workflow/1/text-chat/sessions`), pas supposé.
+      2. `_numero_valide` refuse désormais en `FauteAppelantError` ce qui
+         s'annonce français par `+33` ou `0033` sans avoir neuf chiffres. Même
+         raison que la garde du numéro vide de la story 4.0 : une faute de
+         l'appelant ne doit pas devenir une nouvelle pour le client. Seuls ces
+         deux indicatifs, `0` et `33` étant ambigus — `00442071234567` est
+         britannique, pas « français malformé ».
 - [ ] **4.6 Branche « annulation »** *(situation 4)*
       La course est annulée, et un appel suivant peut réserver le créneau libéré.
 - [ ] **4.7 Définition du workflow versionnée**
