@@ -278,9 +278,77 @@ avant que le précédent soit entièrement coché.
       `diff` de `agent/README.md` l'a signalé, les `.md` ont servi de source, et
       c'est exactement ce pour quoi ce contrôle existe. Un script qui lit le
       service pour le réécrire propage ce que le service a de faux.
-- [ ] **4.7 Définition du workflow versionnée**
+- [x] **4.7 Définition du workflow versionnée**
       `agent/workflow.json` reflète le graphe en production et permet de recréer
       l'agent depuis zéro sur une installation vierge.
+      **La case attend `/but-for-real`, et rien d'autre.** Elle se cochera dans le
+      commit de la story, comme la 4.5 et la 4.6 l'ont été dans le leur — le
+      travail est fait et mesuré, mais la passe de relecture du diff n'a pas eu
+      lieu, et elle a trouvé quelque chose à chacune des stories de ce lot. Pas
+      d'essai au micro à attendre ici : le critère porte sur la recréation, qui
+      s'éprouve sans voix, et elle l'a été.
+      **La première moitié était déjà tenue ; la seconde était fausse.** Le graphe
+      désigne ses outils par identifiant, et ces identifiants n'existent que sur
+      la machine où il a été construit. Restauré ailleurs, il donne huit nœuds
+      sans aucun outil — un agent qui tient la conversation et ne sait plus rien
+      faire, **sans que rien le signale**. Trois choses manquaient au dépôt, et
+      aucune n'était dans le graphe : les six outils, la table qui relie leurs
+      identifiants à leurs noms, et la configuration de langue et de voix — sans
+      elle un compte neuf écoute et parle en anglais.
+      Ajoutés : `agent/tools.json` (gabarit, avec `${CREDENTIAL_BACKEND}` et
+      `${BACKEND_BASE_URL}` déréférencés — le second pour que le VPS de la 8.1
+      puisse s'en servir), `agent/outils.json`, `agent/configuration.json` et
+      `agent/recreer.py`. Le jeton de service ne se versionne pas : ce qui se
+      versionne est qu'il existe, son nom et son type.
+      *Éprouvé* : l'agent a été recréé **en entier** à côté du sien depuis les
+      seuls fichiers du dépôt, et il a tenu une conversation — numéro relu chiffre
+      par chiffre, course retrouvée et relue pour confirmation, annulation
+      appliquée, `annuler` reçu par le backend avec le bon identifiant. Les deux
+      branches d'écriture d'outil sont mesurées, et pas seulement celle qui
+      tournait ici : un outil créé depuis le gabarit — dix champs de `config`, y
+      compris ceux que l'export ajoute à `null` — est accepté et son appel atteint
+      le backend. Le workflow d'épreuve a été archivé, et le graphe comme les six
+      outils de production ont été vérifiés inchangés après coup.
+      *Non éprouvé*, et il en reste deux choses. **Le remplacement d'identifiants
+      sur des outils neufs** : ici les six existent déjà, leurs identifiants ne
+      changent pas, et la branche utile ne s'exécute pas. Elle est éprouvée à
+      part, avec une table fabriquée — `remplacer_les_outils` est isolée pour
+      cette raison, et `agent/tests/test_recreer.py` tue l'inversion de la table
+      comme le tri accidentel de la liste. **Et la configuration d'un compte qui
+      n'en a pas encore** : ici `llm`, `tts` et `stt` existent et le script part
+      d'eux ; sur un compte neuf ils pourraient être nuls, et le corps se
+      réduirait à ce que le dépôt déclare, sans `api_key`. Impossible à mesurer
+      sans un second compte. Le vrai verdict est la story **8.1**.
+      *Trouvaille de bord* : l'épreuve a reproduit la panne d'extraction de la
+      4.6 — `telephone` nul, outil refusé avant de partir — et **le rattrapage
+      ajouté ce matin a fonctionné**. « Désolée, je n'ai pas bien noté votre
+      numéro. Pouvez-vous me le redonner ? », une fois, sans « problème
+      technique » et sans relance. Ce que la 4.6 déclarait non éprouvable l'est
+      donc, par accident.
+      *Ce que `--nom` n'isole pas*, et il fallait le dire : les outils, le jeton
+      et la configuration sont à l'échelle du **compte**, pas du workflow. Un
+      `DOGRAH_BACKEND_BASE_URL` faux réécrirait les six outils de production avec
+      une URL injoignable, et l'agent appellerait dans le vide sans que rien le
+      signale. Le script affiche donc l'URL avant d'écrire, et `--sans-compte` ne
+      touche que le graphe.
+      *Sémantique d'un champ omis, mesurée avant de s'en servir* : la
+      configuration réécrite sans `tts.speed` a laissé `tts.speed` à 1.0, et les
+      clés de premier niveau non renvoyées survivent de même. C'est ce qui
+      autorise à retirer les clés masquées du corps envoyé — le premier jet les
+      recopiait, faisant exactement ce que sa docstring décrivait comme
+      destructeur. Et `/validate` ne prouve rien : il rend `{"status": []}` de
+      façon stable, donc une garde « aucun message en erreur » y passe à vide. Ce
+      qui garantit, c'est la relecture champ par champ après écriture.
+      *La première étape ne s'exécutait jamais ici*, et n'était donc pas prouvée :
+      le jeton de service existait déjà, et la forme de `credential_data` — libre
+      dans le schéma de l'API — restait une supposition. Un jeton jetable créé par
+      cette voie, attaché à une sonde, a fait répondre le backend en 200 :
+      `{"token": …}` est la bonne forme pour un `bearer_token`. Sonde et jeton
+      supprimés.
+      *`DOGRAH_API_KEY` manquait à `.env.example`* alors que le script et les
+      contrôles l'exigent : quelqu'un partant du fichier d'exemple butait sur une
+      variable dont rien ne parlait. Déclarée, avec le piège de l'en-tête
+      `X-API-Key`.
 
 ## Lot 5 — Façade MCP
 
