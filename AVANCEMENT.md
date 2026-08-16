@@ -177,12 +177,13 @@ avant que le précédent soit entièrement coché.
       précédée d'un `deplacer` qui l'a acceptée. Une confirmation sans appel
       correspondant est une invention.
       **Un second écart au périmètre, trouvé par l'essai au micro du 12 août**, et
-      c'est lui qui justifie l'essai : le modèle avait correctement extrait
-      `+33650055927` et correctement appelé `retrouver_courses`, puis a **retapé**
-      `+336500555927` en composant `deplacer` — un 5 de trop. Dix chiffres après
-      l'indicatif : le numéro ne correspondait à personne et le refus qui remontait
-      était `CourseIntrouvableError`, **dicible**. Le client s'est entendu dire
-      que sa course n'existait pas alors qu'elle était là. Deux corrections :
+      c'est lui qui justifie l'essai : le modèle avait correctement extrait le
+      numéro de l'appelant et correctement appelé `retrouver_courses`, puis l'a
+      **retapé** en composant `deplacer` — un chiffre de trop, dix après
+      l'indicatif au lieu de neuf. Le numéro ne correspondait à personne et le
+      refus qui remontait était `CourseIntrouvableError`, **dicible**. Le client
+      s'est entendu dire que sa course n'existait pas alors qu'elle était là.
+      Deux corrections :
       1. `telephone` n'est plus un paramètre du modèle mais un `preset_parameter`
          `{{gathered_context.telephone}}` sur les trois outils qui le prennent,
          `reserver_course` compris — ce dernier relève de la story 4.3, mais le
@@ -329,8 +330,10 @@ avant que le précédent soit entièrement coché.
       et la configuration sont à l'échelle du **compte**, pas du workflow. Un
       `DOGRAH_BACKEND_BASE_URL` faux réécrirait les six outils de production avec
       une URL injoignable, et l'agent appellerait dans le vide sans que rien le
-      signale. Le script affiche donc l'URL avant d'écrire, et `--sans-compte` ne
-      touche que le graphe.
+      signale. Le script n'écrit donc **rien sans `--ecrire`** — c'est la passe
+      sans écriture qui laisse lire l'URL, pas un affichage juste avant d'écrire,
+      qui ne protégeait de rien (point 7 du carnet E1). `--sans-compte` ne touche
+      que le graphe, et un avertissement nomme `localhost` sans le refuser.
       *Sémantique d'un champ omis, mesurée avant de s'en servir* : la
       configuration réécrite sans `tts.speed` a laissé `tts.speed` à 1.0, et les
       clés de premier niveau non renvoyées survivent de même. C'est ce qui

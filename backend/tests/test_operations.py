@@ -58,6 +58,7 @@ from taxi.operations import (
     annuler,
     chercher_disponibilite,
     deplacer,
+    horizon_de_reservation,
     reserver,
     retrouver_courses,
 )
@@ -354,6 +355,47 @@ async def test_l_horizon_lui_meme_est_accepte(
     trouve = await chercher(session, pile)
 
     assert trouve.propositions[0].debut == pile
+
+
+@pytest.mark.parametrize(
+    ("etiquette", "instant"),
+    [
+        # Sept jours plus tard, ces trois instants franchissent respectivement
+        # rien, le recul d'automne et l'avance de printemps.
+        ("hors bascule", datetime(2026, 6, 3, 11, 37, tzinfo=UTC)),
+        ("recul d'automne", datetime(2026, 10, 20, 11, 37, tzinfo=UTC)),
+        ("avance de printemps", datetime(2027, 3, 25, 11, 37, tzinfo=UTC)),
+    ],
+    ids=["hors-bascule", "recul-d-automne", "avance-de-printemps"],
+)
+def test_l_horizon_s_ajoute_en_utc_quel_que_soit_le_fuseau_recu(
+    etiquette: str, instant: datetime
+) -> None:
+    """Le même instant, présenté dans deux fuseaux, donne la même borne.
+
+    `horizon_de_reservation` ramène son argument en UTC avant d'ajouter les sept
+    jours, et cette ligne-là n'était tenue par rien : tous ses appelants
+    passaient déjà de l'UTC, si bien que la retirer laissait la suite entière
+    verte. Elle compte pourtant — ajouter un `timedelta` à un instant porté par
+    un fuseau à heure d'été fait de l'arithmétique en heure **murale**, et c'est
+    exactement la faute que la façade commettait avant le point 3 du carnet E1 :
+    une heure de fausse promesse à l'automne, une heure de pessimisme au
+    printemps.
+
+    Le test compare deux présentations du **même** instant, pas deux instants :
+    si l'addition se faisait sur l'horloge murale, la version parisienne
+    dériverait d'une heure aux deux bascules, et pas à la troisième date. C'est
+    ce qui distingue une vraie garde d'un `astimezone` décoratif.
+    """
+    reglages_ = reglages()
+
+    depuis_utc = horizon_de_reservation(instant, settings=reglages_)
+    depuis_paris = horizon_de_reservation(
+        instant.astimezone(ZoneInfo("Europe/Paris")), settings=reglages_
+    )
+
+    assert depuis_utc == depuis_paris, etiquette
+    assert depuis_utc == instant + timedelta(days=7)
 
 
 @respx.mock
@@ -5850,21 +5892,51 @@ async def test_un_numero_etranger_ne_recoit_pas_d_indicatif_invente(
 
 @respx.mock
 @pytest.mark.parametrize(
-    "malforme",
-    ["+336500555927", "+3365005592", "+33", "0033650055927654"],
-    ids=["un-chiffre-de-trop", "un-de-moins", "indicatif-seul", "bien-trop-long"],
+    ("malforme", "motif"),
+    [
+        # Toutes les fautes sont jouées sur le numéro de fiction du dépôt,
+        # `06 39 98 76 54` — c'est la **forme** de la faute que le test
+        # discrimine, jamais les chiffres. Le paramétrage citait le numéro d'un
+        # appel réel ; le remplacer ne coûte rien et le fichier cesse d'être un
+        # endroit où il se lit.
+        ("+336399876541", r"par « \+33 ».*12 chiffres sur 13 caractères"),
+        ("+3363998765", "malformé"),
+        ("+33", "malformé"),
+        ("0033639987654321", r"par « 0033 »"),
+        # Les cinq suivants passaient au travers de la première garde, qui
+        # n'attrapait que `+33`/`0033` **suivis de chiffres** — point 2 du carnet
+        # E1. Les trois derniers sont des sorties ordinaires d'une transcription
+        # vocale : une lettre pour un chiffre, un O pour un zéro.
+        ("06399876541", r"par « 06 »"),
+        ("063998765", "malformé"),
+        ("+33abc", "malformé"),
+        ("0639987654X", "malformé"),
+        ("06 39 98 76 5O", r"par « 06 ».*9 chiffres sur 10 caractères"),
+    ],
+    ids=[
+        "un-chiffre-de-trop",
+        "un-de-moins",
+        "indicatif-seul",
+        "bien-trop-long",
+        "national-un-de-trop",
+        "national-un-de-moins",
+        "lettres-apres-l-indicatif",
+        "lettre-en-fin",
+        "un-O-pour-un-zero",
+    ],
 )
 async def test_un_numero_annonce_francais_et_malforme_ne_se_dit_pas_au_client(
     sessions_independantes: async_sessionmaker[AsyncSession],
     malforme: str,
+    motif: str,
 ) -> None:
     """Le cas mesuré du 12 août 2026, sur un appel réel au micro.
 
-    L'agent avait correctement extrait `+33650055927` — la relecture chiffre par
+    L'agent avait correctement extrait le numéro — la relecture chiffre par
     chiffre était juste, et `retrouver_courses` avait rendu les deux courses —
-    puis a **retapé** le numéro en composant l'appel à `deplacer` :
-    `+336500555927`, un 5 de trop. Dix chiffres après l'indicatif au lieu de
-    neuf : `_numero_valide` ne reconnaissait pas cette forme, la laissait passer
+    puis l'a **retapé** en composant l'appel à `deplacer`, avec un chiffre de
+    trop. Dix chiffres après l'indicatif au lieu de neuf :
+    `_numero_valide` ne reconnaissait pas cette forme, la laissait passer
     telle quelle, aucun client ne correspondait, et le refus qui remontait était
     `CourseIntrouvableError` — **dicible**, donc lu à voix haute. Le client s'est
     entendu dire « je ne retrouve pas cette course dans le planning » sur une
@@ -5876,6 +5948,26 @@ async def test_un_numero_annonce_francais_et_malforme_ne_se_dit_pas_au_client(
     de la variable extraite —, mais la façade MCP du lot 5 n'aura pas ce
     garde-fou-là, et un chiffre de travers ne doit jamais faire disparaître une
     course.
+
+    **Les cinq derniers cas viennent du point 2 du carnet E1** : la première
+    garde n'attrapait que `+33`/`0033` **suivis de chiffres**, si bien que la
+    faute mesurée dictée en national et tout numéro portant une lettre revenaient
+    par la porte qu'elle ferme. Un « O » pour un zéro n'a rien d'exotique quand
+    la source est une transcription vocale. Ce qui décide est désormais
+    l'annonce, pas la forme du reste.
+
+    **Quatre cas resserrent le motif sur ce que le message affirme**, et pas
+    seulement sur le mot « malformé » — qui ne vient d'aucune des expressions qui
+    le composent. Deux choses y sont tenues, chacune parce qu'une mutation la
+    tuait sans faire tomber un seul test :
+
+    - *le décompte*, qui prétend distinguer « un chiffre de trop » d'« une lettre
+      au milieu » : remplacer le compte de chiffres par la longueur totale
+      laissait les neuf cas verts. Les deux valeurs choisies s'opposent terme à
+      terme, 12/13 contre 9/10 ;
+    - *l'annonce citée*, qui dit à l'appelant ce qui a été reconnu : la remplacer
+      par un littéral laissait tout vert. Les trois annonces possibles — `+33`,
+      `0033`, `0[1-9]` — sont désormais épinglées chacune sur un cas.
     """
     osrm(600.0)
     karim = (await poser_la_flotte(sessions_independantes))[0]
@@ -5883,7 +5975,7 @@ async def test_un_numero_annonce_francais_et_malforme_ne_se_dit_pas_au_client(
         sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
     )
 
-    with pytest.raises(FauteAppelantError, match="malformé") as faute:
+    with pytest.raises(FauteAppelantError, match=motif) as faute:
         await deplacer_vers(
             sessions_independantes, course_id, a(14), telephone=malforme
         )
@@ -5899,10 +5991,32 @@ async def test_un_numero_etranger_reste_lisible_malgre_la_garde_du_francais(
 ) -> None:
     """La garde ne doit pas emporter ce qui n'a jamais prétendu être français.
 
-    `0` et `33` seuls sont ambigus — `00442071234567` commence par un zéro sans
-    être national —, donc seuls `+33` et `0033` déclenchent le refus. Sans cette
-    restriction, tout numéro international écrit en `00…` serait déclaré
-    « français malformé », ce qui est faux et refuserait un client réel.
+    Trois annonces la déclenchent : `+33`, `0033`, et un zéro suivi d'un chiffre
+    **non nul**. Ce dernier est sans ambiguïté parce que `00` est le préfixe
+    international : `00442071234567` commence bien par un zéro sans être
+    national, et c'est le second caractère qui tranche. Sans cette distinction,
+    tout numéro international écrit en `00…` serait déclaré « français malformé »,
+    ce qui est faux et refuserait un client réel — c'est ce que ce test tient.
+
+    `33` nu reste hors de la liste : sans `+` ni `00` devant, il peut ouvrir un
+    numéro local ailleurs.
+
+    **Ce que `0[1-9]` coûte, et c'est assumé** : tout numéro étranger dicté en
+    forme nationale est désormais refusé, quelle que soit sa longueur. Un fixe
+    bruxellois, `02 123 45 67`, ressortait tel quel avant — il pouvait donc
+    servir de clé, à condition d'avoir réservé sous la même écriture — et lève
+    maintenant une `FauteAppelantError`. Le cas est éprouvé plus bas, pour que la
+    décision soit figée par un test et non par un commentaire.
+
+    Le compromis se défend : ces numéros ne sont pas appelables depuis la France,
+    et le refus est **indicible** — il remonte à l'appelant, pas au client. La
+    forme qui marche est l'internationale, que ce test couvre.
+
+    **Limite plus ancienne, et de sens inverse** : un numéro local étranger de
+    dix chiffres commençant par `0` — un mobile belge — est pris pour un français
+    et normalisé en `+33…`. C'est `_NUMERO_FRANCAIS` qui le fait, pas la garde,
+    et depuis la story 4.4. Le distinguer demanderait de connaître le plan de
+    numérotation de chaque pays.
     """
     karim = (await poser_la_flotte(sessions_independantes))[0]
     await poser_course(sessions_independantes, "+442071234567", karim, a(14))
@@ -5917,6 +6031,16 @@ async def test_un_numero_etranger_reste_lisible_malgre_la_garde_du_francais(
 
     assert [course.debut for course in trouvees] == [a(14)]
     assert muet == ()
+
+    # Le prix de `0[1-9]`, figé ici plutôt que laissé au commentaire : un fixe
+    # bruxellois dicté en national s'annonce français sans l'être, et se fait
+    # refuser. Neuf chiffres, donc `_NUMERO_FRANCAIS` n'accorde pas ; `02` suffit
+    # à déclencher la garde. Avant elle, il ressortait tel quel.
+    async with sessions_independantes() as session:
+        with pytest.raises(FauteAppelantError, match="malformé"):
+            await retrouver_courses(
+                session, "02 123 45 67", instant_reference=MAINTENANT
+            )
 
 
 @respx.mock

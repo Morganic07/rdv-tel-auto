@@ -617,7 +617,7 @@ async def chercher_disponibilite(
     if heure_souhaitee < instant - RETARD_TOLERE:
         raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
 
-    limite = instant + reglages.horizon_reservation
+    limite = horizon_de_reservation(instant, settings=reglages)
     if heure_souhaitee > limite:
         raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
 
@@ -1843,14 +1843,27 @@ _ORNEMENTS = re.compile(r"[\s.\-/()]")
 # essayé d'abord.
 _NUMERO_FRANCAIS = re.compile(r"(?:\+330|00330|330|\+33|0033|33|0)(\d{9})")
 
-# Se dit français par son indicatif international, sans en avoir la forme.
+# Ce qui **s'annonce** français, quelle que soit la suite.
 #
-# Seuls `+33` et `0033` sont retenus, et pas `33` ni `0` : ces deux-là sont
-# ambigus — `0` ouvre aussi bien un numéro national qu'un préfixe international
-# `00`, et `00442071234567` serait alors déclaré « français malformé » alors
-# qu'il est simplement britannique. Les deux formes ci-dessous, elles, ne
-# désignent que la France.
-_INDICATIF_FRANCAIS = re.compile(r"(\+33|0033)(\d*)")
+# Trois formes, et l'annonce seule est testée — pas la forme entière. Le premier
+# jet exigeait `(\+33|0033)(\d*)` en `fullmatch`, ce qui laissait passer tout ce
+# qui n'était pas fait de chiffres : `+33abc` et `+33639987654z` — un O pour un
+# zéro, sortie ordinaire d'une transcription vocale — n'accordaient ni ici ni sur
+# `_NUMERO_FRANCAIS`, ressortaient tels quels, et redevenaient le
+# `CourseIntrouvableError` **dicible** que cette garde existe pour empêcher.
+#
+# `0[1-9]` est ajouté pour la même raison, et il est sans ambiguïté : `00` est le
+# préfixe international, donc un zéro suivi d'un chiffre non nul ne peut être
+# qu'un national français. C'est ce que le premier jet avait écarté à tort — son
+# commentaire disait « `0` ouvre aussi bien un national qu'un `00` », vrai du
+# seul caractère `0`, faux dès qu'on regarde le suivant. Sans lui, la faute
+# mesurée le 12 août — un chiffre de trop — passait au travers dès qu'elle était
+# dictée en national plutôt qu'en international.
+#
+# `33` nu reste hors de la liste, lui : sans `+` ni `00` devant, il peut ouvrir
+# un numéro local ailleurs. `_NUMERO_FRANCAIS` l'accepte quand la forme est
+# complète, et c'est tout ce qu'on peut en dire sans deviner.
+_ANNONCE_FRANCAISE = re.compile(r"\+33|0033|0[1-9]")
 
 
 def _numero_valide(telephone: str) -> str:
@@ -1873,26 +1886,40 @@ def _numero_valide(telephone: str) -> str:
     écritures distinctes. Le vide ressort vide — chaque opération a son propre
     refus à formuler, et il n'a pas à être uniformisé ici.
 
-    **Sauf ce qui s'annonce français sans l'être** : `+33` ou `0033` suivi d'autre
-    chose que neuf chiffres est une faute de l'appelant, pas un fait sur le
-    client. Laissé passer, il ne correspond à personne et ressort en
+    **Sauf ce qui s'annonce français sans l'être.** Un numéro qui commence par
+    `+33`, `0033` ou par un zéro suivi d'un chiffre non nul, et qui n'a pas la
+    forme complète, est une faute de l'appelant — pas un fait sur le client.
+    Laissé passer, il ne correspond à personne et ressort en
     `CourseIntrouvableError` — un refus **dicible**, donc lu à voix haute : « je
     ne retrouve pas cette course dans le planning », sur une course qui existe.
     C'est la même raison que la garde du numéro vide de la story 4.0, et le cas
     est arrivé : mesuré le 12 août 2026 sur un appel réel, l'agent avait
-    correctement extrait `+33650055927` puis retapé `+336500555927` en composant
-    l'appel à `deplacer` — un 5 de trop, dix chiffres au lieu de neuf. Le client
-    s'est entendu dire que sa course n'existait pas.
+    correctement extrait le numéro puis l'avait retapé avec un chiffre de trop en
+    composant l'appel à `deplacer`. Le client s'est entendu dire que sa course
+    n'existait pas.
+
+    **Le premier jet de cette garde ne fermait que la moitié la moins probable**,
+    et c'est le point 2 du carnet E1 : il n'attrapait que `+33`/`0033` suivis de
+    chiffres, si bien que la même faute dictée en national, et tout numéro
+    portant une lettre, passaient au travers pour revenir par la porte que la
+    garde ferme. Ce qui décide est **l'annonce**, pas la forme du reste : dès
+    qu'un numéro se présente comme français, ne pas lui trouver ses dix chiffres
+    est une faute, quelle qu'en soit la cause.
     """
     nettoye = _ORNEMENTS.sub("", telephone)
     francais = _NUMERO_FRANCAIS.fullmatch(nettoye)
     if francais is not None:
         return f"+33{francais.group(1)}"
-    annonce = _INDICATIF_FRANCAIS.fullmatch(nettoye)
+    annonce = _ANNONCE_FRANCAISE.match(nettoye)
     if annonce is not None:
+        # Le numéro lui-même ne va pas au message : celui-ci part au journal, et
+        # y verser une donnée personnelle de plus n'aide personne à corriger. Le
+        # compte de chiffres suffit à distinguer « un de trop » de « une lettre
+        # au milieu », qui sont les deux fautes observées.
+        chiffres = sum(caractere.isdigit() for caractere in nettoye)
         raise FauteAppelantError(
-            f"numéro annoncé français par « {annonce.group(1)} » mais malformé : "
-            f"{len(annonce.group(2))} chiffres au lieu de neuf"
+            f"numéro annoncé français par « {annonce.group(0)} » mais malformé : "
+            f"{chiffres} chiffres sur {len(nettoye)} caractères"
         )
     return nettoye
 
@@ -2159,7 +2186,7 @@ def _verifier_bornes_du_depart(
     """
     if debut < instant - RETARD_TOLERE:
         raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
-    if debut > instant + reglages.horizon_reservation:
+    if debut > horizon_de_reservation(instant, settings=reglages):
         raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
 
 
@@ -2200,6 +2227,35 @@ async def _client(session: AsyncSession, telephone: str, prenom: str) -> Client:
     session.add(nouveau)
     await session.flush()
     return nouveau
+
+
+def horizon_de_reservation(
+    instant: datetime | None = None, *, settings: Settings | None = None
+) -> datetime:
+    """L'instant au-delà duquel aucune réservation n'est acceptée.
+
+    Publique, et c'est tout son intérêt : la règle « jusqu'à quand on accepte une
+    réservation » relève du commerce, donc de ce module, et une façade qui la
+    recalculerait en ferait une seconde version — ce que les conventions du
+    projet nomment un bug de conception. `api.py` la lisait pour son
+    `/maintenant` ; il l'appelle désormais.
+
+    **L'addition se fait en UTC, et c'est le fond du problème.** Ajouter un
+    `timedelta` à un instant porté par un fuseau à heure d'été fait de
+    l'arithmétique en heure MURALE : les deux copies avaient divergé exactement
+    là, la façade additionnant sur un instant déjà converti en heure de la
+    compagnie. Mesuré — le 20 octobre 2026 à 12 h UTC, `/maintenant` annonçait
+    une borne à 14 h quand la garde refusait au-delà de 13 h, une heure de fausse
+    promesse au passage à l'heure d'hiver ; et une heure de pessimisme au
+    printemps, dans l'autre sens. C'est la faute que `chercher_disponibilite`
+    documente comme mesurée sur ses candidats, reproduite à la frontière.
+
+    L'instant rendu est en UTC comme tout ce qui circule ici. La conversion vers
+    l'heure de la compagnie appartient à la façade, au moment de le dire.
+    """
+    reglages = settings or get_settings()
+    depuis = (instant or maintenant()).astimezone(UTC)
+    return depuis + reglages.horizon_reservation
 
 
 def _message_horizon(jours: int) -> str:

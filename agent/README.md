@@ -30,22 +30,32 @@ export DOGRAH_API_KEY=$(grep -E '^DOGRAH_API_KEY=' .env | cut -d= -f2-)
 export BACKEND_TOKEN=$(grep -E '^BACKEND_TOKEN=' .env | cut -d= -f2-)
 export DOGRAH_BACKEND_BASE_URL=http://host.docker.internal:8080
 
+# 1. Voir ce qui serait fait. N'écrit rien.
 uv run python agent/recreer.py --nom "Standard de rdv - inbound"
+
+# 2. Le faire, une fois l'URL du backend relue dans la sortie ci-dessus.
+uv run python agent/recreer.py --nom "Standard de rdv - inbound" --ecrire
 ```
 
 Le script crée le jeton de service, crée les six outils, pose la configuration,
 remplace les identifiants d'outils dans le graphe, puis crée et publie le
 workflow.
 
+**Rien n'est écrit sans `--ecrire`**, et c'est la seule garde qui vaille ici. Le
+premier jet se contentait d'afficher l'URL juste avant d'écrire, en annonçant
+« c'est la ligne à lire avant de valider » : il n'y avait rien à valider, rien ne
+s'arrêtait, et le jeton de service était même créé avant que la ligne soit émise.
+Une ligne qu'on lit après coup ne protège de rien.
+
 **`--nom` n'isole que le workflow.** Les outils, le jeton et la configuration
-sont à l'échelle du **compte**, et le script les réécrit à chaque passage : un
+sont à l'échelle du **compte**, et un passage avec `--ecrire` les réécrit : un
 outil du même nom est mis à jour, jamais dupliqué. Recréer « à côté » ne met donc
-à l'abri que le graphe. La conséquence à surveiller est l'URL du backend :
-lancer le script avec un `DOGRAH_BACKEND_BASE_URL` faux — `localhost` au lieu de
-`host.docker.internal`, par exemple — réécrit les six outils **de production**
-avec une URL injoignable depuis le conteneur, et l'agent publié appelle dans le
-vide. Le script affiche l'URL qu'il substitue avant d'écrire quoi que ce soit :
-c'est la ligne à lire avant de valider.
+à l'abri que le graphe. La conséquence à surveiller est l'URL du backend : un
+`DOGRAH_BACKEND_BASE_URL` faux — `localhost` au lieu de `host.docker.internal` —
+réécrirait les six outils **de production** avec une URL injoignable depuis le
+conteneur, et l'agent publié appellerait dans le vide. Le script avertit
+explicitement sur `localhost` et `127.0.0.1`, sans refuser : sur un VPS où Dograh
+et le backend partagent la machine, c'est la bonne valeur.
 
 `--sans-compte` n'écrit que le workflow et laisse outils, jeton et configuration
 tels quels. C'est le mode à employer pour vérifier un graphe sans risquer le
@@ -67,7 +77,7 @@ archivé, et les contrôles ci-dessous ont confirmé que le graphe et les six ou
 de production n'avaient pas bougé — vérification nécessaire précisément parce que
 `--nom` n'isole pas tout.
 
-Quatre points mesurés plutôt que supposés, chacun parce que le script en dépend
+Sept points mesurés plutôt que supposés, chacun parce que le script en dépend
 et qu'aucun ne s'exécute sur la machine d'origine :
 
 - **la forme du jeton de service.** `credential_data: {"token": …}` pour un
@@ -89,6 +99,22 @@ et qu'aucun ne s'exécute sur la machine d'origine :
 - **ce que `/validate` prouve : rien.** Il rend `{"status": []}` de façon stable,
   et une garde « aucun message en erreur » y passe à vide. Ce qui garantit est la
   relecture champ par champ que le script fait après écriture.
+- **`category` n'est pas modifiable.** `UpdateToolRequest` ne la déclare pas :
+  le PUT l'accepte, rend 200, et la jette — catégorie posée à `essai_bidon`,
+  relue `http_api`. `CreateToolRequest` la déclare, elle : elle se pose à la
+  création, et là seulement. Le script l'a longtemps envoyée dans le PUT en
+  affirmant que cela réparait la divergence signalée par le contrôle ci-dessous.
+  Elle est désormais hors du corps envoyé et vérifiée à la relecture, avec le
+  seul remède qui existe.
+- **la valeur du jeton de service n'est jamais rendue.** `CredentialResponse` le
+  dit — « never includes sensitive data » — et le compte le confirme : le `GET`
+  rend six champs dont aucun n'est le jeton. Aucune comparaison n'est donc
+  possible, d'où le réalignement inconditionnel à chaque passage.
+- **le jeton se vérifie en s'en servant.** `PUT /credentials/{uuid}` avec un
+  jeton faux, puis `POST /tools/{uuid}/test` sur `date_du_jour` : 401. Le vrai
+  jeton reposé : 200. C'est la sonde du script, et la seule preuve accessible —
+  elle éprouve d'un coup le jeton, la joignabilité du backend depuis le
+  conteneur et la définition telle que le service l'exécute.
 
 Ce qui n'a **pas** été éprouvé, et il en reste deux choses :
 
@@ -188,6 +214,13 @@ for depot in json.loads(gabarit):
 La substitution de l'URL suppose l'installation locale. Sur un autre déploiement,
 y mettre la valeur de `DOGRAH_BACKEND_BASE_URL` de cette installation-là — c'est
 justement ce que le déréférencement rend possible.
+
+Une divergence sur `category` fait exception : **relancer `recreer.py` ne la
+corrigera pas**, la mise à jour d'outil ne prenant pas ce champ. Il faut
+supprimer l'outil dans l'interface et le laisser recréer, ce qui lui donne un
+identifiant neuf — donc republier le workflow, et régénérer `outils.json`. Le
+script s'arrête sur cet écart plutôt que de le taire, mais c'est bien la seule
+divergence dont il n'est pas le remède.
 
 ## Vérifier que le prompt du dépôt est celui du nœud
 

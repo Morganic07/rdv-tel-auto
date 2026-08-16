@@ -875,10 +875,20 @@ async def test_maintenant_rend_l_heure_de_la_compagnie_pas_l_utc(
 
 
 @respx.mock
+@pytest.mark.parametrize(
+    "fige",
+    [
+        datetime(2026, 6, 3, 11, 37, tzinfo=UTC),
+        datetime(2026, 10, 20, 11, 37, tzinfo=UTC),
+        datetime(2027, 3, 25, 11, 37, tzinfo=UTC),
+    ],
+    ids=["hors-bascule", "recul-d-automne", "avance-de-printemps"],
+)
 async def test_l_horizon_annonce_est_celui_que_la_recherche_accepte(
     sessions_independantes: async_sessionmaker[AsyncSession],
     flotte: list[int],
     monkeypatch: pytest.MonkeyPatch,
+    fige: datetime,
 ) -> None:
     """Ce que `/maintenant` promet, `/disponibilites` doit le tenir.
 
@@ -895,9 +905,18 @@ async def test_l_horizon_annonce_est_celui_que_la_recherche_accepte(
     annoncé par la première à la garde appliquée par la seconde, sur deux instants
     sans rapport. Le premier jet de ce test ne gelait que celle d'`api` et
     échouait sur un refus qui ne prouvait rien.
+
+    **Les deux dates de bascule viennent du point 3 du carnet E1**, et sans elles
+    ce test ne pouvait pas voir le défaut : la façade additionnait les sept jours
+    sur un instant **déjà converti** en heure de la compagnie, soit de
+    l'arithmétique en heure murale, quand le domaine les ajoute en UTC. Les deux
+    ne divergent qu'à un changement d'heure — le 3 juin, elles donnent le même
+    instant à la seconde près. Mesuré : le 20 octobre à midi UTC, la façade
+    annonçait une borne à 14 h là où la garde refusait au-delà de 13 h, une heure
+    de fausse promesse ; le 25 mars, l'écart joue en sens inverse et coûte une
+    heure de créneaux qui étaient acceptables.
     """
     simuler_services()
-    fige = datetime(2026, 6, 3, 11, 37, tzinfo=UTC)
     monkeypatch.setattr(api, "maintenant", lambda: fige)
     monkeypatch.setattr(operations, "maintenant", lambda: fige)
 

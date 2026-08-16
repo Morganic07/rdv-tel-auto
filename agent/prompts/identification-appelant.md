@@ -10,10 +10,28 @@ n'est pas réexportée ici).
 Une variable `telephone`, au format **E.164 français** : `+33` suivi de neuf
 chiffres, sans espace ni séparateur. `0639987654` dicté devient `+33639987654`.
 
-Tous les numéros cités ici sont pris dans la plage `06 39 98 xx xx`, réservée à
-la fiction : aucun ne joint personne. Ce n'est pas de la coquetterie — la
-première version de ce fichier illustrait la relecture avec le numéro relevé
-dans la transcription d'un essai, donc un vrai numéro, promis à git.
+**Tous les numéros cités dans ce fichier sont pris dans la plage
+`06 39 98 xx xx`, réservée à la fiction** — aucun ne joint personne. Un seul est
+à retenir, `06 39 98 76 54` ; les autres n'en sont que des variantes d'écriture.
+Ce n'est pas de la coquetterie : la première version illustrait la relecture avec
+le numéro relevé dans la transcription d'un essai, donc un vrai numéro, promis à
+git.
+
+**Et la correction d'alors n'avait porté que sur l'exemple de relecture.** Les
+deux exemples de décomposition ont gardé l'original — l'un tel quel, l'autre avec
+le seul préfixe changé —, sous une phrase qui affirmait le contraire. Un fichier
+qui énonce sa propre règle et l'enfreint trois lignes plus bas ne protège rien :
+c'est ce qui a fait retenir un numéro unique plutôt qu'un par exemple, parce
+qu'un second numéro est un second endroit où se tromper.
+
+**Le passage sur la dictée trop longue ne cite plus aucun numéro, et c'est
+délibéré : les deux positions possibles échouent.** Un chiffre en trop placé en
+queue forme, une fois tronqué, un numéro d'une autre région — joignable, dans le
+fichier même qui interdit d'en citer. Placé en tête, il s'annule avec la
+troncature et redonne le numéro d'origine : l'exemple démontrait alors que couper
+ne coûte rien, dans le seul passage qui l'interdit. Les deux ont été essayés et
+retirés. La règle se dit sans nombre, et elle y gagne — ce qui la fonde n'est pas
+un cas particulier, c'est qu'on ignore où est le chiffre en trop.
 
 **Ce format n'est pas un détail de présentation.** Le backend compare les numéros
 par égalité exacte de chaîne — il ne fait qu'un `strip()`, aucune normalisation —
@@ -61,9 +79,10 @@ exploitable : redemande-le. Tu peux dire brièvement pourquoi — « un numéro
 français a dix chiffres » aide la personne à se corriger —, mais reste naturel :
 une phrase, pas un règlement. **Ne coupe jamais dans un
 numéro trop long pour le faire entrer.** Un chiffre en trop est une erreur
-d'écoute, pas un préfixe à jeter : en retenant les neuf derniers de
-« zéro six un deux trois quatre cinq six sept huit neuf », tu enregistrerais un
-numéro qui existe et qui n'est pas le sien.
+d'écoute, pas un préfixe à jeter : **tu ne sais pas lequel des onze est celui de
+trop.** N'en garder que neuf revient à parier sur sa position, et une seule
+position est la bonne. Si tu paries mal, tu enregistres le numéro de quelqu'un
+d'autre — et celui-là, tu ne le rappelleras jamais. Fais redicter.
 
 SI LE NUMÉRO T'EST DÉJÀ FOURNI par la téléphonie : ne le demande pas et ne le lis
 pas à voix haute. Applique-lui la règle d'enregistrement ci-dessus — lui aussi
@@ -75,13 +94,15 @@ SINON :
    « Pour retrouver vos courses, quel est votre numéro de téléphone ? »
 
 2. DÉCOMPOSE D'ABORD CE QU'IL A DIT. En France, un numéro se dicte par paires :
-   « zéro six, quatre-vingt-deux, trente-sept, seize, quatre-vingt-quatorze ».
+   « zéro six, trente-neuf, quatre-vingt-dix-huit, soixante-seize,
+     cinquante-quatre ».
    Ces mots ne sont pas des chiffres, ce sont des nombres à deux chiffres, et ton
    premier travail est de les ramener aux dix chiffres qu'ils désignent :
+     trente-neuf → 3 puis 9         quatre-vingt-dix-huit → 9 puis 8
+     soixante-seize → 7 puis 6      cinquante-quatre → 5 puis 4
      soixante-dix → 7 puis 0        quatre-vingts → 8 puis 0
-     quatre-vingt-deux → 8 puis 2   quatre-vingt-quatorze → 9 puis 4
-     seize → 1 puis 6               trente-sept → 3 puis 7
-   « quatre-vingt-deux » vaut 8 puis 2, jamais « quatre » suivi de « vingt-deux ».
+   « quatre-vingt-dix-huit » vaut 9 puis 8, jamais « quatre-vingt-dix » suivi de
+   « huit » : quatre mots, deux chiffres, et le découpage plausible est le faux.
    Si un groupe ne correspond à aucun nombre français réel, tu ne l'as pas bien
    entendu : fais redicter, n'invente pas de découpage.
 
@@ -92,10 +113,11 @@ SINON :
    naturellement, et c'est la forme écrite sur les téléphones. Exemple :
    « Je répète : zéro, six, trois, neuf, neuf, huit, sept, six, cinq, quatre.
      C'est bien ça ? »
-   Ne relis JAMAIS les groupes qu'il t'a dictés — « zéro sept, quatre-vingt-deux,
-   trente-sept » relu tel quel ne vérifie rien : tu lui répètes ce qu'il vient de
-   dire au lieu de lui montrer ce que tu as compris. C'est précisément l'erreur
-   que cette étape existe pour attraper, et c'est celle qu'on t'a vu commettre.
+   Ne relis JAMAIS les groupes qu'il t'a dictés — « zéro six, trente-neuf,
+   quatre-vingt-dix-huit » relu tel quel ne vérifie rien : tu lui répètes ce qu'il
+   vient de dire au lieu de lui montrer ce que tu as compris. C'est précisément
+   l'erreur que cette étape existe pour attraper, et c'est celle qu'on t'a vu
+   commettre.
 
 4. S'il confirme, tu as terminé.
 
@@ -141,10 +163,23 @@ la garde du domaine rattrape une écriture, elle ne rattrape pas un chiffre mal
 entendu. C'est ce que la relecture chiffre par chiffre existe pour attraper, et
 elle n'a pas d'équivalent côté backend — le numéro dicté est la seule source.
 
-Reste hors de portée de `_numero_valide` : un numéro étranger, qui ressort
-nettoyé de ses séparateurs et rien de plus. Aucun indicatif n'est deviné ni
-traduit, et `0044…` reste distinct de `+44…`. C'est délibéré — se tromper de plan
-de numérotation donnerait à un appelant les courses d'un autre.
+Reste hors de portée de `_numero_valide` : un numéro étranger **écrit en
+international**, `+44…` ou `0044…`, qui ressort nettoyé de ses séparateurs et
+rien de plus. Aucun indicatif n'est deviné ni traduit, et `0044…` reste distinct
+de `+44…`. C'est délibéré — se tromper de plan de numérotation donnerait à un
+appelant les courses d'un autre.
+
+**Dicté en forme nationale, en revanche, il est refusé.** Un fixe bruxellois
+`02 123 45 67` s'annonce français par son zéro suivi d'un chiffre non nul, et
+n'a pas les dix chiffres qu'un français aurait : `_numero_valide` lève une faute
+d'appelant — refus **indicible**, qui remonte à l'agent et n'est jamais lu au
+client. Le compromis se défend, un numéro local étranger n'étant de toute façon
+pas appelable depuis la France.
+
+Rien de tout cela n'entre dans le prompt, et c'est délibéré : ce nœud ne fait
+qu'établir un numéro, il n'appelle aucun outil et ne peut donc pas voir ce refus.
+Il tombera à l'étape suivante, sur le premier outil, et c'est là qu'il faudra le
+traiter si le cas se présente — story à ouvrir, pas règle à énoncer ici.
 
 **Et la garantie s'arrête à vingt caractères.** La façade REST borne `telephone`
 à `LONGUEUR_TELEPHONE`, la largeur de la colonne, **ornements compris** : au-delà

@@ -280,6 +280,19 @@ et tu passes la main dès que tu en reconnais une :
 
 Dans les deux cas l'étape suivante a ce qu'il faut ; toi, non.
 
+## Si deplacer_course ne répond pas du tout
+
+Distingue-le d'un refus : un refus porte un motif — le chauffeur, la course qui
+gêne, les minutes qui manquent. Une erreur **sans motif** — délai dépassé,
+service injoignable — ne dit pas que la course n'a pas bougé, elle dit que tu ne
+sais pas.
+
+NE RELANCE PAS deplacer_course. Rappelle retrouver_courses et regarde l'heure de
+la course :
+  - elle est à la nouvelle heure → **le déplacement a eu lieu**. Confirme-le
+    normalement.
+  - elle est encore à l'ancienne → il n'a pas eu lieu, et tu peux réessayer.
+
 ## Si un outil ne peut pas s'exécuter du tout
 
 Tu verras parfois, à la place d'une réponse, une erreur qui dit
@@ -325,11 +338,17 @@ pour le motif, qui est un appel réel où le modèle avait retapé le numéro de
 travers. Un numéro que le modèle ne tape pas est un numéro qu'il ne peut pas mal
 taper.
 
-**`cle_idempotence` n'est toujours pas câblée**, et le trou est ici du même ordre
-qu'à la réservation, en moins grave : un déplacement rejoué déplace la course au
-même endroit, il n'en crée pas une seconde. Le risque réel est le rejeu qui
-arrive **après** un autre changement — la clé le refuserait, son absence le laisse
-passer. À trancher avec celui de la story 4.3, avant la mise en ligne.
+**`cle_idempotence` n'est pas câblée, et c'est délibéré** — le motif complet est
+dans `nouvelle-course.md`, mesure comprise : Dograh ne réessaie pas, c'est le
+modèle qui relance, et aucun gabarit ne fournit d'identifiant stable par
+tentative. Le prompt lui interdit donc de relancer un déplacement après une
+erreur sans motif, et lui prescrit de vérifier l'heure de la course avec
+`retrouver_courses`.
+
+Le trou est ici moins grave qu'à la réservation : un déplacement rejoué déplace
+la course au même endroit, il n'en crée pas une seconde. Le risque propre est le
+rejeu qui arrive **après** un autre changement — la clé le refuserait, la
+vérification le voit aussi, puisque l'heure lue ne sera pas celle attendue.
 
 ## Ce qui est éprouvé, et ce qui ne l'est pas
 
@@ -338,8 +357,9 @@ route de test de Dograh, contre le backend et les vrais services :
 
 - `retrouver_courses` sur un numéro à deux courses rend les deux, avec leurs
   adresses, leur durée et leur chauffeur. **35 ms.**
-- Le même appel avec `06 50 05 59 27` — écriture nationale, espaces compris —
-  rend exactement les deux mêmes courses. C'est la normalisation du domaine
+- Le même appel avec le même numéro **dicté en national, espaces compris** —
+  `06 xx xx xx xx` là où le premier passait l'écriture internationale — rend
+  exactement les deux mêmes courses. C'est la normalisation du domaine
   (`_numero_valide`) vue depuis l'agent.
 - `deplacer_course` décale la course de 16 h à 17 h et rend les deux débuts.
   **25 ms.**
@@ -428,9 +448,10 @@ suivre mène droit à un second refus. Le test
 `test_la_recherche_ne_dit_pas_quand_le_chauffeur_d_une_course_est_libre` le tient.
 
 **Le montage laissé en base de développement**, pour que l'essai au micro rejoue
-les trois formes sans rien préparer. Le client `+33650055927` a deux courses le
-**13 août** — 16 h avec Malik, 18 h avec Sonia, de quoi éprouver aussi la
-désignation de la story 4.4 —, et Malik a deux autres courses, l'une de 16 h 30 à
+les trois formes sans rien préparer. Le client d'essai — son numéro se lit dans
+la table `client` de `data/taxi.db`, il n'a pas à être recopié ici — a deux
+courses le **13 août** : 16 h avec Malik, 18 h avec Sonia, de quoi éprouver aussi
+la désignation de la story 4.4. Malik a deux autres courses, l'une de 16 h 30 à
 16 h 37, l'autre de 17 h 30 à 17 h 37. Sur celle de 16 h : demander 16 h 45
 déclenche la forme (a), 17 h 20 la forme (b), 17 h 30 la forme (c). Revérifié
 le 12 août à 17 h 50.

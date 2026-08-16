@@ -170,6 +170,18 @@ et tu passes la main dès que tu en reconnais une :
 
 Tu n'as l'outil ni pour l'une ni pour l'autre.
 
+## Si annuler_course ne répond pas du tout
+
+Distingue-le d'un refus, qui porte toujours un motif — course introuvable, course
+déjà terminée. Une erreur **sans motif** — délai dépassé, service injoignable —
+ne dit pas que l'annulation a échoué, elle dit que tu ne sais pas.
+
+Ici, relancer serait sans danger : annuler deux fois réussit deux fois. Mais tu
+n'as aucune raison de le faire à l'aveugle. Rappelle retrouver_courses :
+  - la course n'y figure plus → **elle est annulée**. Confirme-le normalement,
+    sans mentionner l'incident.
+  - elle y figure encore → l'annulation n'a pas eu lieu, et tu peux réessayer.
+
 ## Si un outil ne peut pas s'exécuter du tout
 
 Tu verras parfois, à la place d'une réponse, une erreur qui dit
@@ -208,13 +220,18 @@ rien à personne ». Mesuré à 21 ms.
 prennent — voir `nouvelle-course.md` pour le motif, qui est un appel réel où le
 modèle avait retapé le numéro de travers.
 
-**`cle_idempotence` n'est pas câblée, et le trou est ici particulier.** Annuler
-deux fois est sans danger — l'opération est idempotente par nature —, mais sans
-clé le second appel rend `deja_annulee` à vrai. Un outil relancé après un délai
-dépassé ferait donc dire à l'agent « c'était déjà annulé » à quelqu'un qui n'a
-jamais reçu la première réponse, et qui croira que quelqu'un d'autre s'en est
-chargé. La docstring d'`annuler` nomme précisément ce cas. À trancher avec les
-autres avant la mise en ligne.
+**`cle_idempotence` n'est pas câblée, et c'est délibéré** — le motif complet est
+dans `nouvelle-course.md`, mesure comprise : Dograh ne réessaie pas, c'est le
+modèle qui relance, et aucun gabarit ne fournit d'identifiant stable par
+tentative.
+
+Le trou est ici particulier. Annuler deux fois est sans danger — l'opération est
+idempotente par nature —, mais sans clé le second appel rend `deja_annulee` à
+vrai. Un outil relancé après un délai dépassé ferait donc dire « c'était déjà
+annulé » à quelqu'un qui n'a jamais reçu la première réponse, et qui croira que
+quelqu'un d'autre s'en est chargé. La docstring d'`annuler` nomme ce cas. Le
+prompt le ferme autrement : il prescrit `retrouver_courses` plutôt qu'une
+relance, et c'est l'absence de la course qui répond, pas un drapeau ambigu.
 
 ## Ce qui est éprouvé
 
@@ -257,9 +274,9 @@ start call → Identification de l'appelant → Annulation → End Call
 - la course désignée est **relue puis confirmée** avant l'appel — « vous voulez
   annuler la course de demain, le 13 août, à 18h00, de la Place de la Bastille
   vers la Gare de Lyon, avec Sonia. C'est bien cela ? » ;
-- le journal du backend reçoit `annuler` avec `course_id: 11` et
-  `telephone: "+33650055927"`, **résolu par le `preset_parameter`** puisque cet
-  outil n'expose pas ce champ au modèle ;
+- le journal du backend reçoit `annuler` avec `course_id: 11` et le numéro de
+  l'appelante **résolu par le `preset_parameter`**, puisque cet outil n'expose
+  pas ce champ au modèle ;
 - la course passe à `annulee`.
 
 C'est le seul moyen d'éprouver le gabarit `{{gathered_context.telephone}}` : la

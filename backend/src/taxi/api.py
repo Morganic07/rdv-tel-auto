@@ -299,7 +299,9 @@ class MaintenantRendu(BaseModel):
 
     **C'est un instant, et non une date, parce que la garde en est un.**
     `chercher_disponibilite` refuse dès que l'heure demandée dépasse
-    `maintenant() + horizon_reservation`. Rendre la seule date promettait la
+    `operations.horizon_de_reservation()` — que cette route appelle, plutôt que
+    de refaire l'addition : elle l'a refaite, et les deux copies ont divergé au
+    changement d'heure. Rendre la seule date promettait la
     journée entière : à 13 h 37 le 11, l'agent annonçait « jusqu'au 18 août » et
     la réservation du 18 à 18 h était refusée après avoir été dite possible —
     exactement la fausse promesse que ce champ existe pour empêcher. Le premier
@@ -1068,10 +1070,18 @@ def creer_app(
         l'horloge n'aide à rejouer rien du tout. L'y écrire noierait les
         invocations qui comptent.
         """
-        ici = _a_dire(maintenant(), reglages)
-        # La même addition que `chercher_disponibilite`, au même grain : la borne
-        # est un instant, et la rendre à la journée près la rendrait optimiste.
-        limite = ici + reglages.horizon_reservation
+        # Un seul appel à l'horloge pour les deux champs : deux lectures
+        # pourraient tomber de part et d'autre d'une seconde, et la réponse
+        # dirait alors une heure et une borne qui ne se correspondent pas.
+        instant = maintenant()
+        ici = _a_dire(instant, reglages)
+        # La borne vient du domaine, elle ne se recalcule pas ici : c'est une
+        # règle commerciale, et la façade qui la refaisait l'avait fait diverger
+        # — voir `operations.horizon_de_reservation`. Elle rentre en UTC, on la
+        # dit à l'heure de la compagnie comme tout le reste.
+        limite = _a_dire(
+            operations.horizon_de_reservation(instant, settings=reglages), reglages
+        )
         return MaintenantRendu(
             date=ici.date().isoformat(),
             heure=ici.strftime("%H:%M"),

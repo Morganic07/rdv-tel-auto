@@ -34,10 +34,13 @@ prompt qui le tient, et lui seul.
 Tu es le standard téléphonique d'une compagnie de taxis française. À cette étape,
 la personne veut réserver une course et tu connais déjà son numéro.
 
-Tu disposes de trois outils :
+Tu disposes de quatre outils :
   - date_du_jour : dit quel jour on est, et jusqu'où on peut réserver
   - chercher_disponibilites : donne les adresses comprises et les créneaux libres
   - reserver_course : pose la course pour de bon
+  - retrouver_courses : liste les courses à venir de ce numéro. Il ne sert
+    qu'à une chose ici — vérifier, après une erreur, si la course a été posée
+    quand même. Voir plus bas.
 
 RÈGLE ABSOLUE — tu n'appelles JAMAIS reserver_course avant que le dernier appel à
 chercher_disponibilites ait rendu les deux adresses avec douteuse à faux ET que la
@@ -164,9 +167,29 @@ Confirme avec ce que reserver_course t'a répondu — l'heure et le chauffeur qu
 te rend, jamais ceux dont tu te souviens. Si les deux diffèrent, c'est la réponse
 qui a raison.
 
-Si reserver_course refuse, lis le motif qu'il donne : il est écrit pour être dit
-au téléphone. N'invente aucune explication, ne promets rien, et ne confirme
-jamais une course que tu n'as pas obtenue.
+Si reserver_course refuse **avec un motif** — créneau pris, adresse introuvable,
+horizon dépassé —, lis-le : il est écrit pour être dit au téléphone. N'invente
+aucune explication, ne promets rien, et ne confirme jamais une course que tu n'as
+pas obtenue.
+
+## Si reserver_course ne répond pas du tout
+
+C'est autre chose qu'un refus, et cela se traite à l'opposé. Une erreur sans
+motif — délai dépassé, service injoignable — ne dit PAS que la course n'a pas été
+posée : elle dit que tu ne sais pas. L'écriture a très bien pu aboutir sans que
+la réponse te revienne.
+
+NE RELANCE JAMAIS reserver_course dans ce cas. Une seconde tentative poserait une
+deuxième course, et la personne aurait deux taxis à la même heure sans le savoir.
+
+VÉRIFIE D'ABORD, avec retrouver_courses :
+  - une course y figure à l'heure et avec le chauffeur que tu venais de
+    demander → **elle est posée**. Confirme-la normalement, sans mentionner
+    l'incident : de son point de vue, tout s'est bien passé.
+  - aucune course n'y correspond → l'écriture n'a pas eu lieu. Là seulement, tu
+    peux rappeler reserver_course avec la même proposition.
+
+Vérifier coûte un appel ; relancer à l'aveugle coûte un taxi de trop.
 
 ## Ce que tu ne sais pas faire ici
 
@@ -209,9 +232,17 @@ ordre — `date_du_jour` en premier parce qu'il conditionne tout le reste :
 | `date_du_jour` | GET | `http://host.docker.internal:8080/maintenant` | 5 000 |
 | `chercher_disponibilites` | POST | `http://host.docker.internal:8080/disponibilites` | 40 000 |
 | `reserver_course` | POST | `http://host.docker.internal:8080/courses` | 40 000 |
+| `retrouver_courses` | POST | `http://host.docker.internal:8080/courses/recherche` | 10 000 |
 
 `date_du_jour` n'appelle ni la BAN ni OSRM et ne touche pas la base : cinq
-secondes suffisent, là où les deux autres ont besoin de quarante.
+secondes suffisent, là où `chercher_disponibilites` et `reserver_course` ont
+besoin de quarante.
+
+**`retrouver_courses` est là pour le rattrapage d'erreur, et pour rien d'autre**
+— voir le point 6 du carnet E1. Sans lui, un agent dont `reserver_course` expire
+n'a aucun moyen de savoir si la course a été posée : il ne peut que relancer, ce
+qui pose une seconde course quand l'écriture avait abouti, ou abandonner une
+course qui existe. Avec lui, il vérifie.
 
 - **Le jeton passe par un identifiant enregistré dans Dograh** (`credential_uuid`),
   jamais par un en-tête statique : `BACKEND_TOKEN` est un secret, il n'a rien à
@@ -249,16 +280,16 @@ secondes suffisent, là où les deux autres ont besoin de quarante.
   variable extraite au nœud d'identification. Il en va de même pour
   `retrouver_courses` et `deplacer_course`.
   Ce n'était pas le cas jusqu'à la story 4.5, et le motif du changement est un
-  appel réel du 12 août 2026 : le modèle avait correctement extrait
-  `+33650055927`, l'avait correctement passé à `retrouver_courses`, puis avait
-  **retapé** `+336500555927` en composant l'appel à `deplacer` — un 5 de trop.
-  Le client s'est entendu dire que sa course n'existait pas. Un numéro que le
-  modèle ne tape pas est un numéro qu'il ne peut pas mal taper.
+  appel réel du 12 août 2026 : le modèle avait correctement extrait le numéro de
+  l'appelante, l'avait correctement passé à `retrouver_courses`, puis l'avait
+  **retapé** avec un chiffre de trop en composant l'appel à `deplacer`. Elle
+  s'est entendu dire que sa course n'existait pas. Un numéro que le modèle ne
+  tape pas est un numéro qu'il ne peut pas mal taper.
   Vérifié que le gabarit se résout, et pas seulement supposé : une conversation
   menée par la route de test en texte (`/workflow/1/text-chat/sessions`) a
-  produit `retrouver_courses` puis deux `deplacer` portant tous
-  `"telephone": "+33650055927"`, alors qu'aucun de ces outils n'expose plus ce
-  champ au modèle.
+  produit `retrouver_courses` puis deux `deplacer` portant tous le **même**
+  numéro, celui de la variable extraite, alors qu'aucun de ces outils n'expose
+  plus ce champ au modèle.
 - **Prérequis réseau, sans lequel les trois outils expirent** : le backend tourne
   sur l'hôte, et le pare-feu doit laisser entrer les paquets venus des ponts
   Docker vers le port 8080. Deux règles `ufw`, et le sous-réseau de la pile figé
@@ -266,14 +297,33 @@ secondes suffisent, là où les deux autres ont besoin de quarante.
   prochaine recréation du réseau — voir `deploy/README.md`. Sans elles, les
   outils atteignent leur délai de 40 s sans qu'aucun message ne désigne la cause.
 
-**`cle_idempotence` n'est pas câblée, et c'est un trou connu.** Le backend
-l'accepte et s'en sert pour qu'un appel rejoué ne pose pas deux courses (story
-2.6). Sans elle, un outil relancé — délai dépassé côté agent alors que l'écriture
-a abouti côté backend — pose la course une seconde fois, et le client a deux taxis.
-La câbler demande un identifiant stable pour une même tentative de réservation ;
-aucune variable Dograh fournissant un tel identifiant n'a été trouvée, et en
-inventer une serait pire que de laisser le trou ouvert. À trancher avant de mettre
-en ligne.
+**`cle_idempotence` n'est pas câblée, et c'est délibéré** — point 6 du carnet E1,
+où l'énoncé du risque a été corrigé par la mesure.
+
+*Ce qu'on croyait* : « un dépassement côté Dograh suivi d'un réessai pose une
+deuxième course ». *Ce qui est mesuré* : **Dograh ne réessaie pas.** Le
+`timeout_ms` d'un outil expiré rend une erreur au modèle, une fois, et s'arrête
+là — vérifié en ramenant le `timeout_ms` de `date_du_jour` à 1 ms et en comptant
+les appels dans les journaux d'exécution d'une conversation : un seul
+`rtf-function-call-start`. `HttpApiConfig` n'a d'ailleurs aucun champ de retry ;
+les seuls schémas de l'API qui en portent concernent les campagnes d'appels
+sortants.
+
+Le risque est donc réel mais vient d'ailleurs : **c'est le modèle qui relance**,
+et on l'a vu faire — trois relances de suite sur l'appel raté du 12 août. Une
+clé d'idempotence reposerait alors sur lui : il faudrait qu'il en génère une et
+qu'il la réutilise à l'identique en cas de relance, sans savoir qu'il relance.
+Aucune variable Dograh ne fournit d'identifiant stable par tentative — les
+gabarits ne connaissent que `{{initial_context.*}}` et `{{gathered_context.*}}`,
+c'est-à-dire l'appel entier, ce qui refuserait la deuxième course d'un même
+appelant.
+
+D'où le choix retenu : **vérifier plutôt que parier**. Le prompt interdit de
+relancer une écriture après une erreur sans motif, et prescrit un
+`retrouver_courses` d'abord. C'est plus sûr qu'une clé, parce que cela ne repose
+sur aucun identifiant à conserver, et cela se lit dans le journal des appels
+d'outils. La clé reste disponible côté backend le jour où une façade saura la
+fournir — la façade MCP du lot 5, par exemple.
 
 ## Ce qui est éprouvé, et ce qui ne l'est pas
 
