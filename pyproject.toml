@@ -19,6 +19,11 @@ dependencies = [
     # inutilisable ici.
     "fastapi>=0.116.2",
     "httpx>=0.27",
+    # SDK MCP officiel, décision D4 du PLAN. Plancher en 2.0 : la 1.x exposait
+    # `FastMCP`, la 2.0 `MCPServer`, et `mcp_server.py` est écrit contre la
+    # seconde — une résolution en 1.x échouerait à l'import, sans que le message
+    # désigne la version comme la cause.
+    "mcp>=2.0",
     "pydantic>=2.9",
     "pydantic-settings>=2.5",
     "sqlalchemy[asyncio]>=2.0",
