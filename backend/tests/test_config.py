@@ -87,6 +87,31 @@ def test_score_hors_bornes_refuse_le_demarrage(monkeypatch: pytest.MonkeyPatch) 
     assert "1.5" not in str(echec.value)
 
 
+def test_deux_facades_sur_le_meme_port_refusent_le_demarrage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Les deux façades sont deux processus : le même port les rend exclusives.
+
+    Sans cette garde, l'égalité ne se voit qu'au lancement de la seconde, sur un
+    « address already in use » qui accuse le réseau et non la configuration.
+    """
+    monkeypatch.setenv("BACKEND_TOKEN", JETON)
+    monkeypatch.setenv("MCP_PORT", "8080")
+    with pytest.raises(ConfigurationError) as echec:
+        charger()
+    assert "MCP_PORT" in str(echec.value)
+    assert "BACKEND_PORT" in str(echec.value)
+
+
+def test_les_ports_par_defaut_ne_se_marchent_pas_dessus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Le montage par défaut doit passer, sans quoi la garde ci-dessus bloque tout."""
+    monkeypatch.setenv("BACKEND_TOKEN", JETON)
+    settings = charger()
+    assert settings.mcp_port != settings.backend_port
+
+
 def test_le_jeton_ne_fuit_pas_dans_les_traces(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BACKEND_TOKEN", JETON)
     settings = charger()

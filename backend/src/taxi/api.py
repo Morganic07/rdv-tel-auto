@@ -318,6 +318,36 @@ class MaintenantRendu(BaseModel):
     horizon_maximum: str
     horizon_maximum_heure: str
 
+    @classmethod
+    def depuis(cls, reglages: Settings) -> "MaintenantRendu":
+        """Lit l'horloge une fois et en tire les cinq champs.
+
+        Sur ce modèle et non dans la route, parce que la façade MCP rend la même
+        horloge : assemblée deux fois, elle divergerait — c'est déjà arrivé sur
+        `horizon_maximum`, recalculé par la façade jusqu'à ce que le domaine
+        reprenne la règle.
+
+        **Un seul appel à l'horloge pour les deux instants.** Deux lectures
+        pourraient tomber de part et d'autre d'une seconde, et la réponse dirait
+        alors une heure et une borne qui ne se correspondent pas.
+        """
+        instant = maintenant()
+        ici = _a_dire(instant, reglages)
+        # La borne vient du domaine, elle ne se recalcule pas ici : c'est une
+        # règle commerciale, et la façade qui la refaisait l'avait fait diverger
+        # — voir `operations.horizon_de_reservation`. Elle rentre en UTC, on la
+        # dit à l'heure de la compagnie comme tout le reste.
+        limite = _a_dire(
+            operations.horizon_de_reservation(instant, settings=reglages), reglages
+        )
+        return cls(
+            date=ici.date().isoformat(),
+            heure=ici.strftime("%H:%M"),
+            jour_semaine=JOURS_SEMAINE[ici.weekday()],
+            horizon_maximum=limite.date().isoformat(),
+            horizon_maximum_heure=limite.strftime("%H:%M"),
+        )
+
 
 class DemandeDisponibilite(BaseModel):
     depart: Libelle
@@ -1070,25 +1100,7 @@ def creer_app(
         l'horloge n'aide à rejouer rien du tout. L'y écrire noierait les
         invocations qui comptent.
         """
-        # Un seul appel à l'horloge pour les deux champs : deux lectures
-        # pourraient tomber de part et d'autre d'une seconde, et la réponse
-        # dirait alors une heure et une borne qui ne se correspondent pas.
-        instant = maintenant()
-        ici = _a_dire(instant, reglages)
-        # La borne vient du domaine, elle ne se recalcule pas ici : c'est une
-        # règle commerciale, et la façade qui la refaisait l'avait fait diverger
-        # — voir `operations.horizon_de_reservation`. Elle rentre en UTC, on la
-        # dit à l'heure de la compagnie comme tout le reste.
-        limite = _a_dire(
-            operations.horizon_de_reservation(instant, settings=reglages), reglages
-        )
-        return MaintenantRendu(
-            date=ici.date().isoformat(),
-            heure=ici.strftime("%H:%M"),
-            jour_semaine=JOURS_SEMAINE[ici.weekday()],
-            horizon_maximum=limite.date().isoformat(),
-            horizon_maximum_heure=limite.strftime("%H:%M"),
-        )
+        return MaintenantRendu.depuis(reglages)
 
     @app.post(
         "/disponibilites",

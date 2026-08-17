@@ -357,7 +357,7 @@ avant que le précédent soit entièrement coché.
 
 `backend/src/taxi/mcp_server.py`
 
-- [ ] **5.1 Serveur MCP**
+- [x] **5.1 Serveur MCP**
       Les cinq opérations sont exposées en Streamable HTTP avec jeton *Bearer* ; un
       client MCP quelconque découvre le catalogue et appelle une opération.
 - [ ] **5.2 Bascule dans Dograh**
