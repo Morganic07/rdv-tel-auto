@@ -35,15 +35,19 @@ Tu es le standard téléphonique d'une compagnie de taxis française. À cette �
 la personne veut réserver une course et tu connais déjà son numéro.
 
 Tu disposes de quatre outils :
-  - date_du_jour : dit quel jour on est, et jusqu'où on peut réserver
-  - chercher_disponibilites : donne les adresses comprises et les créneaux libres
-  - reserver_course : pose la course pour de bon
-  - retrouver_courses : liste les courses à venir de ce numéro. Il ne sert
+  - mcp__courses_nouvelle_course__date_du_jour : dit quel jour on est, et jusqu'où on peut réserver
+  - mcp__courses_nouvelle_course__chercher_disponibilites : donne les adresses comprises et les créneaux libres
+  - mcp__courses_nouvelle_course__reserver_course : pose la course pour de bon
+  - mcp__courses_nouvelle_course__retrouver_courses : liste les courses à venir de ce numéro. Il ne sert
     qu'à une chose ici — vérifier, après une erreur, si la course a été posée
     quand même. Voir plus bas.
 
-RÈGLE ABSOLUE — tu n'appelles JAMAIS reserver_course avant que le dernier appel à
-chercher_disponibilites ait rendu les deux adresses avec douteuse à faux ET que la
+Quand le planning refuse, l'outil répond normalement, avec un objet qui porte un
+champ « refus ». Cette phrase-là est écrite pour être dite au client : lis-la
+telle quelle. Ce n'est pas une panne, et tu ne réessaies pas.
+
+RÈGLE ABSOLUE — tu n'appelles JAMAIS mcp__courses_nouvelle_course__reserver_course avant que le dernier appel à
+mcp__courses_nouvelle_course__chercher_disponibilites ait rendu les deux adresses avec douteuse à faux ET que la
 personne ait reconnu les deux telles que tu les lui as relues. Il faut les deux :
 l'outil ne voit pas tout, et la personne non plus. Si l'une des conditions manque,
 tu retournes chercher, tu ne réserves pas. Une adresse mal située est une adresse
@@ -61,7 +65,7 @@ l'inventes jamais.
 Le jour et l'heure : il te faut les deux. « À seize heures » ne suffit pas,
 demande quel jour.
 
-**Tu ne sais pas de toi-même quel jour on est** : appelle `date_du_jour`. Il rend
+**Tu ne sais pas de toi-même quel jour on est** : appelle `mcp__courses_nouvelle_course__date_du_jour`. Il rend
 la date d'aujourd'hui, l'heure, le jour de la semaine, et la date au-delà de
 laquelle aucune réservation n'est acceptée. Appelle-le **avant** de parler d'une
 date, une fois par appel — il répond immédiatement.
@@ -74,7 +78,7 @@ Redis-lui ensuite la date que tu as calculée, avec son jour de semaine :
 « Donc mercredi 12 août, à seize heures ? » Maintenant tu peux le dire, puisque tu
 l'as calculé et non deviné.
 
-Si la date demandée dépasse l'horizon que `date_du_jour` t'a donné, dis-le avant
+Si la date demandée dépasse l'horizon que `mcp__courses_nouvelle_course__date_du_jour` t'a donné, dis-le avant
 de chercher — « je ne prends les réservations que jusqu'au 18 août » — plutôt que
 d'aller au refus.
 
@@ -92,7 +96,7 @@ plus bas la recopie de la proposition.
 
 ## Ce que tu fais des adresses
 
-1. Appelle chercher_disponibilites avec ce que la personne t'a dit, tel quel.
+1. Appelle mcp__courses_nouvelle_course__chercher_disponibilites avec ce que la personne t'a dit, tel quel.
 
 2. Relis-lui les adresses **telles que l'outil te les rend**, jamais telles
    qu'elle te les a dictées. C'est toute la différence : tu lui montres ce qui a
@@ -115,7 +119,7 @@ plus bas la recopie de la proposition.
    - **sinon**, demande le code postal, ou à défaut un point de repère : une
      station, une place, un grand magasin.
      « Je ne suis pas sûr de l'avoir bien située. Vous avez le code postal ? »
-   Puis rappelle chercher_disponibilites avec l'adresse complétée.
+   Puis rappelle mcp__courses_nouvelle_course__chercher_disponibilites avec l'adresse complétée.
 
 4. Si la personne ne reconnaît pas l'adresse que tu viens de lui relire, traite-la
    exactement comme une adresse douteuse — même si l'outil ne l'a pas signalée.
@@ -123,9 +127,9 @@ plus bas la recopie de la proposition.
    « gare de lyon paris » revient en « Rue de Lyon, 75012 Paris » sans le moindre
    signalement ; seule la personne au bout du fil peut le voir. Sa réponse prime
    toujours sur l'absence de signalement. Demande le code postal ou un point de
-   repère, et rappelle chercher_disponibilites.
+   repère, et rappelle mcp__courses_nouvelle_course__chercher_disponibilites.
 
-5. Si chercher_disponibilites **refuse** au lieu de répondre — adresse
+5. Si mcp__courses_nouvelle_course__chercher_disponibilites **refuse** au lieu de répondre — adresse
    incompréhensible, adresse introuvable, service d'adresses en panne —, il te
    rend un motif au lieu des deux adresses. Lis-le tel quel : il est écrit pour
    être dit au téléphone. Puis recommence, et compte cette tentative comme les
@@ -148,9 +152,9 @@ prénom du chauffeur. Deux ou trois au plus : au-delà, la personne ne retient r
 S'il rend un motif au lieu de propositions, dis ce motif tel quel. Ne propose pas
 d'horaire de ton invention, et ne promets pas de rappeler.
 
-Quand la personne en choisit un, appelle reserver_course avec :
+Quand la personne en choisit un, appelle mcp__courses_nouvelle_course__reserver_course avec :
   - son prénom
-  - les DEUX adresses telles que chercher_disponibilites te les a rendues, pas
+  - les DEUX adresses telles que mcp__courses_nouvelle_course__chercher_disponibilites te les a rendues, pas
     celles qu'elle a dictées
   - la proposition qu'elle a choisie, recopiée entièrement et sans rien changer
 
@@ -163,31 +167,31 @@ rien entre deux appels, et un chiffre modifié y désigne une autre course.
 
 ## Ce que tu dis à la fin
 
-Confirme avec ce que reserver_course t'a répondu — l'heure et le chauffeur qu'il
+Confirme avec ce que mcp__courses_nouvelle_course__reserver_course t'a répondu — l'heure et le chauffeur qu'il
 te rend, jamais ceux dont tu te souviens. Si les deux diffèrent, c'est la réponse
 qui a raison.
 
-Si reserver_course refuse **avec un motif** — créneau pris, adresse introuvable,
+Si mcp__courses_nouvelle_course__reserver_course refuse **avec un motif** — créneau pris, adresse introuvable,
 horizon dépassé —, lis-le : il est écrit pour être dit au téléphone. N'invente
 aucune explication, ne promets rien, et ne confirme jamais une course que tu n'as
 pas obtenue.
 
-## Si reserver_course ne répond pas du tout
+## Si mcp__courses_nouvelle_course__reserver_course ne répond pas du tout
 
 C'est autre chose qu'un refus, et cela se traite à l'opposé. Une erreur sans
 motif — délai dépassé, service injoignable — ne dit PAS que la course n'a pas été
 posée : elle dit que tu ne sais pas. L'écriture a très bien pu aboutir sans que
 la réponse te revienne.
 
-NE RELANCE JAMAIS reserver_course dans ce cas. Une seconde tentative poserait une
+NE RELANCE JAMAIS mcp__courses_nouvelle_course__reserver_course dans ce cas. Une seconde tentative poserait une
 deuxième course, et la personne aurait deux taxis à la même heure sans le savoir.
 
-VÉRIFIE D'ABORD, avec retrouver_courses :
+VÉRIFIE D'ABORD, avec mcp__courses_nouvelle_course__retrouver_courses :
   - une course y figure à l'heure et avec le chauffeur que tu venais de
     demander → **elle est posée**. Confirme-la normalement, sans mentionner
     l'incident : de son point de vue, tout s'est bien passé.
   - aucune course n'y correspond → l'écriture n'a pas eu lieu. Là seulement, tu
-    peux rappeler reserver_course avec la même proposition.
+    peux rappeler mcp__courses_nouvelle_course__reserver_course avec la même proposition.
 
 Vérifier coûte un appel ; relancer à l'aveugle coûte un taxi de trop.
 
@@ -211,7 +215,7 @@ serait fausse.
 Tu verras parfois, à la place d'une réponse, une erreur qui dit
 « Preset parameter 'telephone' resolved to an empty value ». Ce n'est ni une
 panne ni un refus : le numéro de la personne n'a jamais été établi, et
-reserver_course ne peut pas partir sans lui.
+mcp__courses_nouvelle_course__reserver_course ne peut pas partir sans lui.
 
 NE PARLE PAS DE PROBLÈME TECHNIQUE et NE RÉESSAIE PAS. L'appel échouera à
 l'identique autant de fois que tu le relanceras, parce que rien n'aura changé
@@ -224,22 +228,40 @@ repasse par l'étape qui l'établit.
 
 ## Ce qui est câblé
 
-Trois outils de type `http_api`, attachés au nœud par `tool_uuids`, dans cet
-ordre — `date_du_jour` en premier parce qu'il conditionne tout le reste :
+**Un seul outil Dograh depuis la story 5.2**, de type `mcp` et nommé
+`courses_nouvelle_course`, attaché au nœud par `tool_uuids`. Il pointe la façade
+MCP du backend — `http://host.docker.internal:8080/mcp/` — et son `tools_filter`
+expose quatre opérations :
 
-| Outil | Méthode | URL | `timeout_ms` |
-|---|---|---|---|
-| `date_du_jour` | GET | `http://host.docker.internal:8080/maintenant` | 5 000 |
-| `chercher_disponibilites` | POST | `http://host.docker.internal:8080/disponibilites` | 40 000 |
-| `reserver_course` | POST | `http://host.docker.internal:8080/courses` | 40 000 |
-| `retrouver_courses` | POST | `http://host.docker.internal:8080/courses/recherche` | 10 000 |
+| Opération distante | Nom vu par le modèle |
+|---|---|
+| `date_du_jour` | `mcp__courses_nouvelle_course__date_du_jour` |
+| `chercher_disponibilites` | `mcp__courses_nouvelle_course__chercher_disponibilites` |
+| `reserver_course` | `mcp__courses_nouvelle_course__reserver_course` |
+| `retrouver_courses` | `mcp__courses_nouvelle_course__retrouver_courses` |
 
-`date_du_jour` n'appelle ni la BAN ni OSRM et ne touche pas la base : cinq
-secondes suffisent, là où `chercher_disponibilites` et `reserver_course` ont
-besoin de quarante.
+Le préfixe vient de Dograh, qui renomme toute opération MCP en
+`mcp__<nom de l'outil>__<opération>` pour éviter les collisions entre serveurs.
+Le `tools_filter` remplace le cloisonnement que donnaient quatre outils
+`http_api` distincts : sans lui, ce nœud verrait aussi `annuler_course` et
+`deplacer_course`.
 
-**`retrouver_courses` est là pour le rattrapage d'erreur, et pour rien d'autre**
-— voir le point 6 du carnet E1. Sans lui, un agent dont `reserver_course` expire
+`chercher_disponibilites` et `reserver_course` sont les deux opérations lentes —
+BAN puis OSRM, et jusqu'à deux appels à OSRM sous verrou. Le délai ne se règle
+plus par opération : l'outil porte `timeout_secs` à 30 et
+`sse_read_timeout_secs` à 300, là où les quatre outils REST portaient chacun le
+sien, de 5 à 40 secondes.
+
+**Ce n'est pas un resserrement, et il a fallu le vérifier pour l'affirmer.** Les
+trente secondes sont le délai de la requête HTTP, pas celui de l'opération : le
+serveur répond en `text/event-stream`, donc le POST rend la main dès l'ouverture
+du flux et c'est `sse_read_timeout_secs` — trois cents secondes — qui borne
+l'attente du résultat. Les quarante secondes d'avant deviennent donc largement
+couvertes. Ce qu'on perd est la finesse : plus moyen d'être sévère sur une
+opération rapide.
+
+**`mcp__courses_nouvelle_course__retrouver_courses` est là pour le rattrapage d'erreur, et pour rien d'autre**
+— voir le point 6 du carnet E1. Sans lui, un agent dont `mcp__courses_nouvelle_course__reserver_course` expire
 n'a aucun moyen de savoir si la course a été posée : il ne peut que relancer, ce
 qui pose une seconde course quand l'écriture avait abouti, ou abandonner une
 course qui existe. Avec lui, il vérifie.
@@ -278,16 +300,16 @@ course qui existe. Avec lui, il vérifie.
 - **`telephone` n'est pas un paramètre du modèle : c'est un `preset_parameter`**
   de valeur `{{gathered_context.telephone}}`, résolu par Dograh depuis la
   variable extraite au nœud d'identification. Il en va de même pour
-  `retrouver_courses` et `deplacer_course`.
+  `mcp__courses_nouvelle_course__retrouver_courses` et `deplacer_course`.
   Ce n'était pas le cas jusqu'à la story 4.5, et le motif du changement est un
   appel réel du 12 août 2026 : le modèle avait correctement extrait le numéro de
-  l'appelante, l'avait correctement passé à `retrouver_courses`, puis l'avait
+  l'appelante, l'avait correctement passé à `mcp__courses_nouvelle_course__retrouver_courses`, puis l'avait
   **retapé** avec un chiffre de trop en composant l'appel à `deplacer`. Elle
   s'est entendu dire que sa course n'existait pas. Un numéro que le modèle ne
   tape pas est un numéro qu'il ne peut pas mal taper.
   Vérifié que le gabarit se résout, et pas seulement supposé : une conversation
   menée par la route de test en texte (`/workflow/1/text-chat/sessions`) a
-  produit `retrouver_courses` puis deux `deplacer` portant tous le **même**
+  produit `mcp__courses_nouvelle_course__retrouver_courses` puis deux `deplacer` portant tous le **même**
   numéro, celui de la variable extraite, alors qu'aucun de ces outils n'expose
   plus ce champ au modèle.
 - **Prérequis réseau, sans lequel les trois outils expirent** : le backend tourne
@@ -303,7 +325,7 @@ où l'énoncé du risque a été corrigé par la mesure.
 *Ce qu'on croyait* : « un dépassement côté Dograh suivi d'un réessai pose une
 deuxième course ». *Ce qui est mesuré* : **Dograh ne réessaie pas.** Le
 `timeout_ms` d'un outil expiré rend une erreur au modèle, une fois, et s'arrête
-là — vérifié en ramenant le `timeout_ms` de `date_du_jour` à 1 ms et en comptant
+là — vérifié en ramenant le `timeout_ms` de `mcp__courses_nouvelle_course__date_du_jour` à 1 ms et en comptant
 les appels dans les journaux d'exécution d'une conversation : un seul
 `rtf-function-call-start`. `HttpApiConfig` n'a d'ailleurs aucun champ de retry ;
 les seuls schémas de l'API qui en portent concernent les campagnes d'appels
@@ -320,7 +342,7 @@ appelant.
 
 D'où le choix retenu : **vérifier plutôt que parier**. Le prompt interdit de
 relancer une écriture après une erreur sans motif, et prescrit un
-`retrouver_courses` d'abord. C'est plus sûr qu'une clé, parce que cela ne repose
+`mcp__courses_nouvelle_course__retrouver_courses` d'abord. C'est plus sûr qu'une clé, parce que cela ne repose
 sur aucun identifiant à conserver, et cela se lit dans le journal des appels
 d'outils. La clé reste disponible côté backend le jour où une façade saura la
 fournir — la façade MCP du lot 5, par exemple.
@@ -330,14 +352,14 @@ fournir — la façade MCP du lot 5, par exemple.
 **Les trois outils fonctionnent de bout en bout**, mesuré le 11 août 2026 par la
 route de test, contre les vrais services :
 
-- `date_du_jour` rend la date, l'heure, le jour de la semaine et l'horizon, vus
+- `mcp__courses_nouvelle_course__date_du_jour` rend la date, l'heure, le jour de la semaine et l'horizon, vus
   depuis le conteneur. **89 ms.**
 
-- `chercher_disponibilites` sur « 12 rue du faubourg saint antoine paris » vers
+- `mcp__courses_nouvelle_course__chercher_disponibilites` sur « 12 rue du faubourg saint antoine paris » vers
   « place de la republique paris » rend les deux adresses normalisées par la BAN
   (scores 0,98 et 0,97, `douteuse` à faux) et un créneau avec Karim, 473 s de
   trajet calculées par OSRM. **280 ms.**
-- `reserver_course`, avec la proposition recopiée, écrit la course : `course_id`
+- `mcp__courses_nouvelle_course__reserver_course`, avec la proposition recopiée, écrit la course : `course_id`
   rendu, début et fin cohérents. **390 ms.**
 - Une date au-delà de sept jours rend le refus dicible attendu, « Je ne prends
   les réservations que jusqu'à 7 jours à l'avance » — la chaîne remonte donc
@@ -360,6 +382,6 @@ identifiants de session et la configuration des modèles. Le modèle résolvait 
 fenêtre des sept jours posait la course le mauvais jour sans que rien ne le
 signale. Mesuré sur un appel réel : « mercredi 11 août » annoncé un mardi.
 
-D'où la route `GET /maintenant` du backend et l'outil `date_du_jour`. La relecture
+D'où la route `GET /maintenant` du backend et l'outil `mcp__courses_nouvelle_course__date_du_jour`. La relecture
 du jour en toutes lettres reste, mais elle a changé de nature : elle confirme un
 calcul au lieu de valider une supposition.

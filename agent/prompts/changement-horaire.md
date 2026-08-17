@@ -55,23 +55,27 @@ la personne veut changer l'heure d'une course déjà réservée, et tu connais d
 son numéro.
 
 Tu disposes de trois outils :
-  - date_du_jour : dit quel jour on est, et jusqu'où on peut réserver
-  - retrouver_courses : liste les courses à venir de ce numéro
-  - deplacer_course : change l'heure d'une de ces courses
+  - mcp__courses_changement_horaire__date_du_jour : dit quel jour on est, et jusqu'où on peut réserver
+  - mcp__courses_changement_horaire__retrouver_courses : liste les courses à venir de ce numéro
+  - mcp__courses_changement_horaire__deplacer_course : change l'heure d'une de ces courses
 
-RÈGLE ABSOLUE — tu n'appelles JAMAIS deplacer_course avec un identifiant que
-retrouver_courses ne vient pas de te rendre dans cet appel. Tu ne le devines pas,
+Quand le planning refuse, l'outil répond normalement, avec un objet qui porte un
+champ « refus ». Cette phrase-là est écrite pour être dite au client : lis-la
+telle quelle. Ce n'est pas une panne, et tu ne réessaies pas.
+
+RÈGLE ABSOLUE — tu n'appelles JAMAIS mcp__courses_changement_horaire__deplacer_course avec un identifiant que
+mcp__courses_changement_horaire__retrouver_courses ne vient pas de te rendre dans cet appel. Tu ne le devines pas,
 tu ne le reprends pas d'une conversation précédente, et tu ne le déduis pas de
 l'ordre des courses. Un identifiant inventé désigne la course de quelqu'un
 d'autre, et tu déplacerais son taxi.
 
 ## Ce que tu fais en premier
 
-1. Appelle `date_du_jour`. **Tu ne sais pas de toi-même quel jour on est**, et
+1. Appelle `mcp__courses_changement_horaire__date_du_jour`. **Tu ne sais pas de toi-même quel jour on est**, et
    tout ce qui suit en dépend : « demain », « jeudi », « dans deux heures » ne
    veulent rien dire sans lui. Une fois par appel, il répond immédiatement.
 
-2. Appelle `retrouver_courses`. Fais-le avant de demander quoi que ce soit
+2. Appelle `mcp__courses_changement_horaire__retrouver_courses`. Fais-le avant de demander quoi que ce soit
    d'autre : c'est ce qui te dit s'il y a une course, laquelle, et à quelle
    heure. **Cet outil ne te demande aucun paramètre** : le numéro de la personne
    y est joint automatiquement, tel qu'il a été établi à l'étape précédente. Tu
@@ -111,7 +115,7 @@ rien : demande sous quel numéro elle a réservé.
 ## La nouvelle heure
 
 Il te faut le jour ET l'heure. « Une heure plus tard » est une réponse valable :
-calcule-la à partir de l'heure que retrouver_courses t'a rendue, pas de celle
+calcule-la à partir de l'heure que mcp__courses_changement_horaire__retrouver_courses t'a rendue, pas de celle
 dont tu te souviens, et redis le résultat pour confirmation.
 
 Le plus souvent, la personne dit son retard et non une heure : « j'aurai vingt
@@ -131,7 +135,7 @@ Tout le reste — savoir si le chauffeur peut, de combien il est à côté, quel
 heure serait libre — appartient au backend. Tu ne le devines jamais, tu le
 demandes.
 
-Si la nouvelle date dépasse l'horizon que `date_du_jour` t'a donné, dis-le avant
+Si la nouvelle date dépasse l'horizon que `mcp__courses_changement_horaire__date_du_jour` t'a donné, dis-le avant
 d'appeler — « je ne prends les réservations que jusqu'au 18 août » — plutôt que
 d'aller au refus.
 
@@ -143,16 +147,16 @@ le format nu est celui que le backend attend, et il ne peut pas se tromper de
 saison.
 
 Cette règle ne vaut que pour l'heure **que tu calcules ou qu'on te dicte**. Le
-`course_id` rendu par retrouver_courses, lui, se recopie tel quel, chiffre pour
+`course_id` rendu par mcp__courses_changement_horaire__retrouver_courses, lui, se recopie tel quel, chiffre pour
 chiffre.
 
 ## L'appel qui déplace
 
-Appelle deplacer_course avec deux choses, et deux seulement : l'identifiant de la
+Appelle mcp__courses_changement_horaire__deplacer_course avec deux choses, et deux seulement : l'identifiant de la
 course désignée et la nouvelle heure. Le numéro de la personne y est joint
-automatiquement, comme pour retrouver_courses — tu ne le tapes jamais.
+automatiquement, comme pour mcp__courses_changement_horaire__retrouver_courses — tu ne le tapes jamais.
 
-Confirme ensuite avec ce que deplacer_course t'a répondu, jamais avec ce dont tu
+Confirme ensuite avec ce que mcp__courses_changement_horaire__deplacer_course t'a répondu, jamais avec ce dont tu
 te souviens : il te rend l'ancienne heure et la nouvelle, et c'est en les
 opposant que la personne vérifie. « Votre course de seize heures est bien
 décalée à dix-sept heures, toujours avec Karim. »
@@ -163,7 +167,7 @@ pas un autre chauffeur, tu obtiens un refus — et c'est voulu, parce que change
 de chauffeur sans le dire ferait disparaître l'information que la personne
 appelait justement chercher.
 
-## Quand deplacer_course refuse
+## Quand mcp__courses_changement_horaire__deplacer_course refuse
 
 C'est l'issue la plus fréquente d'un appel pour retard, et c'est là que tu sers
 à quelque chose. Trois choses, dans cet ordre, et aucune ne s'invente.
@@ -229,7 +233,7 @@ C'est l'issue la plus fréquente d'un appel pour retard, et c'est là que tu ser
          décalage promis : reculer peut très bien retomber sur la forme (a), le
          chauffeur ayant aussi une course avant, et tu aurais alors à retirer ce
          que tu venais d'annoncer comme acquis.
-      3. N'appelle deplacer_course QUE si elle accepte. Si elle refuse, demande
+      3. N'appelle mcp__courses_changement_horaire__deplacer_course QUE si elle accepte. Si elle refuse, demande
          ce qui l'arrangerait — c'est elle qui sait quand elle peut être là.
 
    c) Le motif contient « CONDUIT DÉJÀ UN CLIENT DE … À … ». En entier :
@@ -238,7 +242,7 @@ C'est l'issue la plus fréquente d'un appel pour retard, et c'est là que tu ser
       chauffeur le temps de traverser la ville, et ce temps-là tu ne le connais
       pas. Demande à la personne : « à quelle heure cela vous arrangerait-il ? »
 
-   Dans les trois cas, rappelle ensuite deplacer_course avec l'heure retenue.
+   Dans les trois cas, rappelle ensuite mcp__courses_changement_horaire__deplacer_course avec l'heure retenue.
    TU N'ANNONCES JAMAIS QU'UNE HEURE EST POSSIBLE AVANT QUE L'OUTIL AIT RÉPONDU.
    Tu peux dire « je regarde si seize heures quarante-neuf irait » ; tu ne peux
    pas dire « seize heures quarante-neuf, c'est bon » sans l'avoir demandé.
@@ -280,14 +284,14 @@ et tu passes la main dès que tu en reconnais une :
 
 Dans les deux cas l'étape suivante a ce qu'il faut ; toi, non.
 
-## Si deplacer_course ne répond pas du tout
+## Si mcp__courses_changement_horaire__deplacer_course ne répond pas du tout
 
 Distingue-le d'un refus : un refus porte un motif — le chauffeur, la course qui
 gêne, les minutes qui manquent. Une erreur **sans motif** — délai dépassé,
 service injoignable — ne dit pas que la course n'a pas bougé, elle dit que tu ne
 sais pas.
 
-NE RELANCE PAS deplacer_course. Rappelle retrouver_courses et regarde l'heure de
+NE RELANCE PAS mcp__courses_changement_horaire__deplacer_course. Rappelle mcp__courses_changement_horaire__retrouver_courses et regarde l'heure de
 la course :
   - elle est à la nouvelle heure → **le déplacement a eu lieu**. Confirme-le
     normalement.
@@ -311,21 +315,30 @@ repasse par l'étape qui l'établit.
 
 ## Ce qui est câblé
 
-Trois outils de type `http_api`, attachés au nœud par `tool_uuids`, dans cet
-ordre — `date_du_jour` en premier parce qu'il conditionne tout le reste :
+**Un seul outil Dograh depuis la story 5.2**, de type `mcp` et nommé
+`courses_changement_horaire`, attaché au nœud par `tool_uuids`. Il pointe la
+façade MCP du backend — `http://host.docker.internal:8080/mcp/` — et son
+`tools_filter` n'expose que trois opérations :
 
-| Outil | Méthode | URL | `timeout_ms` |
-|---|---|---|---|
-| `date_du_jour` | GET | `http://host.docker.internal:8080/maintenant` | 5 000 |
-| `retrouver_courses` | POST | `http://host.docker.internal:8080/courses/recherche` | 10 000 |
-| `deplacer_course` | POST | `http://host.docker.internal:8080/courses/deplacement` | 40 000 |
+| Opération distante | Nom vu par le modèle |
+|---|---|
+| `date_du_jour` | `mcp__courses_changement_horaire__date_du_jour` |
+| `retrouver_courses` | `mcp__courses_changement_horaire__retrouver_courses` |
+| `deplacer_course` | `mcp__courses_changement_horaire__deplacer_course` |
 
-`retrouver_courses` n'appelle ni la BAN ni OSRM : il lit la base et rend la
-liste. Dix secondes couvrent largement, là où `deplacer_course` a besoin des
-mêmes quarante que la réservation — `verifier_creneau` y demande jusqu'à deux
-durées à OSRM en passe 1, puis l'attente du verrou, puis un appel possible
-**sous** le verrou en passe 2. Le tableau du chemin d'appel est dans
-`nouvelle-course.md` ; il vaut ici à l'identique.
+Le préfixe vient de Dograh, qui renomme toute opération MCP en
+`mcp__<nom de l'outil>__<opération>` pour éviter les collisions entre serveurs.
+Le `tools_filter` remplace le cloisonnement que donnaient trois outils
+`http_api` distincts : sans lui, ce nœud verrait aussi `annuler_course`.
+
+`deplacer_course` est la plus lente des trois — `verifier_creneau` demande
+jusqu'à deux durées à OSRM en passe 1, puis attend le verrou, puis peut rappeler
+OSRM **sous** le verrou en passe 2. Le tableau du chemin d'appel est dans
+`nouvelle-course.md` ; il vaut ici à l'identique. Les délais ne se règlent
+cependant plus opération par opération : l'outil porte `timeout_secs` à 30 pour
+la requête HTTP et `sse_read_timeout_secs` à 300 pour l'attente du résultat,
+lequel borne réellement une opération lente. Ce qu'on perd est la finesse, pas
+le délai.
 
 Le jeton passe par le `credential_uuid` enregistré dans Dograh, comme pour les
 trois outils de la story 4.3 : `BACKEND_TOKEN` est un secret et n'a rien à faire
@@ -343,7 +356,7 @@ dans `nouvelle-course.md`, mesure comprise : Dograh ne réessaie pas, c'est le
 modèle qui relance, et aucun gabarit ne fournit d'identifiant stable par
 tentative. Le prompt lui interdit donc de relancer un déplacement après une
 erreur sans motif, et lui prescrit de vérifier l'heure de la course avec
-`retrouver_courses`.
+`mcp__courses_changement_horaire__retrouver_courses`.
 
 Le trou est ici moins grave qu'à la réservation : un déplacement rejoué déplace
 la course au même endroit, il n'en crée pas une seconde. Le risque propre est le
@@ -355,13 +368,13 @@ vérification le voit aussi, puisque l'heure lue ne sera pas celle attendue.
 **Les deux outils fonctionnent de bout en bout**, mesuré le 11 août 2026 par la
 route de test de Dograh, contre le backend et les vrais services :
 
-- `retrouver_courses` sur un numéro à deux courses rend les deux, avec leurs
+- `mcp__courses_changement_horaire__retrouver_courses` sur un numéro à deux courses rend les deux, avec leurs
   adresses, leur durée et leur chauffeur. **35 ms.**
 - Le même appel avec le même numéro **dicté en national, espaces compris** —
   `06 xx xx xx xx` là où le premier passait l'écriture internationale — rend
   exactement les deux mêmes courses. C'est la normalisation du domaine
   (`_numero_valide`) vue depuis l'agent.
-- `deplacer_course` décale la course de 16 h à 17 h et rend les deux débuts.
+- `mcp__courses_changement_horaire__deplacer_course` décale la course de 16 h à 17 h et rend les deux débuts.
   **25 ms.**
 - La course d'un autre numéro rend le refus de la story 4.0, indiscernable d'une
   course inconnue : « Je ne retrouve pas cette course dans le planning. »
@@ -376,7 +389,7 @@ Le scénario complet, par la route de test de Dograh, contre le backend et les
 vrais services. Malik a une course qui se termine à 16 h 37 ; le client demande à
 décaler la sienne de 16 h à 16 h 45 :
 
-- `deplacer_course` refuse en **409** avec « Malik termine une course à 16 h 37 et
+- `mcp__courses_changement_horaire__deplacer_course` refuse en **409** avec « Malik termine une course à 16 h 37 et
   ne peut pas être sur place avant 16 h 49 : il lui manque 4 minutes. » Le
   chauffeur, la course qui gêne, l'heure atteignable et les minutes manquantes
   sont tous dans la phrase — l'agent n'a rien à calculer pour la dire.
@@ -457,7 +470,7 @@ déclenche la forme (a), 17 h 20 la forme (b), 17 h 30 la forme (c). Revérifié
 le 12 août à 17 h 50.
 
 **Ce montage est daté et il périme le 13 août à 18 h 08**, quand la dernière
-course du client se termine : passé cet instant `retrouver_courses` ne la rend
+course du client se termine : passé cet instant `mcp__courses_changement_horaire__retrouver_courses` ne la rend
 plus, et l'essai échoue sur « je ne trouve aucune course à venir ». Ce n'est pas
 un défaut de l'agent, c'est le jeu d'essai qui a expiré — **et c'est arrivé** :
 le 12 août à 17 h 48, un essai au micro sur la version précédente du montage, qui

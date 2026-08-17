@@ -25,7 +25,6 @@ from recreer import (
     _table_des_outils,
     credential,
     remplacer_les_outils,
-    sonder,
     verifier_le_graphe_publie,
 )
 
@@ -232,51 +231,82 @@ def test_sans_ecrire_le_jeton_present_n_est_pas_touche() -> None:
     assert [methode for methode, _, _ in api.appels] == ["GET"]
 
 
-def sonde(reponse: dict[str, Any]) -> FauxDograh:
-    return FauxDograh({("POST", "/api/v1/tools/uuid-sonde/test"): reponse})
+OUTIL_MCP: dict[str, Any] = {
+    "name": "courses_annulation",
+    "description": "Planning de la compagnie.",
+    "category": "mcp",
+    "icon": "x-circle",
+    "icon_color": "#3B82F6",
+    "definition": {
+        "type": "mcp",
+        "schema_version": 1,
+        "config": {
+            "transport": "streamable_http",
+            "url": "http://backend:8080/mcp/",
+            "credential_uuid": "cred-1",
+            "tools_filter": ["date_du_jour", "retrouver_courses", "annuler_course"],
+        },
+    },
+}
 
 
-PAR_NOM = {"date_du_jour": "uuid-sonde"}
+def mcp_relu(*decouverts: str) -> dict[str, Any]:
+    """L'outil MCP tel que le service le rend, catalogue compris."""
+    config = {
+        **OUTIL_MCP["definition"]["config"],
+        "discovered_tools": [{"name": nom} for nom in decouverts],
+    }
+    return {
+        **OUTIL_MCP,
+        "tool_uuid": "uuid-1",
+        "definition": {**OUTIL_MCP["definition"], "config": config},
+    }
 
 
-def test_un_jeton_refuse_arrete_avant_la_publication() -> None:
-    """401 : le seul verdict sans ambiguïté, donc le seul qui arrête.
+def test_un_catalogue_vide_arrete_tout() -> None:
+    """La sonde de la façade MCP, et la seule qui éprouve le jeton.
 
-    Publier là-dessus donne un agent qui échoue à chaque appel client.
+    Dograh ne peuple `discovered_tools` qu'après avoir joint le serveur et s'y
+    être authentifié. Un catalogue vide dit donc d'un coup URL fausse, port
+    filtré ou jeton refusé — et le taire donnerait un agent qui tient la
+    conversation sans aucun outil, ce que Dograh journalise sans interrompre.
     """
-    api = sonde({"status": "error", "status_code": 401, "error": "Unauthorized"})
+    api = FauxDograh({("GET", "/api/v1/tools/uuid-1"): mcp_relu()})
 
-    with pytest.raises(SystemExit, match="BACKEND_TOKEN"):
-        sonder(api, PAR_NOM, ecrire=True)
-
-
-def test_un_jeton_refuse_n_arrete_pas_une_passe_qui_n_ecrit_rien() -> None:
-    """Le plan n'a rien posé : c'est le passage suivant qui réalignera."""
-    api = sonde({"status": "error", "status_code": 401, "error": "Unauthorized"})
-
-    sonder(api, PAR_NOM, ecrire=False)
+    with pytest.raises(SystemExit, match="absent"):
+        _relire_outil(api, "uuid-1", OUTIL_MCP)
 
 
-def test_un_backend_injoignable_avertit_sans_arreter() -> None:
-    """Rien ne distingue une URL fausse d'un backend pas encore démarré.
+def test_un_catalogue_amput_arrete_aussi() -> None:
+    """Le filtre promet trois opérations : deux ne suffisent pas.
 
-    Recréer l'agent avant lui est un ordre légitime ; arrêter là interdirait
-    une séquence de déploiement normale.
+    C'est le cas qui distingue cette garde d'un simple « non vide » : un
+    serveur qui aurait perdu une opération passerait sans elle.
     """
-    api = sonde(
-        {"status": "error", "status_code": None, "error": "All connection attempts"}
+    api = FauxDograh(
+        {("GET", "/api/v1/tools/uuid-1"): mcp_relu("date_du_jour", "annuler_course")}
     )
 
-    sonder(api, PAR_NOM, ecrire=True)
+    with pytest.raises(SystemExit, match="retrouver_courses"):
+        _relire_outil(api, "uuid-1", OUTIL_MCP)
 
 
-def test_la_sonde_n_appelle_rien_quand_l_outil_reste_a_creer() -> None:
-    """Sans `--ecrire`, `par_nom` porte des jetons de substitution, pas des uuid."""
-    api = FauxDograh({})
+def test_un_catalogue_complet_passe() -> None:
+    """Et le catalogue rendu par le service n'est pas comparé au dépôt.
 
-    sonder(api, {"date_du_jour": "<date_du_jour à créer>"}, ecrire=False)
+    `discovered_tools` est marqué « le serveur le remplit » : le dépôt ne le
+    déclare pas, donc une comparaison stricte de `definition` ferait échouer la
+    relecture sur un champ que personne n'a écrit.
+    """
+    api = FauxDograh(
+        {
+            ("GET", "/api/v1/tools/uuid-1"): mcp_relu(
+                "date_du_jour", "retrouver_courses", "annuler_course"
+            )
+        }
+    )
 
-    assert api.appels == []
+    _relire_outil(api, "uuid-1", OUTIL_MCP)
 
 
 def publie(statut: str, noeuds: list[dict[str, Any]]) -> dict[str, Any]:

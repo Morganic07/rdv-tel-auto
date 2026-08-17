@@ -1,8 +1,5 @@
 {
-  "1c4adab4-2c8d-4a0a-a306-c1ad326f1271": "retrouver_courses",
-  "6b92f305-ce85-4c5c-9962-8a574a88ca29": "date_du_jour",
-  "71d7d3d4-8d50-4c21-84e2-841d854fb4b2": "reserver_course",
-  "b010b417-ba6b-4306-8328-9440d46cfe84": "deplacer_course",
-  "c287a6a1-116a-46f8-9664-ea928e49b7da": "chercher_disponibilites",
-  "c8d3ba3c-72d0-43b7-a4e8-136eace57c7b": "annuler_course"
+  "8611e77e-c4df-4730-8634-f49ef8146f63": "courses_annulation",
+  "efd0c766-95b8-4089-843c-722cfd9b02c3": "courses_changement_horaire",
+  "f62d39c5-08cf-4445-bd81-a06257290d9f": "courses_nouvelle_course"
 }

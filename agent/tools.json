@@ -1,232 +1,72 @@
 [
   {
-    "category": "http_api",
+    "category": "mcp",
     "definition": {
       "config": {
         "credential_uuid": "${CREDENTIAL_BACKEND}",
-        "customMessage": null,
-        "customMessageRecordingId": null,
-        "customMessageType": null,
-        "headers": null,
-        "method": "POST",
-        "parameters": [
-          {
-            "description": "Identifiant de la course à annuler, recopié tel quel depuis retrouver_courses. Jamais deviné, jamais tiré de la mémoire de la conversation.",
-            "name": "course_id",
-            "required": true,
-            "type": "number"
-          }
+        "sse_read_timeout_secs": 300,
+        "timeout_secs": 30,
+        "tools_filter": [
+          "date_du_jour",
+          "chercher_disponibilites",
+          "reserver_course",
+          "retrouver_courses"
         ],
-        "preset_parameters": [
-          {
-            "name": "telephone",
-            "required": true,
-            "type": "string",
-            "value_template": "{{gathered_context.telephone}}"
-          }
-        ],
-        "timeout_ms": 10000,
-        "url": "${BACKEND_BASE_URL}/courses/annulation"
+        "transport": "streamable_http",
+        "url": "${BACKEND_BASE_URL}/mcp/"
       },
       "schema_version": 1,
-      "type": "http_api"
+      "type": "mcp"
     },
-    "description": "Annule définitivement une course déjà réservée et libère son créneau. À n'appeler qu'après retrouver_courses, avec l'identifiant qu'il a rendu, et une fois que la personne a confirmé explicitement vouloir annuler cette course-là. L'opération est irréversible : une course annulée ne se rétablit pas, il faut en réserver une nouvelle.",
-    "icon": "x-circle",
-    "icon_color": "#3B82F6",
-    "name": "annuler_course"
-  },
-  {
-    "category": "http_api",
-    "definition": {
-      "config": {
-        "credential_uuid": "${CREDENTIAL_BACKEND}",
-        "customMessage": null,
-        "customMessageRecordingId": null,
-        "customMessageType": null,
-        "headers": null,
-        "method": "POST",
-        "parameters": [
-          {
-            "description": "Adresse de prise en charge, telle que la personne l'a dictée. Exemple : 12 rue du Faubourg Saint-Antoine Paris.",
-            "name": "depart",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "description": "Adresse d'arrivée, telle que dictée.",
-            "name": "destination",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "description": "Date et heure locales françaises, sans fuseau ni suffixe : 2026-09-03T16:00:00. Jamais de Z final ni de décalage, ils décalent la recherche de deux heures en été.",
-            "name": "heure_souhaitee",
-            "required": true,
-            "type": "string"
-          }
-        ],
-        "preset_parameters": null,
-        "timeout_ms": 40000,
-        "url": "${BACKEND_BASE_URL}/disponibilites"
-      },
-      "schema_version": 1,
-      "type": "http_api"
-    },
-    "description": "Cherche les créneaux de taxi tenables autour d'une heure, et rend les deux adresses telles que la base d'adresses les a comprises. À appeler avant toute réservation, et de nouveau après chaque correction d'adresse.",
+    "description": "Planning de la compagnie : horloge, créneaux tenables, pose d'une course, et courses déjà prévues pour un numéro.",
     "icon": "globe",
     "icon_color": "#3B82F6",
-    "name": "chercher_disponibilites"
+    "name": "courses_nouvelle_course"
   },
   {
-    "category": "http_api",
+    "category": "mcp",
     "definition": {
       "config": {
         "credential_uuid": "${CREDENTIAL_BACKEND}",
-        "customMessage": null,
-        "customMessageRecordingId": null,
-        "customMessageType": null,
-        "headers": null,
-        "method": "GET",
-        "parameters": [],
-        "preset_parameters": null,
-        "timeout_ms": 5000,
-        "url": "${BACKEND_BASE_URL}/maintenant"
+        "sse_read_timeout_secs": 300,
+        "timeout_secs": 30,
+        "tools_filter": [
+          "date_du_jour",
+          "retrouver_courses",
+          "deplacer_course"
+        ],
+        "transport": "streamable_http",
+        "url": "${BACKEND_BASE_URL}/mcp/"
       },
       "schema_version": 1,
-      "type": "http_api"
+      "type": "mcp"
     },
-    "description": "Rend la date et l'heure d'aujourd'hui, et la date au-delà de laquelle aucune réservation n'est acceptée. À appeler avant de parler d'une date, toujours : tu n'as aucun autre moyen de savoir quel jour on est.",
-    "icon": "globe",
-    "icon_color": "#3B82F6",
-    "name": "date_du_jour"
-  },
-  {
-    "category": "http_api",
-    "definition": {
-      "config": {
-        "credential_uuid": "${CREDENTIAL_BACKEND}",
-        "customMessage": null,
-        "customMessageRecordingId": null,
-        "customMessageType": null,
-        "headers": null,
-        "method": "POST",
-        "parameters": [
-          {
-            "description": "Identifiant de la course à décaler, recopié tel quel depuis retrouver_courses. Jamais deviné, jamais tiré de la mémoire de la conversation.",
-            "name": "course_id",
-            "required": true,
-            "type": "number"
-          },
-          {
-            "description": "Nouvelle date et heure locales françaises, sans fuseau ni suffixe : 2026-09-03T17:00:00. Jamais de Z final ni de décalage, ils décalent la course de deux heures en été.",
-            "name": "nouvelle_heure",
-            "required": true,
-            "type": "string"
-          }
-        ],
-        "preset_parameters": [
-          {
-            "name": "telephone",
-            "required": true,
-            "type": "string",
-            "value_template": "{{gathered_context.telephone}}"
-          }
-        ],
-        "timeout_ms": 40000,
-        "url": "${BACKEND_BASE_URL}/courses/deplacement"
-      },
-      "schema_version": 1,
-      "type": "http_api"
-    },
-    "description": "Change l'heure d'une course déjà réservée. À n'appeler qu'après retrouver_courses, avec l'identifiant qu'il a rendu, et une fois que la personne a désigné sans ambiguïté la course à décaler.",
+    "description": "Planning de la compagnie : horloge, courses prévues pour un numéro, et décalage d'une course déjà posée.",
     "icon": "clock",
     "icon_color": "#3B82F6",
-    "name": "deplacer_course"
+    "name": "courses_changement_horaire"
   },
   {
-    "category": "http_api",
+    "category": "mcp",
     "definition": {
       "config": {
         "credential_uuid": "${CREDENTIAL_BACKEND}",
-        "customMessage": null,
-        "customMessageRecordingId": null,
-        "customMessageType": null,
-        "headers": null,
-        "method": "POST",
-        "parameters": [
-          {
-            "description": "Prénom de la personne. Jamais inventé.",
-            "name": "prenom",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "description": "Libellé de l'adresse de départ RENDU par chercher_disponibilites, pas celui dicté.",
-            "name": "depart",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "description": "Libellé de l'adresse d'arrivée RENDU par chercher_disponibilites, pas celui dicté.",
-            "name": "destination",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "description": "La proposition choisie, recopiée entière depuis chercher_disponibilites : debut, chauffeur_id, chauffeur_nom. Ne rien y changer.",
-            "name": "creneau",
-            "required": true,
-            "type": "object"
-          }
+        "sse_read_timeout_secs": 300,
+        "timeout_secs": 30,
+        "tools_filter": [
+          "date_du_jour",
+          "retrouver_courses",
+          "annuler_course"
         ],
-        "preset_parameters": [
-          {
-            "name": "telephone",
-            "required": true,
-            "type": "string",
-            "value_template": "{{gathered_context.telephone}}"
-          }
-        ],
-        "timeout_ms": 40000,
-        "url": "${BACKEND_BASE_URL}/courses"
+        "transport": "streamable_http",
+        "url": "${BACKEND_BASE_URL}/mcp/"
       },
       "schema_version": 1,
-      "type": "http_api"
+      "type": "mcp"
     },
-    "description": "Pose la course pour de bon. N'appeler qu'après chercher_disponibilites, avec les adresses que celui-ci a rendues et la proposition choisie.",
-    "icon": "globe",
+    "description": "Planning de la compagnie : horloge, courses prévues pour un numéro, et retrait d'une course du planning.",
+    "icon": "x-circle",
     "icon_color": "#3B82F6",
-    "name": "reserver_course"
-  },
-  {
-    "category": "http_api",
-    "definition": {
-      "config": {
-        "credential_uuid": "${CREDENTIAL_BACKEND}",
-        "customMessage": null,
-        "customMessageRecordingId": null,
-        "customMessageType": null,
-        "headers": null,
-        "method": "POST",
-        "parameters": [],
-        "preset_parameters": [
-          {
-            "name": "telephone",
-            "required": true,
-            "type": "string",
-            "value_template": "{{gathered_context.telephone}}"
-          }
-        ],
-        "timeout_ms": 10000,
-        "url": "${BACKEND_BASE_URL}/courses/recherche"
-      },
-      "schema_version": 1,
-      "type": "http_api"
-    },
-    "description": "Liste les courses à venir rattachées à un numéro de téléphone. À appeler avant tout changement d'horaire : c'est le seul moyen d'obtenir l'identifiant de la course, l'heure, les adresses et le chauffeur.",
-    "icon": "search",
-    "icon_color": "#3B82F6",
-    "name": "retrouver_courses"
+    "name": "courses_annulation"
   }
 ]

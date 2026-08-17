@@ -27,7 +27,7 @@ ATTENTION — `--nom` N'ISOLE QUE LE WORKFLOW. Les outils, le jeton de service e
 la configuration sont à l'échelle du COMPTE : un passage avec `--ecrire` les
 réécrit, quel que soit le nom donné au workflow. Lancer avec un
 `DOGRAH_BACKEND_BASE_URL` faux — `localhost` au lieu de `host.docker.internal` —
-réécrirait les six outils de production avec une URL injoignable depuis le
+réécrirait les outils de production avec une URL injoignable depuis le
 conteneur, et l'agent publié appellerait dans le vide sans que rien le signale.
 
 C'est pourquoi la passe sans écriture est le défaut. Le premier jet se contentait
@@ -39,9 +39,15 @@ qu'on lit après coup ne protège de rien.
 Tout ce qui est écrit est relu, et un écart arrête : les outils champ par champ,
 la configuration champ par champ, le workflow sur son statut et sur les outils
 de chaque nœud. Le jeton de service, lui, ne se relit pas — l'API ne le rend
-jamais —, alors on le fait servir : `sonder()` déclenche un appel réel au
-backend depuis le conteneur, avant que le workflow ne soit créé. Un 401 arrête
-alors la passe qui écrit ; celle qui n'écrit pas se contente de le rapporter.
+jamais —, alors on le fait servir : `_verifier_le_catalogue` exige que Dograh
+ait vu les outils que le filtre promet, ce qu'il ne peut faire qu'après avoir
+joint le serveur MCP et présenté le jeton.
+
+Depuis la story 5.2, les outils du compte sont **trois façades MCP** et non plus
+six outils HTTP : chaque nœud en reçoit une, dont le `tools_filter` reproduit ce
+qu'il voyait avant. Dograh expose alors les opérations distantes au modèle sous
+le nom `mcp__<outil>__<operation>` — c'est pourquoi les prompts nomment
+`mcp__courses_annulation__annuler_course` et non `annuler_course`.
 """
 
 from __future__ import annotations
@@ -73,10 +79,6 @@ CREDENTIAL_A_CREER = "<jeton de service à créer>"
 # laisser croire le contraire. Le premier jet l'incluait dans le PUT en
 # affirmant que cela réparait la divergence signalée par le contrôle du README.
 CHAMPS_OUTIL = ("name", "description", "icon", "icon_color", "definition")
-
-# L'outil dont `sonder()` se sert : il ne prend aucun paramètre et n'écrit rien,
-# donc l'appeler ne pose aucune course.
-SONDE_OUTIL = "date_du_jour"
 
 
 def _reglage(nom: str) -> str:
@@ -121,7 +123,7 @@ def credential(api: Dograh, jeton: str, *, ecrire: bool) -> str:
     se versionne est le fait qu'il existe, son nom et son type.
 
     **Un jeton déjà présent est réécrit, sans comparaison préalable**, comme
-    `outils()` réaligne les six outils sur le dépôt. Comparer est impossible :
+    `outils()` réaligne les outils du compte sur le dépôt. Comparer est impossible :
     `CredentialResponse` ne rend jamais `credential_data` — « never includes
     sensitive data » dans le schéma, et vérifié sur le compte, où le GET rend
     six champs dont aucun n'est la valeur. Le premier jet sortait donc sur
@@ -129,8 +131,9 @@ def credential(api: Dograh, jeton: str, *, ecrire: bool) -> str:
     le nouveau, lisait que tout allait bien, et l'agent publié continuait
     d'authentifier avec l'ancien — 401 pendant un appel client.
 
-    Que le jeton posé soit le bon, seul `sonder()` peut le dire, et seulement
-    après coup.
+    Que le jeton posé soit le bon, seul le catalogue MCP peut le dire, et
+    seulement après coup : Dograh ne découvre les outils distants qu'après
+    s'être authentifié — voir `_verifier_le_catalogue`.
 
     Sans `--ecrire`, un jeton absent n'est pas créé : on rend un identifiant
     factice, que la suite substituera dans le gabarit des outils sans l'écrire
@@ -172,9 +175,9 @@ def _avertir_sur_l_url(base_backend: str) -> None:
     `localhost` désigne le conteneur Dograh lui-même, pas l'hôte : le backend
     tourne sur l'hôte, et `deploy/README.md` explique pourquoi
     `host.docker.internal` — déclaré par `extra_hosts` — est le nom qui marche en
-    local. Un opérateur qui lance le script avec `localhost` réécrit les six
-    outils du compte avec une URL injoignable, et l'agent publié appelle dans le
-    vide sans que rien le signale.
+    local. Un opérateur qui lance le script avec `localhost` réécrit les outils
+    du compte avec une URL injoignable, et l'agent publié appelle dans le vide
+    sans que rien le signale.
 
     On avertit, on ne refuse pas : sur un VPS où Dograh et le backend partagent
     la machine, `localhost` peut être exactement la bonne valeur. Refuser
@@ -188,6 +191,61 @@ def _avertir_sur_l_url(base_backend: str) -> None:
             "             pile locale, le backend se joint par host.docker.internal —\n"
             "             voir deploy/README.md. Sur un VPS partagé, c'est correct."
         )
+
+
+def _sans_catalogue(definition: Any) -> Any:
+    """La définition privée du catalogue que le serveur y dépose lui-même.
+
+    `discovered_tools` est marqué « Do not author this field; the server fills
+    it » : le dépôt ne le déclare pas, le service le remplit, et les comparer
+    ferait échouer la relecture sur un champ que personne n'a écrit.
+    """
+    if not isinstance(definition, dict):
+        return definition
+    config = definition.get("config")
+    if not isinstance(config, dict) or "discovered_tools" not in config:
+        return definition
+    return {
+        **definition,
+        "config": {c: v for c, v in config.items() if c != "discovered_tools"},
+    }
+
+
+def _verifier_le_catalogue(relu: dict[str, Any], declare: dict[str, Any]) -> None:
+    """Vérifie qu'un outil MCP a bien découvert ce que son filtre promet.
+
+    **C'est la sonde de la façade MCP**, et elle vaut mieux que celle qu'elle
+    remplace : Dograh ne peuple `discovered_tools` qu'après avoir joint le
+    serveur, présenté le jeton et lu son catalogue. Un catalogue vide dit donc
+    d'un coup que l'URL est fausse, que le port est filtré ou que le jeton est
+    refusé — les trois pannes de la bascule.
+
+    L'ancienne sonde passait par `POST /tools/{uuid}/test`, qui rend désormais
+    « Only HTTP API tools can be tested » : elle cherchait `date_du_jour` parmi
+    les outils du compte, où il n'existe plus depuis que les six outils REST ont
+    laissé place à trois outils MCP.
+
+    Le silence est le danger : sans ce contrôle, un agent publié tiendrait la
+    conversation sans aucun outil. Mesuré dans le code de Dograh — une session
+    MCP qui échoue à s'ouvrir n'interrompt rien, elle journalise « call proceeds
+    without MCP tools » et la conversation continue, désarmée.
+    """
+    if declare.get("category") != "mcp":
+        return
+    filtre = set(declare["definition"]["config"].get("tools_filter") or [])
+    config = (relu.get("definition") or {}).get("config") or {}
+    decouverts = {
+        outil.get("name") for outil in config.get("discovered_tools") or [] if outil
+    }
+    manquants = filtre - decouverts
+    if manquants:
+        sys.exit(
+            f"outil {declare['name']} : {sorted(manquants)} absent(s) du catalogue "
+            f"rendu par {config.get('url')}. Dograh n'a pas pu lire le serveur MCP "
+            "— vérifier qu'il tourne, que le port est joignable depuis le "
+            "conteneur, et que le jeton est le bon."
+        )
+    print(f"  catalogue MCP de {declare['name']} : {len(decouverts)} outils vus")
 
 
 def _relire_outil(api: Dograh, uuid: str, declare: dict[str, Any]) -> None:
@@ -204,11 +262,15 @@ def _relire_outil(api: Dograh, uuid: str, declare: dict[str, Any]) -> None:
     """
     relu = api.appeler(f"/api/v1/tools/{uuid}")
     for champ in CHAMPS_OUTIL:
-        if relu.get(champ) != declare[champ]:
+        obtenu, attendu = relu.get(champ), declare[champ]
+        if champ == "definition":
+            obtenu, attendu = _sans_catalogue(obtenu), _sans_catalogue(attendu)
+        if obtenu != attendu:
             sys.exit(
-                f"outil {declare['name']} : {champ} vaut {relu.get(champ)!r} "
-                f"après écriture, {declare[champ]!r} était déclaré"
+                f"outil {declare['name']} : {champ} vaut {obtenu!r} "
+                f"après écriture, {attendu!r} était déclaré"
             )
+    _verifier_le_catalogue(relu, declare)
     # À part, parce que le remède l'est aussi : la mise à jour ne peut pas la
     # corriger, seule une création la prend.
     if relu.get("category") != declare.get("category"):
@@ -224,10 +286,10 @@ def _relire_outil(api: Dograh, uuid: str, declare: dict[str, Any]) -> None:
 def outils(
     api: Dograh, credential_uuid: str, base_backend: str, *, ecrire: bool
 ) -> dict[str, str]:
-    """Crée ou met à jour les six outils, et rend leurs identifiants par nom.
+    """Crée ou met à jour les outils du compte, et rend leurs identifiants par nom.
 
     **Ces outils sont à l'échelle du compte, pas du workflow.** Un `--nom`
-    distinct n'isole donc rien ici : les six de production sont réécrits.
+    distinct n'isole donc rien ici : ceux de production sont réécrits.
 
     D'où la passe sans écriture, qui est le défaut. Le premier jet se contentait
     d'un `print` de l'URL suivi immédiatement de la boucle de PUT, et trois
@@ -276,51 +338,6 @@ def outils(
             par_nom[nom] = f"<{nom} à créer>"
             print(f"  outil à créer : {nom}")
     return par_nom
-
-
-def sonder(api: Dograh, par_nom: dict[str, str], *, ecrire: bool) -> None:
-    """Fait appeler le backend par Dograh, avec le jeton et l'URL en place.
-
-    C'est la seule vérification possible du jeton — l'API ne le rend jamais — et
-    la seule qui éprouve la chaîne entière : jeton accepté, backend joignable
-    *depuis le conteneur*, définition de l'outil telle que le service l'exécute.
-    Ni la relecture des outils ni celle de la configuration n'en touchent un
-    seul maillon.
-
-    Mesuré : jeton faux posé, l'outil rend 401 ; vrai jeton reposé, il rend 200.
-
-    Un 401 arrête, parce qu'il ne laisse aucune place au doute et qu'il ne sert
-    à rien de publier un agent qui échouera à chaque appel client. Un backend
-    injoignable avertit sans arrêter : rien ne distingue une URL fausse d'un
-    backend qu'on n'a pas encore démarré, et recréer l'agent avant lui est un
-    ordre légitime.
-
-    Sans `--ecrire`, la sonde ne fait que rapporter : le jeton n'a pas été
-    réaligné, et c'est le passage suivant qui s'en charge.
-    """
-    uuid = par_nom.get(SONDE_OUTIL)
-    if uuid is None or uuid.startswith("<"):
-        print(f"  sonde impossible : {SONDE_OUTIL} n'est pas encore créé")
-        return
-
-    reponse = api.appeler(
-        f"/api/v1/tools/{uuid}/test",
-        "POST",
-        {"llm_params": {}, "preset_params": {}},
-    )
-    code = reponse.get("status_code")
-    if reponse.get("status") == "success":
-        print(f"  sonde {SONDE_OUTIL} : le backend répond {code} avec ce jeton")
-        return
-    if code in (401, 403) and ecrire:
-        sys.exit(
-            f"le backend refuse le jeton posé ({code}). C'est BACKEND_TOKEN "
-            "qu'il faut vérifier — le script vient de le poser —, ou, avec "
-            "--sans-compte, le jeton du compte auquel il n'a pas touché."
-        )
-    print(
-        f"  ATTENTION : sonde {SONDE_OUTIL} en échec — {reponse.get('error') or code}"
-    )
 
 
 def _est_masquee(valeur: object) -> bool:
@@ -513,7 +530,7 @@ def remplacer_les_outils(
     if manquants:
         # Côté installation, et non côté dépôt : en `--sans-compte`, `par_nom`
         # vient de ce qui est en place, et accuser `tools.json` enverrait
-        # l'opérateur chercher dans un fichier qui les contient tous les six.
+        # l'opérateur chercher dans un fichier qui les contient tous.
         sys.exit(
             f"outils absents de l'installation visée : {sorted(manquants)} — "
             "lancer sans --sans-compte pour les créer"
@@ -613,9 +630,6 @@ def main() -> None:
             ecrire=choix.ecrire,
         )
         configuration(api, ecrire=choix.ecrire)
-    # Avant le graphe : ce qui suit est ce qui met l'agent en service, et un
-    # jeton refusé se corrige mieux avant qu'un workflow ne soit publié.
-    sonder(api, par_nom, ecrire=choix.ecrire)
     graphe(api, choix.nom, par_nom, ecrire=choix.ecrire)
     if not choix.ecrire:
         print("\nrelancer avec --ecrire pour appliquer.")
