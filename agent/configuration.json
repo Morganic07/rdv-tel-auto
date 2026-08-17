@@ -1,0 +1,18 @@
+{
+  "_lisez-moi": "Configuration de compte Dograh, hors secrets. Les `api_key` de chaque service ne figurent pas ici : elles sont provisionnées avec le compte, et l'API les rend masquées de toute façon. `stt.language` et `tts.voice` sont les deux valeurs qui font que l'agent écoute et parle en français — un compte neuf ne les a pas.",
+  "llm": {
+    "model": "default",
+    "provider": "dograh"
+  },
+  "stt": {
+    "language": "fr",
+    "model": "default",
+    "provider": "dograh"
+  },
+  "tts": {
+    "model": "default",
+    "provider": "dograh",
+    "speed": 1.0,
+    "voice": "dg_voice_0f5e6f6a328e3399e778"
+  }
+}

@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from taxi.adresses import Adresse, rechercher_adresse
 from taxi.config import Settings
-from taxi.erreurs import FauteAppelantError
+from taxi.erreurs import DicibleError, FauteAppelantError
 from taxi.models import (
     Chauffeur,
     Client,
@@ -58,6 +58,7 @@ from taxi.operations import (
     annuler,
     chercher_disponibilite,
     deplacer,
+    horizon_de_reservation,
     reserver,
     retrouver_courses,
 )
@@ -354,6 +355,47 @@ async def test_l_horizon_lui_meme_est_accepte(
     trouve = await chercher(session, pile)
 
     assert trouve.propositions[0].debut == pile
+
+
+@pytest.mark.parametrize(
+    ("etiquette", "instant"),
+    [
+        # Sept jours plus tard, ces trois instants franchissent respectivement
+        # rien, le recul d'automne et l'avance de printemps.
+        ("hors bascule", datetime(2026, 6, 3, 11, 37, tzinfo=UTC)),
+        ("recul d'automne", datetime(2026, 10, 20, 11, 37, tzinfo=UTC)),
+        ("avance de printemps", datetime(2027, 3, 25, 11, 37, tzinfo=UTC)),
+    ],
+    ids=["hors-bascule", "recul-d-automne", "avance-de-printemps"],
+)
+def test_l_horizon_s_ajoute_en_utc_quel_que_soit_le_fuseau_recu(
+    etiquette: str, instant: datetime
+) -> None:
+    """Le même instant, présenté dans deux fuseaux, donne la même borne.
+
+    `horizon_de_reservation` ramène son argument en UTC avant d'ajouter les sept
+    jours, et cette ligne-là n'était tenue par rien : tous ses appelants
+    passaient déjà de l'UTC, si bien que la retirer laissait la suite entière
+    verte. Elle compte pourtant — ajouter un `timedelta` à un instant porté par
+    un fuseau à heure d'été fait de l'arithmétique en heure **murale**, et c'est
+    exactement la faute que la façade commettait avant le point 3 du carnet E1 :
+    une heure de fausse promesse à l'automne, une heure de pessimisme au
+    printemps.
+
+    Le test compare deux présentations du **même** instant, pas deux instants :
+    si l'addition se faisait sur l'horloge murale, la version parisienne
+    dériverait d'une heure aux deux bascules, et pas à la troisième date. C'est
+    ce qui distingue une vraie garde d'un `astimezone` décoratif.
+    """
+    reglages_ = reglages()
+
+    depuis_utc = horizon_de_reservation(instant, settings=reglages_)
+    depuis_paris = horizon_de_reservation(
+        instant.astimezone(ZoneInfo("Europe/Paris")), settings=reglages_
+    )
+
+    assert depuis_utc == depuis_paris, etiquette
+    assert depuis_utc == instant + timedelta(days=7)
 
 
 @respx.mock
@@ -955,6 +997,57 @@ async def test_une_adresse_douteuse_laisse_un_avertissement_nommant_la_course(
     # L'autre rôle est sain : une ligne, pas deux. Sans cette assertion, un
     # avertissement posé sans condition passerait aussi bien.
     assert f"({temoin})" not in caplog.text
+
+
+@respx.mock
+async def test_reserver_signale_une_voie_sans_numero_au_depart_seulement(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`reserver` doit dire à la BAN lequel des deux libellés est le point d'attente.
+
+    Sans ce test, retirer `prise_en_charge=True` de `reserver` ne cassait rien —
+    mesuré : la suite entière restait verte. La règle vivait dans `adresses.py`
+    et personne ne vérifiait qu'on la lui demandait ici.
+
+    Le double rend la MÊME voie pour les deux bouts, à un score excellent : c'est
+    donc uniquement leur rôle qui les sépare. Une rue entière n'est pas un
+    endroit où attendre quelqu'un ; c'en est un où le déposer.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+
+    def voie(adresse: Adresse) -> dict[str, Any]:
+        brut = _feature(adresse)
+        brut["properties"]["type"] = "street"
+        brut["properties"]["score"] = 0.98
+        return brut
+
+    def repondre(requete: httpx.Request) -> httpx.Response:
+        demande = requete.url.params["q"].lower()
+        adresse = FAUBOURG if "faubourg" in demande else REPUBLIQUE_ADRESSE
+        return httpx.Response(
+            200, json={"type": "FeatureCollection", "features": [voie(adresse)]}
+        )
+
+    respx.get(url__startswith=RECHERCHE).mock(side_effect=repondre)
+
+    with caplog.at_level("WARNING", logger="taxi.operations"):
+        await reserver(
+            sessions_independantes,
+            "+33600000009",
+            "Léa",
+            FAUBOURG_DIT,
+            REPUBLIQUE_DITE,
+            proposition_a(a(14), karim),
+            settings=reglages(),
+            instant_reference=MAINTENANT,
+        )
+
+    assert "(départ)" in caplog.text
+    # La destination porte exactement la même voie au même score : si elle est
+    # signalée aussi, c'est que le drapeau ne distingue plus rien.
+    assert "(destination)" not in caplog.text
 
 
 @respx.mock
@@ -2426,6 +2519,9 @@ async def deplacer_vers(
     parametres: dict[str, Any] = {
         "settings": reglages(),
         "instant_reference": MAINTENANT,
+        # Le propriétaire par défaut est celui de `poser_course` dans ces
+        # montages ; un test qui éprouve la garde de propriété passe le sien.
+        "telephone": DEPLACEMENT_TELEPHONE,
     }
     parametres.update(kw)
     return await deplacer(fabrique, course_id, heure, **parametres)
@@ -2756,6 +2852,7 @@ async def test_un_instant_naif_est_refuse_par_deplacer(
             sessions_independantes,
             1,
             heure,
+            telephone=DEPLACEMENT_TELEPHONE,
             settings=reglages(),
             instant_reference=reference,
         )
@@ -2801,18 +2898,26 @@ async def test_deux_deplacements_en_parallele_vers_le_meme_creneau(
 
         return au_signal()
 
-    async def tenter(course_id: int) -> Any:
+    # Chaque tâche présente le numéro propriétaire de sa course : deux clients
+    # distincts visent le même créneau. Les faire déplacer par le même numéro
+    # ferait refuser la seconde en passe 1 (garde 4.0), et la barrière à deux
+    # participants ne serait jamais franchie — le test expirerait au lieu de
+    # mesurer la concurrence.
+    async def tenter(course_id: int, telephone: str) -> Any:
         return await deplacer(
             fabrique_synchronisee,
             course_id,
             a(14),
+            telephone=telephone,
             settings=reglages(),
             instant_reference=MAINTENANT,
         )
 
     async with asyncio.timeout(15):
         issues = await asyncio.gather(
-            tenter(premiere), tenter(seconde), return_exceptions=True
+            tenter(premiere, DEPLACEMENT_TELEPHONE),
+            tenter(seconde, "+33600000002"),
+            return_exceptions=True,
         )
 
     reussites = [i for i in issues if isinstance(i, Deplacement)]
@@ -2973,6 +3078,7 @@ async def test_une_course_annulee_entre_les_deux_passes_ne_se_deplace_pas(
             fabrique_avec_annulation,
             course_id,
             a(14),
+            telephone=DEPLACEMENT_TELEPHONE,
             settings=reglages(),
             instant_reference=MAINTENANT,
         )
@@ -3056,6 +3162,7 @@ async def test_une_duree_raccourcie_entre_les_passes_fait_refuser_le_creneau(
             fabrique_avec_raccourcissement,
             course_id,
             cible,
+            telephone=DEPLACEMENT_TELEPHONE,
             settings=reglages(),
             instant_reference=MAINTENANT,
         )
@@ -3239,6 +3346,7 @@ async def test_annuler_libere_le_creneau_pour_la_recherche_suivante(
     annulation = await annuler(
         sessions_independantes,
         reservation.course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
         instant_reference=MAINTENANT,
     )
 
@@ -3270,7 +3378,10 @@ async def test_l_annulation_decrit_la_course_retiree(
     )
 
     annulation = await annuler(
-        sessions_independantes, course_id, instant_reference=MAINTENANT
+        sessions_independantes,
+        course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
     )
 
     assert annulation.course_id == course_id
@@ -3302,10 +3413,16 @@ async def test_annuler_deux_fois_reussit_deux_fois(
     )
 
     premiere = await annuler(
-        sessions_independantes, course_id, instant_reference=MAINTENANT
+        sessions_independantes,
+        course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
     )
     seconde = await annuler(
-        sessions_independantes, course_id, instant_reference=MAINTENANT
+        sessions_independantes,
+        course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
     )
 
     assert premiere.deja_annulee is False
@@ -3338,7 +3455,10 @@ async def test_une_course_annulee_d_hier_se_confirme_encore(
     )
 
     annulation = await annuler(
-        sessions_independantes, course_id, instant_reference=MAINTENANT
+        sessions_independantes,
+        course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
     )
 
     assert annulation.deja_annulee is True
@@ -3371,7 +3491,12 @@ async def test_une_course_terminee_ne_s_annule_pas(
     )
 
     with pytest.raises(CourseNonAnnulableError) as refus:
-        await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+        await annuler(
+            sessions_independantes,
+            course_id,
+            telephone=DEPLACEMENT_TELEPHONE,
+            instant_reference=MAINTENANT,
+        )
 
     assert str(refus.value) == MESSAGE_COURSE_TERMINEE_ANNULATION
     assert (await relire(sessions_independantes, course_id)).statut is statut
@@ -3396,7 +3521,10 @@ async def test_une_course_en_cours_s_annule_encore(
     )
 
     annulation = await annuler(
-        sessions_independantes, course_id, instant_reference=MAINTENANT
+        sessions_independantes,
+        course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
     )
 
     assert annulation.deja_annulee is False
@@ -3413,7 +3541,12 @@ async def test_annuler_une_course_inconnue_se_dit_au_client(
     await poser_la_flotte(sessions_independantes)
 
     with pytest.raises(CourseIntrouvableError) as refus:
-        await annuler(sessions_independantes, 9999, instant_reference=MAINTENANT)
+        await annuler(
+            sessions_independantes,
+            9999,
+            telephone=DEPLACEMENT_TELEPHONE,
+            instant_reference=MAINTENANT,
+        )
 
     assert str(refus.value) == MESSAGE_COURSE_INTROUVABLE
 
@@ -3425,7 +3558,10 @@ async def test_un_instant_de_reference_naif_est_refuse_par_annuler(
     """`astimezone` sur un naïf suppose l'heure locale : deux heures d'écart."""
     with pytest.raises(FauteAppelantError, match="naïf"):
         await annuler(
-            sessions_independantes, 1, instant_reference=datetime(2026, 6, 2, 12, 0)
+            sessions_independantes,
+            1,
+            telephone=DEPLACEMENT_TELEPHONE,
+            instant_reference=datetime(2026, 6, 2, 12, 0),
         )
 
 
@@ -3455,7 +3591,10 @@ async def test_annuler_ne_depend_pas_de_la_disponibilite_du_chauffeur(
         await session.commit()
 
     annulation = await annuler(
-        sessions_independantes, course_id, instant_reference=MAINTENANT
+        sessions_independantes,
+        course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
     )
 
     assert annulation.deja_annulee is False
@@ -3479,7 +3618,12 @@ async def test_une_course_annulee_ne_se_deplace_plus(
     course_id = await poser_course(
         sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
     )
-    await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+    await annuler(
+        sessions_independantes,
+        course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
+    )
 
     with pytest.raises(CourseNonDeplacableError) as refus:
         await deplacer_vers(sessions_independantes, course_id, a(16))
@@ -3498,7 +3642,12 @@ async def test_une_course_annulee_ne_remonte_plus_pour_le_client(
     )
     await poser_course(sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(18))
 
-    await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+    await annuler(
+        sessions_independantes,
+        course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
+    )
 
     async with sessions_independantes() as session:
         restantes = await retrouver_courses(
@@ -3518,7 +3667,9 @@ class SessionQuiSAttarde:
 
     Tout est délégué à la vraie session ; seule la première lecture est suivie
     d'une pause, pendant laquelle l'autre tâche a tout le temps d'aller lire le
-    même statut — si le verrou le lui permet.
+    même statut — si le verrou le lui permet. « Première lecture » se compte sur
+    `get` et `scalar` ensemble : voir `_apres_lecture`, qui dit pourquoi les deux
+    sont nécessaires.
 
     `lue` est signalé **depuis l'intérieur**, entre la lecture et la pause. C'est
     ce qui rend l'observation déterministe : signaler depuis la tâche appelante,
@@ -3539,14 +3690,35 @@ class SessionQuiSAttarde:
     def __getattr__(self, nom: str) -> Any:
         return getattr(self._vraie, nom)
 
-    async def get(self, *args: Any, **kwargs: Any) -> Any:
-        resultat = await self._vraie.get(*args, **kwargs)
-        # `annuler` lit deux fois — la course puis le chauffeur. Seule la
-        # première nous intéresse : c'est celle dont dépend la décision.
+    async def _apres_lecture(self) -> None:
+        """S'attarde une fois, après la lecture qui décide.
+
+        `annuler` lit trois fois sous le verrou — la clé mémorisée s'il y en a
+        une, la course, puis le chauffeur — et par deux chemins différents :
+        `scalar` pour la course depuis la garde de propriété (4.0), `get` pour
+        le chauffeur. Intercepter `get` seul laissait donc la pause glisser sur
+        la lecture du chauffeur, après la décision : le test restait valide, la
+        fenêtre s'ouvrant toujours sous le verrou et avant l'écriture, mais le
+        commentaire qui la situait était devenu faux.
+
+        Le compteur est commun aux deux méthodes, et c'est ce qui compte : la
+        pause suit la **première** lecture, quel que soit le chemin qu'elle
+        emprunte. Une clé d'idempotence ajoutée à ce test la ferait porter sur
+        la relecture de clé, ce qui reste avant la lecture du statut.
+        """
         if self._premiere_lecture:
             self._premiere_lecture = False
             self._lue.set()
             await asyncio.sleep(self._delai)
+
+    async def get(self, *args: Any, **kwargs: Any) -> Any:
+        resultat = await self._vraie.get(*args, **kwargs)
+        await self._apres_lecture()
+        return resultat
+
+    async def scalar(self, *args: Any, **kwargs: Any) -> Any:
+        resultat = await self._vraie.scalar(*args, **kwargs)
+        await self._apres_lecture()
         return resultat
 
 
@@ -3590,7 +3762,12 @@ async def test_deux_annulations_concurrentes_ne_lisent_pas_le_meme_statut(
             yield SessionQuiSAttarde(ouverte, delai=0.4, lue=lue)
 
     async def qui_s_attarde() -> Any:
-        return await annuler(session_lente, course_id, instant_reference=MAINTENANT)
+        return await annuler(
+            session_lente,
+            course_id,
+            telephone=DEPLACEMENT_TELEPHONE,
+            instant_reference=MAINTENANT,
+        )
 
     async def qui_suit() -> Any:
         # Ne démarre qu'une fois la première dans sa transaction et sa lecture
@@ -3600,7 +3777,10 @@ async def test_deux_annulations_concurrentes_ne_lisent_pas_le_meme_statut(
         # session.
         await lue.wait()
         return await annuler(
-            sessions_independantes, course_id, instant_reference=MAINTENANT
+            sessions_independantes,
+            course_id,
+            telephone=DEPLACEMENT_TELEPHONE,
+            instant_reference=MAINTENANT,
         )
 
     async with asyncio.timeout(15):
@@ -3649,7 +3829,12 @@ async def test_un_verrou_inaccessible_se_dit_aussi_a_l_annulation(
         caplog.at_level("WARNING", logger="taxi.operations"),
         pytest.raises(TropDeDemandesError) as refus,
     ):
-        await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+        await annuler(
+            sessions_independantes,
+            course_id,
+            telephone=DEPLACEMENT_TELEPHONE,
+            instant_reference=MAINTENANT,
+        )
 
     assert str(refus.value) == MESSAGE_TROP_DE_DEMANDES
     assert "Verrou d'écriture inaccessible" in caplog.text
@@ -3677,7 +3862,12 @@ async def test_une_base_mal_en_point_ne_se_dit_pas_saturee_a_l_annulation(
     monkeypatch.setattr("taxi.operations.transaction_ecriture", base_absente)
 
     with pytest.raises(OperationalError, match="no such table"):
-        await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+        await annuler(
+            sessions_independantes,
+            course_id,
+            telephone=DEPLACEMENT_TELEPHONE,
+            instant_reference=MAINTENANT,
+        )
 
 
 @respx.mock
@@ -3702,7 +3892,12 @@ async def test_une_course_finissant_a_la_seconde_presente_ne_s_annule_plus(
     assert course.fin == MAINTENANT, "le montage doit poser une fin à l'instant pile"
 
     with pytest.raises(CourseNonAnnulableError):
-        await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+        await annuler(
+            sessions_independantes,
+            course_id,
+            telephone=DEPLACEMENT_TELEPHONE,
+            instant_reference=MAINTENANT,
+        )
 
     assert (
         await relire(sessions_independantes, course_id)
@@ -3737,7 +3932,10 @@ async def test_le_creneau_libere_est_reellement_reservable(
         instant_reference=MAINTENANT,
     )
     await annuler(
-        sessions_independantes, premiere.course_id, instant_reference=MAINTENANT
+        sessions_independantes,
+        premiere.course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
     )
 
     seconde = await reserver(
@@ -3950,12 +4148,14 @@ async def test_annuler_rejoue_ne_se_dit_pas_deja_annulee(
     premier = await annuler(
         sessions_independantes,
         course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
         instant_reference=MAINTENANT,
         cle_idempotence="appel-9",
     )
     rejeu = await annuler(
         sessions_independantes,
         course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
         instant_reference=MAINTENANT,
         cle_idempotence="appel-9",
     )
@@ -3964,7 +4164,10 @@ async def test_annuler_rejoue_ne_se_dit_pas_deja_annulee(
     assert rejeu == premier
     # Sans clé, le même second appel décrit une seconde demande, pas un rejeu.
     seconde_demande = await annuler(
-        sessions_independantes, course_id, instant_reference=MAINTENANT
+        sessions_independantes,
+        course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
     )
     assert seconde_demande.deja_annulee is True
 
@@ -3996,6 +4199,7 @@ async def test_une_cle_reemployee_pour_une_autre_operation_est_un_bug(
         await annuler(
             sessions_independantes,
             reservation.course_id,
+            telephone=DEPLACEMENT_TELEPHONE,
             instant_reference=MAINTENANT,
             cle_idempotence="appel-42",
         )
@@ -4278,6 +4482,7 @@ async def test_la_course_visee_par_annuler_entre_dans_l_empreinte(
     await annuler(
         sessions_independantes,
         premiere,
+        telephone=DEPLACEMENT_TELEPHONE,
         instant_reference=MAINTENANT,
         cle_idempotence="appel-9",
     )
@@ -4286,6 +4491,7 @@ async def test_la_course_visee_par_annuler_entre_dans_l_empreinte(
         await annuler(
             sessions_independantes,
             seconde,
+            telephone=DEPLACEMENT_TELEPHONE,
             instant_reference=MAINTENANT,
             cle_idempotence="appel-9",
         )
@@ -4553,7 +4759,10 @@ async def test_reserver_rejoue_ne_confirme_pas_une_course_annulee(
         **args,
     )
     await annuler(
-        sessions_independantes, reservation.course_id, instant_reference=MAINTENANT
+        sessions_independantes,
+        reservation.course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
     )
     assert (
         await relire(sessions_independantes, reservation.course_id)
@@ -4593,7 +4802,12 @@ async def test_deplacer_rejoue_ne_confirme_pas_une_course_annulee(
     await deplacer_vers(
         sessions_independantes, course_id, a(14), cle_idempotence="appel-7"
     )
-    await annuler(sessions_independantes, course_id, instant_reference=MAINTENANT)
+    await annuler(
+        sessions_independantes,
+        course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
+    )
     assert (
         await relire(sessions_independantes, course_id)
     ).statut is StatutCourse.ANNULEE, "le montage doit bien annuler la course"
@@ -4655,6 +4869,7 @@ async def test_annuler_rejoue_reste_servi_malgre_la_course_annulee(
         sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
     )
     args: dict[str, Any] = {
+        "telephone": DEPLACEMENT_TELEPHONE,
         "instant_reference": MAINTENANT,
         "cle_idempotence": "appel-9",
     }
@@ -4709,7 +4924,10 @@ async def test_une_cle_apparue_pendant_la_passe_1_est_relue_sous_le_verrou(
                 **args,
             )
             await annuler(
-                sessions_independantes, jumeau.course_id, instant_reference=MAINTENANT
+                sessions_independantes,
+                jumeau.course_id,
+                telephone=DEPLACEMENT_TELEPHONE,
+                instant_reference=MAINTENANT,
             )
             async with session as ouverte:
                 yield ouverte
@@ -4766,7 +4984,10 @@ async def test_deplacer_relit_aussi_sa_cle_sous_le_verrou(
                 sessions_independantes, course_id, a(14), cle_idempotence="appel-7"
             )
             await annuler(
-                sessions_independantes, course_id, instant_reference=MAINTENANT
+                sessions_independantes,
+                course_id,
+                telephone=DEPLACEMENT_TELEPHONE,
+                instant_reference=MAINTENANT,
             )
             async with session as ouverte:
                 yield ouverte
@@ -4778,6 +4999,7 @@ async def test_deplacer_relit_aussi_sa_cle_sous_le_verrou(
             fabrique_avec_jumeau,
             course_id,
             a(14),
+            telephone=DEPLACEMENT_TELEPHONE,
             settings=reglages(),
             instant_reference=MAINTENANT,
             cle_idempotence="appel-7",
@@ -4994,6 +5216,7 @@ async def test_deux_rejeux_simultanes_ne_deplacent_qu_une_fois(
             fabrique_synchronisee,
             course_id,
             a(14),
+            telephone=DEPLACEMENT_TELEPHONE,
             settings=reglages(),
             instant_reference=MAINTENANT,
             cle_idempotence="appel-7",
@@ -5205,6 +5428,7 @@ async def test_une_cle_d_idempotence_vide_est_une_faute_de_programmation(
         await annuler(
             sessions_independantes,
             course_id,
+            telephone=DEPLACEMENT_TELEPHONE,
             instant_reference=MAINTENANT,
             cle_idempotence=cle,
         )
@@ -5300,3 +5524,736 @@ async def test_un_libelle_borde_d_espaces_reste_la_meme_demande(
 
     assert rejeu == premier, "un espace de bord ne fait pas une autre adresse"
     assert await compter(sessions_independantes, Course) == 1
+
+
+# --- Story 4.0 : la propriété d'une course ----------------------------------
+#
+# Le numéro d'un tiers, jamais celui du propriétaire. Les identifiants de course
+# sont des entiers séquentiels : c'est en les énumérant qu'un appelant atteint
+# les courses des autres, et ces tests-là partent de la même position.
+AUTRE_TELEPHONE = "+33699999999"
+
+
+@respx.mock
+async def test_la_course_d_un_autre_numero_ne_se_deplace_pas(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le premier bras du critère : `deplacer` refuse la course d'autrui.
+
+    Une seule chose varie, le numéro présenté — même course, même heure visée,
+    même montage que le déplacement qui réussit juste au-dessus. Sans la garde,
+    l'appel aboutit et la course d'un tiers change d'heure.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    # Assertion de montage : la course existe et part bien de 10 h. Sans elle,
+    # un refus prouverait seulement qu'il n'y avait rien à déplacer.
+    assert (await relire(sessions_independantes, course_id)).debut == a(10)
+
+    with pytest.raises(CourseIntrouvableError) as refus:
+        await deplacer_vers(
+            sessions_independantes, course_id, a(14), telephone=AUTRE_TELEPHONE
+        )
+
+    assert str(refus.value) == MESSAGE_COURSE_INTROUVABLE
+    assert (await relire(sessions_independantes, course_id)).debut == a(10), (
+        "la course d'autrui ne devait pas bouger"
+    )
+
+
+@respx.mock
+async def test_la_course_d_un_autre_numero_ne_s_annule_pas(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le second bras, et le plus coûteux : annuler la course d'autrui la retire.
+
+    Un déplacement subi se rattrape — la course est toujours là. Une annulation
+    subie fait manquer le taxi, et le client ne l'apprend qu'à l'heure du départ.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+    assert (
+        await relire(sessions_independantes, course_id)
+    ).statut is StatutCourse.PREVUE
+
+    with pytest.raises(CourseIntrouvableError) as refus:
+        await annuler(
+            sessions_independantes,
+            course_id,
+            telephone=AUTRE_TELEPHONE,
+            instant_reference=MAINTENANT,
+        )
+
+    assert str(refus.value) == MESSAGE_COURSE_INTROUVABLE
+    assert (
+        await relire(sessions_independantes, course_id)
+    ).statut is StatutCourse.PREVUE, "la course d'autrui devait rester au planning"
+
+
+@respx.mock
+async def test_le_refus_de_propriete_est_indiscernable_d_une_course_inconnue(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le troisième bras : les deux refus ne se distinguent par rien de dicible.
+
+    Un refus propre — « cette course n'est pas la vôtre » — confirmerait que
+    l'identifiant désigne une course réelle. Comme ils se suivent, il suffirait
+    de compter à partir de 1 pour cartographier le planning de la compagnie.
+
+    La comparaison porte sur la classe **et** sur le message, parce que c'est
+    tout ce que l'appelant reçoit : `_sur_refus_dicible` ne rend que ce texte.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+    inexistante = course_id + 404
+    async with sessions_independantes() as session:
+        assert await session.get(Course, inexistante) is None, (
+            "le montage exige un identifiant qui ne désigne vraiment rien"
+        )
+
+    with pytest.raises(CourseIntrouvableError) as sur_celle_d_autrui:
+        await annuler(
+            sessions_independantes,
+            course_id,
+            telephone=AUTRE_TELEPHONE,
+            instant_reference=MAINTENANT,
+        )
+    with pytest.raises(CourseIntrouvableError) as sur_l_inexistante:
+        await annuler(
+            sessions_independantes,
+            inexistante,
+            telephone=AUTRE_TELEPHONE,
+            instant_reference=MAINTENANT,
+        )
+
+    assert type(sur_celle_d_autrui.value) is type(sur_l_inexistante.value)
+    assert str(sur_celle_d_autrui.value) == str(sur_l_inexistante.value)
+
+
+@respx.mock
+async def test_le_numero_entre_dans_l_empreinte_de_deplacer(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Un rejeu sous la même clé, d'un autre numéro, ne rend pas le résultat d'autrui.
+
+    **Une seule variable : le numéro.** Même clé, même course, même heure visée
+    — sans quoi le `course_id` ou l'heure suffirait à distinguer les deux
+    empreintes, et le test passerait au vert avec un numéro retiré de
+    l'empreinte. C'est le piège relevé trois fois au lot 2.
+
+    Sans le numéro dans l'empreinte, le second appel trouve l'empreinte
+    identique, saute la garde de propriété — la clé se lit avant elle — et rend
+    le `Deplacement` d'autrui : l'agent énonce à un tiers l'heure et le chauffeur
+    d'une course qui n'est pas la sienne.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    premier = await deplacer_vers(
+        sessions_independantes, course_id, a(14), cle_idempotence="appel-7"
+    )
+    assert premier.ancien_debut == a(10), "le montage doit bien avoir déplacé"
+
+    # `match` sur « d'autres arguments » et non sur « idempotence », que les deux
+    # messages de `CleReutiliseeError` portent : c'est l'arbitrage du test frère
+    # sur `course_id`. Sans lui, une régression basculant la comparaison sur
+    # `trace.operation` laisserait ce test vert sur la mauvaise branche.
+    with pytest.raises(FauteAppelantError, match="d'autres arguments"):
+        await deplacer_vers(
+            sessions_independantes,
+            course_id,
+            a(14),
+            telephone=AUTRE_TELEPHONE,
+            cle_idempotence="appel-7",
+        )
+
+
+@respx.mock
+async def test_le_numero_entre_dans_l_empreinte_d_annuler(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Même garde pour `annuler`, et une seule variable : le numéro.
+
+    Sans elle, le rejeu d'un tiers reçoit l'`Annulation` d'autrui — course,
+    horaire et chauffeur compris — sur une course qu'il n'a jamais pu voir.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+    premier = await annuler(
+        sessions_independantes,
+        course_id,
+        telephone=DEPLACEMENT_TELEPHONE,
+        instant_reference=MAINTENANT,
+        cle_idempotence="appel-9",
+    )
+    assert premier.deja_annulee is False, "le montage doit bien avoir annulé"
+
+    # Voir le test frère : « d'autres arguments » désigne la seule branche que
+    # ce montage doit atteindre.
+    with pytest.raises(FauteAppelantError, match="d'autres arguments"):
+        await annuler(
+            sessions_independantes,
+            course_id,
+            telephone=AUTRE_TELEPHONE,
+            instant_reference=MAINTENANT,
+            cle_idempotence="appel-9",
+        )
+
+
+@respx.mock
+async def test_un_espace_de_bord_sur_le_numero_ne_change_pas_le_proprietaire(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """`reserver` normalise déjà le numéro ; la garde doit s'aligner.
+
+    Sinon un numéro dicté avec une espace de bord — ce que produit une
+    recopie — rendrait sa propre course introuvable à son propriétaire.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+
+    deplacement = await deplacer_vers(
+        sessions_independantes,
+        course_id,
+        a(14),
+        telephone=f"  {DEPLACEMENT_TELEPHONE}  ",
+    )
+
+    assert deplacement.course_id == course_id
+
+
+@respx.mock
+async def test_un_espace_de_bord_sur_le_numero_n_empeche_pas_d_annuler(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le même alignement pour `annuler`, et il ne va pas de soi.
+
+    La route REST nettoie déjà le numéro — `Telephone` porte
+    `strip_whitespace=True` —, donc aucun appel HTTP ne peut faire remonter un
+    numéro bordé jusqu'ici : le `strip()` d'`annuler` survivrait à sa propre
+    suppression sans ce test. Il ne sera plus vrai à la façade MCP du lot 5, qui
+    appellera `operations` sans passer par ces modèles.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14)
+    )
+
+    annulation = await annuler(
+        sessions_independantes,
+        course_id,
+        telephone=f"  {DEPLACEMENT_TELEPHONE}  ",
+        instant_reference=MAINTENANT,
+    )
+
+    assert annulation.course_id == course_id
+    assert annulation.deja_annulee is False
+
+
+@respx.mock
+@pytest.mark.parametrize("numero", ["", "   "], ids=["vide", "espaces"])
+@pytest.mark.parametrize("operation", ["deplacer", "annuler"])
+async def test_un_numero_vide_ne_se_dit_pas_au_client(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    operation: str,
+    numero: str,
+) -> None:
+    """Un numéro absent est un bug de l'appelant, pas une nouvelle pour le client.
+
+    Sans cette garde, le numéro vide descend jusqu'à la requête, n'y trouve aucun
+    client et ressort en `CourseIntrouvableError` — un refus **dicible**, que
+    l'agent lit à voix haute : « Je ne retrouve pas cette course dans le
+    planning. » Le client s'entend dire que sa réservation a disparu, alors que
+    l'appelant n'a simplement envoyé aucun numéro.
+
+    `reserver` et `retrouver_courses` tranchent déjà ainsi, chacune avec son
+    message. La façade REST ne peut pas produire le cas — `Telephone` porte
+    `min_length=1` après nettoyage —, mais la façade MCP du lot 5 appellera ces
+    fonctions sans passer par ces modèles.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+
+    with pytest.raises(FauteAppelantError, match="téléphone vide"):
+        if operation == "deplacer":
+            await deplacer_vers(
+                sessions_independantes, course_id, a(14), telephone=numero
+            )
+        else:
+            await annuler(
+                sessions_independantes,
+                course_id,
+                telephone=numero,
+                instant_reference=MAINTENANT,
+            )
+
+
+# --- Story 4.4 : un seul numéro, plusieurs écritures -------------------------
+
+
+@pytest.mark.parametrize(
+    "ecriture",
+    [
+        "0639987654",
+        "+33639987654",
+        "0033639987654",
+        "33639987654",
+        "06 39 98 76 54",
+        "06.39.98.76.54",
+        "(0)6-39-98-76-54",
+        "+33 (0)6 39 98 76 54",
+        "0033 (0)6 39 98 76 54",
+    ],
+    ids=[
+        "national",
+        "international",
+        "double-zero",
+        "sans-prefixe",
+        "espaces",
+        "points",
+        "parentheses-tirets",
+        "zero-de-depart-conserve",
+        "double-zero-et-zero-de-depart",
+    ],
+)
+async def test_toutes_les_ecritures_d_un_numero_retrouvent_la_meme_course(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    ecriture: str,
+) -> None:
+    """La normalisation vaut dans le domaine, pas seulement dans le prompt.
+
+    C'est la décision que la story 4.2 laissait ouverte « avant la 4.4 » : tant
+    qu'elle vivait dans le prompt du nœud d'identification, elle reposait sur le
+    modèle et rien ne la tenait. Un client qui réserve en `0639987654` puis
+    rappelle depuis son téléphone, qui transmettra `+33639987654` (story 8.2),
+    serait un autre client — et la story 4.4 est la première où cela s'entend :
+    l'agent lui dirait qu'il n'a rien réservé.
+
+    Aucun de ces cas ne discrimine l'**ordre** des alternatives du motif : il
+    n'a aucun effet, `fullmatch` revenant en arrière jusqu'à ce que le motif
+    entier s'accorde. Mesuré en les remettant dans l'ordre inverse — les neuf
+    cas restent verts. Ce qu'ils discriminent est la présence de chaque
+    écriture, et c'est tout ce qu'il y a à discriminer.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await poser_course(sessions_independantes, "+33639987654", karim, a(14))
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, ecriture, instant_reference=MAINTENANT
+        )
+
+    assert [course.debut for course in trouvees] == [a(14)]
+
+
+async def test_un_numero_etranger_ne_recoit_pas_d_indicatif_invente(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La limite de la normalisation, énoncée plutôt que subie.
+
+    Les ornements tombent — c'est du nettoyage, pas de l'interprétation —, mais
+    aucun indicatif n'est ajouté ni traduit : `0044…` et `+44…` restent deux
+    numéros distincts. Deviner que le premier désigne le second demanderait de
+    connaître le plan de numérotation de chaque pays, et se tromper donnerait à
+    un appelant les courses d'un autre. Mieux vaut deux écritures séparées qu'un
+    rapprochement inventé.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await poser_course(sessions_independantes, "+442071234567", karim, a(14))
+
+    async with sessions_independantes() as session:
+        avec_espaces = await retrouver_courses(
+            session, "+44 20 7123 4567", instant_reference=MAINTENANT
+        )
+        avec_double_zero = await retrouver_courses(
+            session, "00442071234567", instant_reference=MAINTENANT
+        )
+
+    assert [course.debut for course in avec_espaces] == [a(14)]
+    assert avec_double_zero == ()
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("malforme", "motif"),
+    [
+        # Toutes les fautes sont jouées sur le numéro de fiction du dépôt,
+        # `06 39 98 76 54` — c'est la **forme** de la faute que le test
+        # discrimine, jamais les chiffres. Le paramétrage citait le numéro d'un
+        # appel réel ; le remplacer ne coûte rien et le fichier cesse d'être un
+        # endroit où il se lit.
+        ("+336399876541", r"par « \+33 ».*12 chiffres sur 13 caractères"),
+        ("+3363998765", "malformé"),
+        ("+33", "malformé"),
+        ("0033639987654321", r"par « 0033 »"),
+        # Les cinq suivants passaient au travers de la première garde, qui
+        # n'attrapait que `+33`/`0033` **suivis de chiffres** — point 2 du carnet
+        # E1. Les trois derniers sont des sorties ordinaires d'une transcription
+        # vocale : une lettre pour un chiffre, un O pour un zéro.
+        ("06399876541", r"par « 06 »"),
+        ("063998765", "malformé"),
+        ("+33abc", "malformé"),
+        ("0639987654X", "malformé"),
+        ("06 39 98 76 5O", r"par « 06 ».*9 chiffres sur 10 caractères"),
+    ],
+    ids=[
+        "un-chiffre-de-trop",
+        "un-de-moins",
+        "indicatif-seul",
+        "bien-trop-long",
+        "national-un-de-trop",
+        "national-un-de-moins",
+        "lettres-apres-l-indicatif",
+        "lettre-en-fin",
+        "un-O-pour-un-zero",
+    ],
+)
+async def test_un_numero_annonce_francais_et_malforme_ne_se_dit_pas_au_client(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    malforme: str,
+    motif: str,
+) -> None:
+    """Le cas mesuré du 12 août 2026, sur un appel réel au micro.
+
+    L'agent avait correctement extrait le numéro — la relecture chiffre par
+    chiffre était juste, et `retrouver_courses` avait rendu les deux courses —
+    puis l'a **retapé** en composant l'appel à `deplacer`, avec un chiffre de
+    trop. Dix chiffres après l'indicatif au lieu de neuf :
+    `_numero_valide` ne reconnaissait pas cette forme, la laissait passer
+    telle quelle, aucun client ne correspondait, et le refus qui remontait était
+    `CourseIntrouvableError` — **dicible**, donc lu à voix haute. Le client s'est
+    entendu dire « je ne retrouve pas cette course dans le planning » sur une
+    course bien présente.
+
+    Même raisonnement que la garde du numéro vide de la story 4.0 : ce qui est
+    une faute de l'appelant ne doit pas devenir une nouvelle pour le client. La
+    cause première est traitée ailleurs — le numéro ne se retape plus, il vient
+    de la variable extraite —, mais la façade MCP du lot 5 n'aura pas ce
+    garde-fou-là, et un chiffre de travers ne doit jamais faire disparaître une
+    course.
+
+    **Les cinq derniers cas viennent du point 2 du carnet E1** : la première
+    garde n'attrapait que `+33`/`0033` **suivis de chiffres**, si bien que la
+    faute mesurée dictée en national et tout numéro portant une lettre revenaient
+    par la porte qu'elle ferme. Un « O » pour un zéro n'a rien d'exotique quand
+    la source est une transcription vocale. Ce qui décide est désormais
+    l'annonce, pas la forme du reste.
+
+    **Quatre cas resserrent le motif sur ce que le message affirme**, et pas
+    seulement sur le mot « malformé » — qui ne vient d'aucune des expressions qui
+    le composent. Deux choses y sont tenues, chacune parce qu'une mutation la
+    tuait sans faire tomber un seul test :
+
+    - *le décompte*, qui prétend distinguer « un chiffre de trop » d'« une lettre
+      au milieu » : remplacer le compte de chiffres par la longueur totale
+      laissait les neuf cas verts. Les deux valeurs choisies s'opposent terme à
+      terme, 12/13 contre 9/10 ;
+    - *l'annonce citée*, qui dit à l'appelant ce qui a été reconnu : la remplacer
+      par un littéral laissait tout vert. Les trois annonces possibles — `+33`,
+      `0033`, `0[1-9]` — sont désormais épinglées chacune sur un cas.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+
+    with pytest.raises(FauteAppelantError, match=motif) as faute:
+        await deplacer_vers(
+            sessions_independantes, course_id, a(14), telephone=malforme
+        )
+
+    # Le discriminant : indicible, donc jamais lu au client. Un
+    # `CourseIntrouvableError` passerait `raises` sur le message mais pas ici.
+    assert not isinstance(faute.value, DicibleError)
+
+
+@respx.mock
+async def test_un_numero_etranger_reste_lisible_malgre_la_garde_du_francais(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La garde ne doit pas emporter ce qui n'a jamais prétendu être français.
+
+    Trois annonces la déclenchent : `+33`, `0033`, et un zéro suivi d'un chiffre
+    **non nul**. Ce dernier est sans ambiguïté parce que `00` est le préfixe
+    international : `00442071234567` commence bien par un zéro sans être
+    national, et c'est le second caractère qui tranche. Sans cette distinction,
+    tout numéro international écrit en `00…` serait déclaré « français malformé »,
+    ce qui est faux et refuserait un client réel — c'est ce que ce test tient.
+
+    `33` nu reste hors de la liste : sans `+` ni `00` devant, il peut ouvrir un
+    numéro local ailleurs.
+
+    **Ce que `0[1-9]` coûte, et c'est assumé** : tout numéro étranger dicté en
+    forme nationale est désormais refusé, quelle que soit sa longueur. Un fixe
+    bruxellois, `02 123 45 67`, ressortait tel quel avant — il pouvait donc
+    servir de clé, à condition d'avoir réservé sous la même écriture — et lève
+    maintenant une `FauteAppelantError`. Le cas est éprouvé plus bas, pour que la
+    décision soit figée par un test et non par un commentaire.
+
+    Le compromis se défend : ces numéros ne sont pas appelables depuis la France,
+    et le refus est **indicible** — il remonte à l'appelant, pas au client. La
+    forme qui marche est l'internationale, que ce test couvre.
+
+    **Limite plus ancienne, et de sens inverse** : un numéro local étranger de
+    dix chiffres commençant par `0` — un mobile belge — est pris pour un français
+    et normalisé en `+33…`. C'est `_NUMERO_FRANCAIS` qui le fait, pas la garde,
+    et depuis la story 4.4. Le distinguer demanderait de connaître le plan de
+    numérotation de chaque pays.
+    """
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    await poser_course(sessions_independantes, "+442071234567", karim, a(14))
+
+    async with sessions_independantes() as session:
+        trouvees = await retrouver_courses(
+            session, "+44 20 7123 4567", instant_reference=MAINTENANT
+        )
+        muet = await retrouver_courses(
+            session, "00442071234567", instant_reference=MAINTENANT
+        )
+
+    assert [course.debut for course in trouvees] == [a(14)]
+    assert muet == ()
+
+    # Le prix de `0[1-9]`, figé ici plutôt que laissé au commentaire : un fixe
+    # bruxellois dicté en national s'annonce français sans l'être, et se fait
+    # refuser. Neuf chiffres, donc `_NUMERO_FRANCAIS` n'accorde pas ; `02` suffit
+    # à déclencher la garde. Avant elle, il ressortait tel quel.
+    async with sessions_independantes() as session:
+        with pytest.raises(FauteAppelantError, match="malformé"):
+            await retrouver_courses(
+                session, "02 123 45 67", instant_reference=MAINTENANT
+            )
+
+
+@respx.mock
+async def test_la_propriete_d_une_course_survit_au_changement_d_ecriture(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La garde de la story 4.0 lue à travers la normalisation.
+
+    `retrouver_courses` seul ne suffirait pas à l'établir : c'est `_course` qui
+    porte le prédicat de propriété, et il compare le numéro à sa façon. Un
+    déplacement demandé sous l'écriture nationale sur une course posée en
+    international doit passer — sans quoi l'agent retrouverait la course à
+    l'étape précédente et se verrait refuser de la déplacer, ce qui est le pire
+    des deux : il l'a annoncée au client.
+    """
+    osrm(600.0)
+    karim = (await poser_la_flotte(sessions_independantes))[0]
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+
+    deplacement = await deplacer_vers(
+        sessions_independantes, course_id, a(14), telephone="06 00 00 00 01"
+    )
+
+    assert deplacement.course_id == course_id
+    assert deplacement.debut == a(14)
+
+
+# --- Story 4.5 : ce que la recherche ne sait pas dire -------------------------
+
+
+@respx.mock
+async def test_la_recherche_ne_dit_pas_quand_le_chauffeur_d_une_course_est_libre(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Pourquoi le prompt du retard interdit `chercher_disponibilites`.
+
+    La story 4.5 demande qu'un refus s'accompagne d'une alternative, et jamais
+    d'une alternative inventée. Le réflexe est d'aller la chercher avec l'outil
+    qui rend des créneaux — c'est ce que la docstring de `deplacer` suggère elle
+    aussi (« l'agent enchaînera sur `chercher_disponibilite` »). **Mesuré ici :
+    cet outil répond à une autre question.**
+
+    Il balaye les *heures*, pas les *chauffeurs* : `_premier_disponible` rend le
+    premier libre et la boucle s'arrête dès que l'heure demandée tient. Karim
+    occupé, Sonia libre, la recherche rend donc Sonia à l'heure demandée, une
+    proposition et une seule — et pas un mot sur le moment où Karim, lui, serait
+    libre.
+
+    Or un déplacement **garde son chauffeur**, par décision explicite de
+    `deplacer`. Suivre cette proposition mène donc à un second refus, celui-là
+    provoqué par l'agent : c'est la vérification qui suit, et elle est le vrai
+    sujet du test. Sans elle, la première moitié se lirait comme une curiosité.
+
+    La seconde raison — la recherche compte la course qu'on déplace comme un
+    obstacle — a son test à elle, juste en dessous : ici les cinq heures qui
+    séparent la course du créneau cherché l'empêchent de jouer.
+    """
+    osrm(600.0)
+    karim, _, _ = await poser_la_flotte(sessions_independantes)
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    # Karim recouvre 15 h de plein fouet : le déplacement à cette heure est
+    # impossible pour lui, et pour lui seul.
+    await poser_course(sessions_independantes, "+33699999999", karim, a(14, 40), 40)
+
+    async with sessions_independantes() as session:
+        trouve = await chercher(session, a(15))
+
+    assert trouve.motif is None
+    assert [(p.debut, p.chauffeur_nom) for p in trouve.propositions] == [
+        (a(15), "Sonia")
+    ]
+
+    # Et suivre cette proposition ne déplace rien : le chauffeur ne change pas.
+    with pytest.raises(ConflitCreneauError):
+        await deplacer_vers(
+            sessions_independantes, course_id, trouve.propositions[0].debut
+        )
+
+
+@respx.mock
+async def test_la_recherche_compte_comme_obstacle_la_course_qu_on_veut_deplacer(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La seconde raison d'écarter `chercher_disponibilites`, exercée pour de bon.
+
+    Elle n'a pas de `course_ignoree` — ce paramètre n'existe que pour le
+    déplacement —, donc elle compte la course qu'on cherche à libérer parmi les
+    obstacles de son propre chauffeur. Elle est pessimiste sur le seul chauffeur
+    qui compte ici, et le contre-exemple est direct : **la recherche écarte Karim
+    à 15 h, et `deplacer` y met la course de Karim sans broncher.**
+
+    Le montage : la course du client va de 14 h 45 à 14 h 55 ; le créneau cherché
+    part à 15 h. Repositionnement dix minutes, marge cinq — Karim ne serait libre
+    qu'à 15 h 10 tant qu'on compte cette course-là, et la recherche propose Sonia.
+    `deplacer`, qui l'ignore, ne trouve plus aucune voisine et accepte.
+
+    Le test précédent ne pouvait pas l'établir : sa course est à 10 h, cinq heures
+    avant le créneau, donc jamais contraignante. Retirer `course_ignoree` de
+    `_courses_voisines` l'aurait laissé vert — c'est ici que la clause meurt.
+    """
+    osrm(600.0)
+    karim, _, _ = await poser_la_flotte(sessions_independantes)
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(14, 45)
+    )
+
+    async with sessions_independantes() as session:
+        trouve = await chercher(session, a(15))
+
+    assert [(p.debut, p.chauffeur_nom) for p in trouve.propositions] == [
+        (a(15), "Sonia")
+    ]
+
+    # Le même créneau, le même chauffeur écarté par la recherche — et pourtant
+    # le déplacement passe, parce que l'obstacle était la course elle-même.
+    deplacement = await deplacer_vers(sessions_independantes, course_id, a(15))
+
+    assert deplacement.debut == a(15)
+    assert deplacement.chauffeur_id == karim
+
+
+@respx.mock
+async def test_l_heure_que_le_refus_nomme_n_est_pas_tronquee(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La seule alternative que le prompt du retard a le droit de proposer.
+
+    N'ayant pas d'outil de recherche à cette étape, l'agent tire l'heure de
+    repli du motif lui-même — « ne peut pas être sur place avant 16 h 53 ». Cette
+    phrase n'est donc plus seulement informative : elle est une instruction, et
+    il faut au moins que **l'obstacle qu'elle nomme cesse de s'y opposer**. C'est
+    tout ce qui est vérifié ici ; le test suivant montre que ce n'est pas la même
+    chose qu'« acceptée », et le nom de celui-ci l'a d'abord prétendu.
+
+    Elle ne l'était pas. `heure_parlee` tronque les secondes : disponible à
+    16 h 52 mn 53 s, le refus annonçait « pas avant 16 h 52 », et demander
+    16 h 52 se faisait refuser une seconde fois. Mesuré le 11 août 2026 contre le
+    vrai backend, par l'outil Dograh : « avant 16 h 48 » puis, à 16 h 48, « il lui
+    manque 1 minute ». `_minute_atteignable` arrondit vers le haut.
+
+    L'arithmétique du montage : la course qui gêne finit à 14 h 40 UTC, le
+    repositionnement dure 473 s — sept minutes cinquante-trois —, la marge cinq
+    minutes. Le chauffeur est donc disponible à 14 h 52 mn 53 s UTC, soit
+    16 h 52 mn 53 s à Paris ; la minute atteignable est 16 h 53. Les secondes
+    viennent d'OSRM et non de la course, dont la durée est en minutes pleines :
+    sans elles, la troncature ne se verrait pas et ce test passerait à vide.
+    """
+    osrm(473.0)
+    karim, _, _ = await poser_la_flotte(sessions_independantes)
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    await poser_course(sessions_independantes, "+33699999999", karim, a(14, 30))
+
+    with pytest.raises(ConflitCreneauError) as refus:
+        await deplacer_vers(sessions_independantes, course_id, a(14, 45))
+
+    assert "sur place avant 16 h 53" in str(refus.value)
+
+    # L'autre côté de la borne, sans quoi « 16 h 53 » pourrait être vrai par
+    # hasard : la minute tronquée, elle, est bien refusée. C'est la phrase que
+    # l'agent aurait prononcée avant le correctif.
+    with pytest.raises(ConflitCreneauError):
+        await deplacer_vers(sessions_independantes, course_id, a(14, 52))
+
+    # Et l'heure annoncée aboutit — ici, où elle n'a que cet obstacle-là.
+    deplacement = await deplacer_vers(sessions_independantes, course_id, a(14, 53))
+
+    assert deplacement.debut == a(14, 53)
+
+
+@respx.mock
+async def test_l_heure_que_le_refus_nomme_ne_promet_que_de_lever_son_obstacle(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La borne de la garantie précédente, et elle avait été surestimée.
+
+    `_minute_atteignable` fait que l'heure annoncée n'est plus refusée **par la
+    course précédente**. Elle ne promet rien de plus, et deux textes affirmaient
+    le contraire — la docstring de la fonction (« il faut donc que cette heure-là
+    soit acceptée si on la demande, et c'est ce que cette fonction garantit ») et
+    le prompt du nœud (« la seule heure qu'un motif te donne qui soit acceptée »).
+
+    Contre-exemple : un chauffeur serré entre deux courses. La précédente le rend
+    disponible à 16 h 52 mn 53 s, donc « pas avant 16 h 53 » ; mais à 16 h 53 la
+    course finirait trop tard pour celle de 17 h 10. Le refus revient, sous
+    l'autre forme.
+
+    L'intervalle tenable est ici **vide** — 16 h 52 mn 53 s au plus tôt,
+    16 h 47 mn 07 s au plus tard —, et c'est le vrai enseignement pour l'agent :
+    quand le second refus change de forme, ce n'est pas qu'il a mal choisi
+    l'heure, c'est que la journée du chauffeur n'a pas de place. Reculer comme le
+    dit la règle (b) le ramènerait dans le mur de la règle (a).
+    """
+    osrm(473.0)
+    karim, _, _ = await poser_la_flotte(sessions_independantes)
+    course_id = await poser_course(
+        sessions_independantes, DEPLACEMENT_TELEPHONE, karim, a(10)
+    )
+    await poser_course(sessions_independantes, "+33699999999", karim, a(14, 30))
+    await poser_course(sessions_independantes, "+33699999999", karim, a(15, 10))
+
+    with pytest.raises(ConflitCreneauError) as premier:
+        await deplacer_vers(sessions_independantes, course_id, a(14, 45))
+
+    assert "sur place avant 16 h 53" in str(premier.value)
+
+    with pytest.raises(ConflitCreneauError) as second:
+        await deplacer_vers(sessions_independantes, course_id, a(14, 53))
+
+    # Même course, heure annoncée, et pourtant refus — d'une autre forme.
+    assert "doit prendre en charge un autre client à 17 h 10" in str(second.value)

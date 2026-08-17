@@ -43,7 +43,13 @@ build-backend = "hatchling.build"
 packages = ["backend/src/taxi"]
 
 [tool.pytest.ini_options]
-testpaths = ["backend/tests"]
+# `agent/tests` depuis la story 4.7 : `recreer.py` porte une fonction pure dont
+# une inversion passerait `ruff` et `mypy` au vert et ne se manifesterait qu'au
+# déploiement, par des nœuds sans outils — une panne que le README décrit
+# lui-même comme silencieuse. `pythonpath` parce qu'`agent` n'est pas un paquet
+# installé : il n'a pas à l'être pour un script de déploiement.
+testpaths = ["backend/tests", "agent/tests"]
+pythonpath = ["agent"]
 asyncio_mode = "auto"
 
 [tool.ruff]
@@ -56,7 +62,10 @@ select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "RUF"]
 
 [tool.mypy]
 python_version = "3.12"
-files = ["backend/src"]
+# `agent` depuis la story 4.7 : `recreer.py` est du Python du dépôt, et le
+# laisser hors périmètre en faisait le seul fichier que rien ne vérifiait. L'y
+# soumettre a d'ailleurs trouvé une erreur au premier passage.
+files = ["backend/src", "agent"]
 strict = true
 
 [tool.coverage.run]

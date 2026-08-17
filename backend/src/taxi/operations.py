@@ -16,6 +16,7 @@ accepte une réservation, et ce qu'on répond quand on n'a rien à proposer.
 import hashlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
@@ -616,7 +617,7 @@ async def chercher_disponibilite(
     if heure_souhaitee < instant - RETARD_TOLERE:
         raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
 
-    limite = instant + reglages.horizon_reservation
+    limite = horizon_de_reservation(instant, settings=reglages)
     if heure_souhaitee > limite:
         raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
 
@@ -919,7 +920,7 @@ async def reserver(
     reglages = settings or get_settings()
     cle_idempotence = _cle_valide(cle_idempotence)
 
-    numero = telephone.strip()
+    numero = _numero_valide(telephone)
     nom = prenom.strip()
     if not numero:
         raise FauteAppelantError("téléphone vide : la course serait irretrouvable")
@@ -1035,7 +1036,7 @@ async def reserver(
         # relire `chauffeur` dans une seconde session — le porter détaché n'étant
         # pas une option — pour ne rendre qu'une connexion sur quinze.
         depart_adresse = await rechercher_adresse(
-            depart_dit, settings=reglages, client=client
+            depart_dit, prise_en_charge=True, settings=reglages, client=client
         )
         destination_adresse = await rechercher_adresse(
             destination_dit, settings=reglages, client=client
@@ -1218,6 +1219,7 @@ async def deplacer(
     course_id: int,
     nouvelle_heure: datetime,
     *,
+    telephone: str,
     settings: Settings | None = None,
     client: httpx.AsyncClient | None = None,
     instant_reference: datetime | None = None,
@@ -1229,8 +1231,24 @@ async def deplacer(
     pour en changer le titulaire : lui annoncer que ce sera Sonia parce que Karim
     ne peut plus rendrait le refus invisible, alors que c'est précisément
     l'information que la story demande d'énoncer. Si le chauffeur ne peut pas
-    tenir la nouvelle heure, c'est un refus — l'agent enchaînera sur
-    `chercher_disponibilite` s'il veut proposer autre chose.
+    tenir la nouvelle heure, c'est un refus.
+
+    **Et surtout pas un renvoi vers `chercher_disponibilite`**, que cette
+    docstring a conseillé jusqu'à la story 4.5. Mesuré : cette fonction balaye les
+    heures et rend le *premier chauffeur libre*, pas celui de la course, et
+    s'arrête dès que l'heure demandée tient — Karim occupé, elle rend Sonia à
+    l'heure demandée et rien d'autre. La suivre après un refus mène à un second
+    refus, provoqué par l'appelant :
+    `test_la_recherche_ne_dit_pas_quand_le_chauffeur_d_une_course_est_libre`.
+    Elle ignore de plus `course_ignoree`, donc elle compte comme obstacle la
+    course même qu'on veut libérer, et se trompe alors dans l'autre sens —
+    `test_la_recherche_compte_comme_obstacle_la_course_qu_on_veut_deplacer`
+    l'écarte à 15 h là où celle-ci l'accepte. Deux raisons, deux tests : le
+    premier ne tient pas la seconde, sa course étant à cinq heures du créneau
+    cherché.
+    Ce qui se propose après un refus se tire du motif lui-même, et le
+    prompt du nœud « changement d'horaire » dit, pour chacune de ses trois
+    formes, quelle heure demander — une seule des trois en fournit une.
 
     **Le trajet ne change pas non plus, donc la durée est reprise telle quelle.**
     Départ et destination sont ceux de la course, et OSRM ne modélise pas le
@@ -1274,9 +1292,26 @@ async def deplacer(
     créneau tient —, mais `ancien_debut` vaudrait alors la nouvelle heure, et
     l'agent lirait « votre course de 15 heures est décalée à 15 heures ». La clé
     rend le résultat d'origine, celui qui oppose les deux horaires.
+
+    **`telephone` est ce qui autorise le déplacement (4.0).** Une course qui
+    n'appartient pas au numéro présenté est introuvable, du même refus et du même
+    message qu'un identifiant qui ne désigne rien — voir `_course`. Le paramètre
+    est nommé et sans valeur par défaut : un défaut ferait de l'oubli une garde
+    silencieusement désarmée, là où l'absence lève un `TypeError` au premier
+    appel.
     """
     reglages = settings or get_settings()
     cle_idempotence = _cle_valide(cle_idempotence)
+
+    # Comme dans `reserver`, et pas seulement par symétrie : sans cette garde le
+    # numéro vide descend jusqu'à la requête, n'y trouve aucun client, et
+    # ressort en `CourseIntrouvableError` — dicible, donc lue au client, à qui
+    # l'agent annoncerait la disparition d'une course bien présente.
+    numero = _numero_valide(telephone)
+    if not numero:
+        raise FauteAppelantError(
+            "téléphone vide : aucune course ne peut lui être rattachée"
+        )
 
     # Avant tout `astimezone`, qui sur un instant naïf suppose silencieusement
     # l'heure locale de la machine — deux heures d'écart en été, sur les deux
@@ -1298,7 +1333,16 @@ async def deplacer(
     # les appels réseau que la clé sert justement à ne pas repayer. Et avant
     # `_verifier_bornes`, qui vit dans la passe 1 : sur un rejeu il n'y a rien à
     # écrire, donc rien à borner — voir `reserver` pour le détail.
-    empreinte = _empreinte({"course_id": course_id, "nouvelle_heure": nouvelle_heure})
+    # `telephone` entre dans l'empreinte : sans lui, un rejeu sous la même clé
+    # avec un autre numéro rendrait le résultat mémorisé d'autrui. C'est bien ce
+    # que le client a présenté, pas ce qu'un service en a dérivé.
+    empreinte = _empreinte(
+        {
+            "course_id": course_id,
+            "nouvelle_heure": nouvelle_heure,
+            "telephone": numero,
+        }
+    )
     if cle_idempotence is not None:
         async with fabrique() as relecture:
             connu = await _resultat_memorise(
@@ -1311,7 +1355,7 @@ async def deplacer(
     # Passe 1, hors transaction : c'est celle qui parle à OSRM. Elle refuse tôt,
     # avant d'avoir pris le moindre verrou, et remplit le cache pour la seconde.
     async with fabrique() as lecture:
-        course = await _course_deplacable(lecture, course_id, instant)
+        course = await _course_deplacable(lecture, course_id, numero, instant)
         creneau = _creneau_de(course, nouvelle_heure)
         _verifier_bornes(creneau, instant, reglages)
         chauffeur = await _chauffeur(lecture, course.chauffeur_id)
@@ -1343,7 +1387,7 @@ async def deplacer(
             # Relue et non transportée depuis la passe 1 : entre les deux, elle a
             # pu être annulée, ou déplacée par le pont Google du lot 6. Un objet
             # ORM détaché de sa session dirait l'état d'avant.
-            course = await _course_deplacable(ecriture, course_id, instant)
+            course = await _course_deplacable(ecriture, course_id, numero, instant)
             creneau = _creneau_de(course, nouvelle_heure)
             _verifier_bornes(creneau, instant, reglages)
             chauffeur = await _chauffeur(ecriture, course.chauffeur_id)
@@ -1411,6 +1455,7 @@ async def annuler(
     fabrique: async_sessionmaker[AsyncSession],
     course_id: int,
     *,
+    telephone: str,
     instant_reference: datetime | None = None,
     cle_idempotence: str | None = None,
 ) -> Annulation:
@@ -1468,8 +1513,22 @@ async def annuler(
     aucun réglage et n'ouvre aucune connexion sortante. Les porter pour aligner
     les cinq signatures ferait deux paramètres morts, que le lot 3 croirait
     utiles.
+
+    **`telephone` est ce qui autorise l'annulation (4.0).** Même garde et même
+    refus que dans `deplacer` : une course qui n'appartient pas au numéro
+    présenté est introuvable, mot pour mot. La garde porte ici plus loin que le
+    refus — annuler la course d'autrui la retire du planning pour de bon, là où
+    la déplacer laisse au moins une trace déplaçable.
     """
     cle_idempotence = _cle_valide(cle_idempotence)
+
+    # Voir `deplacer` : un numéro vide ressortirait en refus dicible, et l'agent
+    # annoncerait au client la disparition d'une course qui n'a pas bougé.
+    numero = _numero_valide(telephone)
+    if not numero:
+        raise FauteAppelantError(
+            "téléphone vide : aucune course ne peut lui être rattachée"
+        )
 
     # Avant tout `astimezone`, qui sur un naïf suppose l'heure locale de la
     # machine : la garde « déjà terminée » porterait deux heures à côté en été.
@@ -1479,7 +1538,9 @@ async def annuler(
             "fournir un datetime avec fuseau"
         )
     instant = (instant_reference or maintenant()).astimezone(UTC)
-    empreinte = _empreinte({"course_id": course_id})
+    # Voir `deplacer` : le numéro entre dans l'empreinte, sans quoi un rejeu sous
+    # la même clé avec un autre numéro rendrait l'annulation d'autrui.
+    empreinte = _empreinte({"course_id": course_id, "telephone": numero})
 
     try:
         async with fabrique() as ecriture, transaction_ecriture(ecriture):
@@ -1493,7 +1554,7 @@ async def annuler(
                 )
                 if connu is not None:
                     return connu
-            course = await _course(ecriture, course_id)
+            course = await _course(ecriture, course_id, numero)
             # Avant la garde sur l'heure, et non après : une course annulée le
             # reste quoi qu'il arrive, et le client qui rappelle le lendemain
             # doit s'entendre confirmer son annulation — pas « cette course est
@@ -1566,7 +1627,7 @@ async def retrouver_courses(
     `db.transaction_ecriture` l'exigeant vierge. Vérifié — sans session neuve,
     l'appel lève `InvalidRequestError`.
     """
-    numero = telephone.strip()
+    numero = _numero_valide(telephone)
     if not numero:
         raise FauteAppelantError("téléphone vide : il n'y a personne à retrouver")
 
@@ -1699,7 +1760,7 @@ async def _chauffeur_propose(
 
 
 async def _course_deplacable(
-    session: AsyncSession, course_id: int, instant: datetime
+    session: AsyncSession, course_id: int, numero: str, instant: datetime
 ) -> Course:
     """Charge la course à déplacer, ou dit au client pourquoi elle ne l'est pas.
 
@@ -1713,7 +1774,7 @@ async def _course_deplacable(
     `TERMINEE`, et s'y fier laisserait déplacer une course d'avant-hier restée
     `PREVUE`. C'est l'heure qui tranche, le statut qui distingue le motif.
     """
-    course = await _course(session, course_id)
+    course = await _course(session, course_id, numero)
     if course.statut is StatutCourse.ANNULEE:
         raise CourseNonDeplacableError(MESSAGE_COURSE_ANNULEE)
     if course.statut is StatutCourse.TERMINEE or course.fin <= instant:
@@ -1731,8 +1792,11 @@ def _cle_valide(cle_idempotence: str | None) -> str | None:
        sans rapport l'auraient partagée ;
     2. `"appel-42"` et `"appel-42 "` sont deux clés distinctes. Rendre la valeur
        nettoyée au lieu de la seule décision évite qu'un espace de bord pose la
-       deuxième course que la clé existe pour empêcher. `reserver` normalise déjà
-       `telephone`, `prenom` et les deux libellés d'adresse de la même façon.
+       deuxième course que la clé existe pour empêcher. `reserver` nettoie déjà
+       `prenom` et les deux libellés d'adresse de la même façon ; `telephone`,
+       lui, passe par `_numero_valide`, qui va plus loin — la story 4.4 en a fait
+       une clé de propriété, et un espace de bord n'était plus le seul écart à
+       craindre.
 
     La clé voyage dans le **corps** de la demande, pas dans un en-tête : les
     façades la reçoivent comme un champ ordinaire, et c'est aussi bien — un
@@ -1751,6 +1815,113 @@ def _cle_valide(cle_idempotence: str | None) -> str | None:
             "deux demandes sans rapport"
         )
     return nettoyee
+
+
+# Ce qui orne un numéro sans le composer. `\s` plutôt qu'une liste d'espaces :
+# il couvre l'insécable et l'espace fine, que produisent les numéros recopiés
+# depuis une page web — et aucune de ces trois-là ne se distingue d'une espace
+# ordinaire dans le source, ce qui rend la liste explicite illisible autant
+# qu'incomplète.
+_ORNEMENTS = re.compile(r"[\s.\-/()]")
+
+# Les écritures d'un même numéro français.
+#
+# Les trois variantes en « …0 » sont le zéro de départ conservé derrière
+# l'indicatif, l'écriture « +33 (0)6 39 … » des papiers à en-tête. Sans elles,
+# les parenthèses tombent avec les autres ornements et il reste `+330639987654`,
+# soit dix chiffres après l'indicatif : le numéro ressortirait tel quel, donc
+# distinct de lui-même écrit autrement — précisément ce que cette fonction
+# existe pour empêcher.
+#
+# **L'ordre des alternatives ne veut rien dire ici**, et le premier jet de ce
+# commentaire affirmait le contraire — que « 0033 » devait précéder « 0 », sans
+# quoi le préfixe court gagnerait et laisserait douze chiffres. C'est vrai d'un
+# modèle qui applique la règle une fois ; c'est faux d'un moteur d'expressions
+# régulières, qui revient en arrière jusqu'à ce que le motif entier s'accorde.
+# Mesuré : les sept alternatives remises dans l'ordre inverse laissent les neuf
+# cas de test verts. Ce qui tranche est la longueur totale, pas le préfixe
+# essayé d'abord.
+_NUMERO_FRANCAIS = re.compile(r"(?:\+330|00330|330|\+33|0033|33|0)(\d{9})")
+
+# Ce qui **s'annonce** français, quelle que soit la suite.
+#
+# Trois formes, et l'annonce seule est testée — pas la forme entière. Le premier
+# jet exigeait `(\+33|0033)(\d*)` en `fullmatch`, ce qui laissait passer tout ce
+# qui n'était pas fait de chiffres : `+33abc` et `+33639987654z` — un O pour un
+# zéro, sortie ordinaire d'une transcription vocale — n'accordaient ni ici ni sur
+# `_NUMERO_FRANCAIS`, ressortaient tels quels, et redevenaient le
+# `CourseIntrouvableError` **dicible** que cette garde existe pour empêcher.
+#
+# `0[1-9]` est ajouté pour la même raison, et il est sans ambiguïté : `00` est le
+# préfixe international, donc un zéro suivi d'un chiffre non nul ne peut être
+# qu'un national français. C'est ce que le premier jet avait écarté à tort — son
+# commentaire disait « `0` ouvre aussi bien un national qu'un `00` », vrai du
+# seul caractère `0`, faux dès qu'on regarde le suivant. Sans lui, la faute
+# mesurée le 12 août — un chiffre de trop — passait au travers dès qu'elle était
+# dictée en national plutôt qu'en international.
+#
+# `33` nu reste hors de la liste, lui : sans `+` ni `00` devant, il peut ouvrir
+# un numéro local ailleurs. `_NUMERO_FRANCAIS` l'accepte quand la forme est
+# complète, et c'est tout ce qu'on peut en dire sans deviner.
+_ANNONCE_FRANCAISE = re.compile(r"\+33|0033|0[1-9]")
+
+
+def _numero_valide(telephone: str) -> str:
+    """Ramène un numéro français à `+33` suivi de neuf chiffres.
+
+    **La normalisation appartient au domaine, pas au prompt de l'agent.** Depuis
+    la story 4.0 le numéro est la clé de propriété d'une course, et la
+    comparaison se fait par égalité exacte de chaîne : un client qui réserve en
+    `0639987654` puis rappelle depuis son téléphone, qui transmettra
+    `+33639987654` (story 8.2), serait un autre client — ses courses
+    introuvables, et l'agent lui dirait qu'il n'a rien réservé.
+
+    Tant que la règle vivait dans le prompt, elle reposait sur le modèle et
+    n'était pas testable. C'est la décision que la story 4.2 laissait ouverte
+    « avant la 4.4 », première story à retrouver une course par le numéro ; elle
+    est tranchée ici, où elle vaut aussi pour la façade MCP du lot 5.
+
+    Ce qui n'est pas un numéro français ressort **débarrassé de ses ornements et
+    rien de plus** : lui inventer un indicatif serait pire que de laisser deux
+    écritures distinctes. Le vide ressort vide — chaque opération a son propre
+    refus à formuler, et il n'a pas à être uniformisé ici.
+
+    **Sauf ce qui s'annonce français sans l'être.** Un numéro qui commence par
+    `+33`, `0033` ou par un zéro suivi d'un chiffre non nul, et qui n'a pas la
+    forme complète, est une faute de l'appelant — pas un fait sur le client.
+    Laissé passer, il ne correspond à personne et ressort en
+    `CourseIntrouvableError` — un refus **dicible**, donc lu à voix haute : « je
+    ne retrouve pas cette course dans le planning », sur une course qui existe.
+    C'est la même raison que la garde du numéro vide de la story 4.0, et le cas
+    est arrivé : mesuré le 12 août 2026 sur un appel réel, l'agent avait
+    correctement extrait le numéro puis l'avait retapé avec un chiffre de trop en
+    composant l'appel à `deplacer`. Le client s'est entendu dire que sa course
+    n'existait pas.
+
+    **Le premier jet de cette garde ne fermait que la moitié la moins probable**,
+    et c'est le point 2 du carnet E1 : il n'attrapait que `+33`/`0033` suivis de
+    chiffres, si bien que la même faute dictée en national, et tout numéro
+    portant une lettre, passaient au travers pour revenir par la porte que la
+    garde ferme. Ce qui décide est **l'annonce**, pas la forme du reste : dès
+    qu'un numéro se présente comme français, ne pas lui trouver ses dix chiffres
+    est une faute, quelle qu'en soit la cause.
+    """
+    nettoye = _ORNEMENTS.sub("", telephone)
+    francais = _NUMERO_FRANCAIS.fullmatch(nettoye)
+    if francais is not None:
+        return f"+33{francais.group(1)}"
+    annonce = _ANNONCE_FRANCAISE.match(nettoye)
+    if annonce is not None:
+        # Le numéro lui-même ne va pas au message : celui-ci part au journal, et
+        # y verser une donnée personnelle de plus n'aide personne à corriger. Le
+        # compte de chiffres suffit à distinguer « un de trop » de « une lettre
+        # au milieu », qui sont les deux fautes observées.
+        chiffres = sum(caractere.isdigit() for caractere in nettoye)
+        raise FauteAppelantError(
+            f"numéro annoncé français par « {annonce.group(0)} » mais malformé : "
+            f"{chiffres} chiffres sur {len(nettoye)} caractères"
+        )
+    return nettoye
 
 
 async def _refuser_si_rejeu_perime(
@@ -1788,14 +1959,31 @@ async def _refuser_si_rejeu_perime(
         raise RejeuPerimeError(MESSAGE_REJEU_PERIME)
 
 
-async def _course(session: AsyncSession, course_id: int) -> Course:
-    """Charge une course, ou dit au client qu'elle n'existe pas.
+async def _course(session: AsyncSession, course_id: int, numero: str) -> Course:
+    """Charge la course de ce numéro, ou dit au client qu'elle n'existe pas.
 
     Séparé de `_course_deplacable` parce qu'`annuler` a besoin du chargement et
     de ce refus-là, mais pas des deux gardes qui suivent : une course annulée lui
     est un succès, pas une impasse.
+
+    **La propriété se filtre dans la requête, pas après le chargement.** Charger
+    par clé primaire puis comparer `client_id` donnerait le même refus, mais deux
+    états y sont confondus : la course d'autrui et la course inexistante. Le
+    prédicat les rend indistinguables jusque dans le plan d'exécution — il n'y a
+    pas de branche où la ligne d'autrui a été lue.
+
+    **Le refus est celui de « course introuvable », mot pour mot.** Un refus
+    propre — « cette course n'est pas la vôtre » — confirmerait à l'appelant que
+    l'identifiant désigne une course réelle, et les identifiants sont des entiers
+    séquentiels : il suffirait de compter pour cartographier le planning. Ce que
+    l'agent dit du numéro qu'on lui a présenté ne doit pas dépendre de ce qui
+    existe derrière.
     """
-    course = await session.get(Course, course_id)
+    course = await session.scalar(
+        select(Course)
+        .join(Client, Course.client_id == Client.id)
+        .where(Course.id == course_id, Client.telephone == numero)
+    )
     if course is None:
         raise CourseIntrouvableError(MESSAGE_COURSE_INTROUVABLE)
     return course
@@ -1998,7 +2186,7 @@ def _verifier_bornes_du_depart(
     """
     if debut < instant - RETARD_TOLERE:
         raise HeurePasseeError(MESSAGE_HEURE_PASSEE)
-    if debut > instant + reglages.horizon_reservation:
+    if debut > horizon_de_reservation(instant, settings=reglages):
         raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
 
 
@@ -2039,6 +2227,35 @@ async def _client(session: AsyncSession, telephone: str, prenom: str) -> Client:
     session.add(nouveau)
     await session.flush()
     return nouveau
+
+
+def horizon_de_reservation(
+    instant: datetime | None = None, *, settings: Settings | None = None
+) -> datetime:
+    """L'instant au-delà duquel aucune réservation n'est acceptée.
+
+    Publique, et c'est tout son intérêt : la règle « jusqu'à quand on accepte une
+    réservation » relève du commerce, donc de ce module, et une façade qui la
+    recalculerait en ferait une seconde version — ce que les conventions du
+    projet nomment un bug de conception. `api.py` la lisait pour son
+    `/maintenant` ; il l'appelle désormais.
+
+    **L'addition se fait en UTC, et c'est le fond du problème.** Ajouter un
+    `timedelta` à un instant porté par un fuseau à heure d'été fait de
+    l'arithmétique en heure MURALE : les deux copies avaient divergé exactement
+    là, la façade additionnant sur un instant déjà converti en heure de la
+    compagnie. Mesuré — le 20 octobre 2026 à 12 h UTC, `/maintenant` annonçait
+    une borne à 14 h quand la garde refusait au-delà de 13 h, une heure de fausse
+    promesse au passage à l'heure d'hiver ; et une heure de pessimisme au
+    printemps, dans l'autre sens. C'est la faute que `chercher_disponibilite`
+    documente comme mesurée sur ses candidats, reproduite à la frontière.
+
+    L'instant rendu est en UTC comme tout ce qui circule ici. La conversion vers
+    l'heure de la compagnie appartient à la façade, au moment de le dire.
+    """
+    reglages = settings or get_settings()
+    depuis = (instant or maintenant()).astimezone(UTC)
+    return depuis + reglages.horizon_reservation
 
 
 def _message_horizon(jours: int) -> str:

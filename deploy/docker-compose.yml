@@ -1,0 +1,297 @@
+# Pile Dograh en local — story 4.1.
+#
+# Dograh se configure, il ne s'écrit pas (PLAN.md, D1). Ce fichier est donc
+# dérivé de celui que le projet publie, et non inventé. La source est figée sur
+# la révision d'où viennent les écarts ci-dessous, et non sur `main` :
+# https://raw.githubusercontent.com/dograh-hq/dograh/3e916413064d9798fcf71b6bf94451973587debb/docker-compose.yaml
+# (dépôt `dograh-hq/dograh`, commit `3e91641` du 10 août 2026).
+#
+# Le SHA n'est pas décoratif : `main` bouge, et sans point de comparaison figé,
+# celui qui resynchronisera ne pourra pas distinguer un de nos écarts d'un
+# changement survenu en amont entre-temps. C'est précisément « l'écart perdu au
+# prochain relevé » que cette liste existe pour empêcher. Resynchroniser, c'est
+# donc diffuser l'amont entre ce SHA et le nouveau, puis rejouer nos écarts —
+# et remplacer ce SHA par le nouveau.
+#
+# Les cinq services ci-dessous sont **exactement** ceux que l'amont démarre sans
+# profil, c'est-à-dire ce que lève un `docker compose up` local : `postgres`,
+# `redis`, `minio`, `api`, `ui`. Rien de ce qui tourne par défaut n'a été retiré.
+#
+# Sept écarts avec l'amont, et la liste est exhaustive : resynchroniser, c'est
+# rejouer ces sept-là sur le fichier amont. Un écart absent de cette liste est un
+# écart perdu au prochain relevé — l'amont le réécrase, et personne ne le voit
+# partir.
+#
+# 1. **Quatre services gardés par un profil sont retirés** — `dograh-init`
+#    (profils `remote`, `local-turn`), `nginx` (`remote`), `coturn` (`remote`,
+#    `local-turn`) et `cloudflared` (`tunnel`). Aucun ne démarre sans son profil,
+#    donc aucun ne participe au démarrage local. `dograh-init` n'est pas un
+#    service d'amorçage — il ne fait ni migration ni création de bucket : il rend
+#    la configuration nginx et coturn, et c'est pourquoi il est gardé par ces
+#    profils-là. Il monte `./scripts`, `./deploy` et `./certs`, trois chemins
+#    absents de ce dépôt : les garder laisserait des montages cassés à qui
+#    activerait un profil. Le jour où la mise en ligne les réclame, ils se
+#    reprennent en amont avec les fichiers qui vont avec — story 8.1.
+#    Conséquence observée au premier démarrage, et sans gravité : `api`
+#    journalise « Error connecting to cloudflared: Cannot connect to host
+#    cloudflared:2000 ». Il cherche un tunnel pour en déduire une URL publique,
+#    et il n'y en a pas. Rien à corriger en local — cette URL ne sert qu'aux
+#    appels entrants, donc à la téléphonie du lot 8.
+#    Le rythme du message n'est pas celui d'une minuterie de l'amont mais celui
+#    de `healthcheck.interval` du service `api`, ici 30 s : dans les journaux,
+#    l'avertissement et la ligne d'accès `GET /api/v1/health` portent le même
+#    horodatage à la milliseconde, l'avertissement d'abord — la recherche de
+#    tunnel a lieu pendant le traitement de la sonde. Espacer l'intervalle
+#    espace donc le bruit — tant que `cloudflared` reste hors de la pile, car le
+#    reprendre en 8.1 fera résoudre `cloudflared:2000` et supprimera le message
+#    à la source.
+# 2. **Publication restreinte à la boucle locale** pour `postgres`, `redis`,
+#    `api` et `ui`, que l'amont publie sur toutes les interfaces. Ils portent des
+#    transcriptions d'appels et des numéros de clients, et rien hors de la
+#    machine n'a à les joindre — la pile communique par `app-network`. Le
+#    panneau `ui` est le plus exposant des quatre, pas le moins : c'est lui qui
+#    affiche ces transcriptions, et `ENABLE_SIGNUP` vaut `true`.
+#    `minio` n'est pas de la liste : l'amont le restreint déjà lui-même.
+# 3. **Quatre secrets de plus sont exigés** (`:?`) — `POSTGRES_PASSWORD`,
+#    `REDIS_PASSWORD`, `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` —, là où l'amont
+#    retombe sur des valeurs par défaut publiques. Cela porte à cinq le nombre de
+#    secrets obligatoires, le cinquième étant `OSS_JWT_SECRET`, que l'amont
+#    exigeait déjà. `:-` couvre aussi la chaîne vide : avec un `.env` déclaré
+#    vide comme le veut ce dépôt, `postgres`/`redissecret` s'appliqueraient en
+#    silence.
+# 4. **`extra_hosts` ajouté sur `api`.** `host.docker.internal` n'est fourni
+#    d'office que par Docker Desktop ; sous Docker Engine pour Linux, qui est la
+#    cible ici, le nom ne se résout pas et l'appel au backend échouerait sur le
+#    DNS — un symptôme qui ne désigne pas sa cause.
+# 5. **Télémétrie coupée**, et la clé PostHog que l'amont code en dur n'est pas
+#    reprise : ce qui transite ici, ce sont des conversations de clients réels.
+# 6. **Coturn désactivé** (`ENABLE_COTURN=false`) : en local, navigateur et
+#    conteneurs sont sur la même machine, il n'y a pas de NAT à traverser.
+# 7. **`container_name: minio` retiré**, le seul que l'amont fixait. Un nom
+#    global interdit de lever la pile deux fois, et un conteneur `minio` laissé
+#    par un autre projet ferait échouer le démarrage sur un conflit de nom qui
+#    ne désigne pas cette pile. Voir le commentaire du service.
+#
+# `OSS_JWT_SECRET` en `:?` n'est **pas** un écart — c'est ce que fait l'amont, et
+# c'est ce qui fait échouer le démarrage avec son motif quand il manque.
+#
+# Attention au critère de la story : `docker compose up` **seul ne suffit pas**.
+# L'amont fournit `start_docker.sh`, dont le rôle est d'engendrer le `.env`
+# (`OSS_JWT_SECRET`, `REDIS_PASSWORD`, identifiants MinIO et Postgres) avant
+# d'appeler Compose. Ici, ces variables sont déclarées dans `.env.example` et
+# c'est `.env` qui les porte, comme tout le reste du dépôt — voir le README de
+# `deploy/` pour la marche à suivre.
+#
+# Le panneau de test est sur http://localhost:3010 une fois la pile levée.
+# Le backend de ce dépôt, lui, tourne sur l'hôte et non dans cette pile :
+# `DOGRAH_BACKEND_BASE_URL` le désigne par `host.docker.internal:8080`.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: postgres
+      # Changer ce mot de passe sur une installation existante ne réencode pas
+      # la base : il est scellé dans le volume au premier démarrage.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD doit être renseigné — voir .env.example}"
+      POSTGRES_DB: postgres
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    networks:
+      - app-network
+
+  redis:
+    image: redis:7
+    ports:
+      - "127.0.0.1:6379:6379"
+    command: >
+      --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD doit être renseigné — voir .env.example}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 3s
+      timeout: 10s
+      retries: 10
+    networks:
+      - app-network
+
+  minio:
+    image: minio/minio
+    # Pas de `container_name` — écart 7 de l'en-tête. Compose nomme les quatre
+    # autres, il nomme celui-ci aussi.
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:?MINIO_ROOT_USER doit être renseigné — voir .env.example}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD doit être renseigné — voir .env.example}"
+      MINIO_API_CORS_ALLOW_ORIGIN: "*"
+    ports:
+      # Explicitement sur la boucle locale : l'amont fait de même, et un stockage
+      # d'enregistrements d'appels n'a rien à écouter sur toutes les interfaces.
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app-network
+
+  api:
+    image: ${REGISTRY:-dograhai}/dograh-api:latest
+    environment:
+      ENVIRONMENT: "${ENVIRONMENT:-local}"
+      LOG_LEVEL: "INFO"
+      ENABLE_SIGNUP: "${ENABLE_SIGNUP:-true}"
+
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
+      PUBLIC_HOST: "${PUBLIC_HOST:-}"
+      BACKEND_API_ENDPOINT: "${BACKEND_API_ENDPOINT:-}"
+
+      DATABASE_URL: "postgresql+asyncpg://postgres:${POSTGRES_PASSWORD}@postgres:5432/postgres"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379"
+
+      ENABLE_AWS_S3: "${ENABLE_AWS_S3:-false}"
+      AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:-}"
+      AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY:-}"
+      AWS_SESSION_TOKEN: "${AWS_SESSION_TOKEN:-}"
+      S3_BUCKET: "${S3_BUCKET:-}"
+      S3_REGION: "${S3_REGION:-us-east-1}"
+      S3_ENDPOINT_URL: "${S3_ENDPOINT_URL:-}"
+      S3_SIGNATURE_VERSION: "${S3_SIGNATURE_VERSION:-}"
+      S3_ADDRESSING_STYLE: "${S3_ADDRESSING_STYLE:-}"
+
+      MINIO_ENDPOINT: "minio:9000"
+      MINIO_PUBLIC_ENDPOINT: "${MINIO_PUBLIC_ENDPOINT:-}"
+      MINIO_ACCESS_KEY: "${MINIO_ROOT_USER}"
+      MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD}"
+      MINIO_BUCKET: "voice-audio"
+      MINIO_SECURE: "false"
+
+      FASTAPI_WORKERS: "${FASTAPI_WORKERS:-1}"
+      FORWARDED_ALLOW_IPS: "*"
+
+      # Coturn n'est pas dans cette pile : en local, le navigateur et les
+      # conteneurs sont sur la même machine, il n'y a pas de NAT à traverser.
+      # `ENABLE_COTURN` est l'écart 6, et lui seul. `TURN_HOST`, `TURN_SECRET`,
+      # `FORCE_TURN_RELAY` et `SERVER_IP` sont passées comme en amont — trois à
+      # vide, `FORCE_TURN_RELAY` à `false` — et ne sont pas simplement omises :
+      # une variable absente et une variable vide ne sont pas la même chose pour
+      # du code qui la lirait sans défaut. Aucune de ces quatre n'est un écart.
+      # Elles sont nommées et non comptées « à partir d'ici » : un décompte
+      # relatif se périme à la première ligne insérée, et il s'est déjà périmé
+      # deux fois sur ce commentaire.
+      ENABLE_COTURN: "false"
+      TURN_HOST: "${TURN_HOST:-}"
+      TURN_SECRET: "${TURN_SECRET:-}"
+      FORCE_TURN_RELAY: "${FORCE_TURN_RELAY:-false}"
+      SERVER_IP: "${SERVER_IP:-}"
+
+      OSS_JWT_SECRET: "${OSS_JWT_SECRET:?OSS_JWT_SECRET doit valoir un secret fort — voir .env.example}"
+
+      TELEPHONY_WS_TOKEN_SECRET: "${TELEPHONY_WS_TOKEN_SECRET:-}"
+      TELEPHONY_WS_TOKEN_ENFORCE: "${TELEPHONY_WS_TOKEN_ENFORCE:-false}"
+
+      # Télémétrie coupée par défaut, à l'inverse de l'amont : ce qui transite
+      # ici, ce sont des conversations de clients réels. La clé PostHog que
+      # l'amont code en dur n'est pas reprise — c'est le seul endroit où une
+      # variable est réellement absente et non vide, et le premier démarrage est
+      # ce qui le confirmera.
+      ENABLE_TELEMETRY: "${ENABLE_TELEMETRY:-false}"
+    # Le backend de ce dépôt tourne sur l'hôte, pas dans cette pile, et le nœud
+    # « HTTP API tool » de Dograh l'appelle par `DOGRAH_BACKEND_BASE_URL`, soit
+    # `host.docker.internal:8080`. Ce nom n'est fourni d'office que par Docker
+    # Desktop : sous Docker Engine pour Linux il faut le déclarer, sans quoi
+    # l'appel échoue sur « Name or service not known » — une panne DNS, là où on
+    # cherchera un 4xx du backend. `host-gateway` est résolu par Docker.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'python -c "import urllib.request; urllib.request.urlopen(''http://localhost:8000/api/v1/health'').read()"',
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    networks:
+      - app-network
+
+  ui:
+    image: ${REGISTRY:-dograhai}/dograh-ui:latest
+    environment:
+      HOSTNAME: "0.0.0.0"
+      BACKEND_URL: "${BACKEND_URL:-http://api:8000}"
+      NODE_ENV: "oss"
+      ENABLE_TELEMETRY: "${ENABLE_TELEMETRY:-false}"
+    ports:
+      # Boucle locale comme les quatre autres, et pour une raison plus forte :
+      # c'est ce panneau qui affiche les transcriptions et les enregistrements
+      # d'appels, et `ENABLE_SIGNUP` vaut `true` par défaut — ouvert au réseau,
+      # n'importe qui s'y crée un compte. Le navigateur du poste y accède pareil.
+      # Un essai depuis un téléphone du réseau local se fait en ouvrant ce port
+      # sciemment, et alors `ENABLE_SIGNUP=false` dans `.env` devient la première
+      # chose à poser.
+      - "127.0.0.1:3010:3010"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget --no-verbose --tries=1 --spider http://127.0.0.1:3010 || exit 1",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    networks:
+      - app-network
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio-data:
+    driver: local
+
+networks:
+  app-network:
+    driver: bridge
+    # Sous-réseau figé, et ce n'est pas de la coquetterie. Le backend de ce dépôt
+    # tourne sur l'hôte, derrière un pare-feu qui doit laisser entrer les paquets
+    # venus d'ici — deux règles `ufw` portant sur des plages précises. Laissé à
+    # Docker, ce réseau prend la première plage libre : un `down` puis `up` peut
+    # le déplacer en 172.19, et les règles deviennent muettes sans rien dire. Le
+    # symptôme est alors une expiration des outils de l'agent au bout de leur
+    # délai, qui ne désigne pas le pare-feu.
+    # Prend effet à la recréation du réseau, pas sur une pile déjà levée.
+    ipam:
+      config:
+        - subnet: 172.18.0.0/16

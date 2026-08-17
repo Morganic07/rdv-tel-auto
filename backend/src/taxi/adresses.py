@@ -43,6 +43,18 @@ LONGUEUR_MINIMALE_REQUETE = 3
 # confirmait, et le taxi partait au centre géographique de la ville.
 GRANULARITES_IMPRECISES = frozenset({"municipality", "locality"})
 
+# La voie, elle, est une adresse — mais pas un point où attendre quelqu'un. La
+# BAN la rend sous ce type quand la demande ne portait aucun numéro, et aussi
+# quand elle rattache un lieu nommé à la voie qui porte son nom : « gare de
+# lyon » devient « Rue de Lyon ». Deux traitements en découlent, et ils sont
+# distincts :
+#   - un seuil de score plus exigeant, parce que c'est le score qui sépare la
+#     bonne voie de la voie rattachée par son nom ;
+#   - le doute systématique lorsqu'il s'agit d'un point de prise en charge,
+#     parce qu'aucun score ne dira jamais où attendre dans une rue d'un
+#     kilomètre.
+GRANULARITE_VOIE = "street"
+
 # Ces deux phrases sont lues à voix haute au client. Elles sont posées ici parce
 # qu'elles servent chacune à deux endroits : laissées en double, elles finiraient
 # par diverger et le client entendrait deux formulations pour un même incident.
@@ -84,6 +96,7 @@ class Adresse:
 async def rechercher_adresse(
     requete: str,
     *,
+    prise_en_charge: bool = False,
     settings: Settings | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> Adresse:
@@ -94,6 +107,18 @@ async def rechercher_adresse(
     `ServiceAdressesIndisponibleError` si elle ne répond pas ou répond de
     travers. Aucune de ces situations ne rend d'adresse approximative : une
     course posée sur une mauvaise adresse est pire qu'une course non posée.
+
+    **`prise_en_charge` dit que cette adresse-ci est celle où le taxi attend.**
+    C'est la seule différence entre les deux bouts d'une course, et elle est
+    réelle : déposer quelqu'un « place de la République » se conçoit, l'y prendre
+    non — la place fait deux cents mètres. Une voie rendue sans numéro devient
+    donc douteuse ici, et seulement ici. L'appelant est le seul à savoir lequel
+    des deux bouts il demande ; ce drapeau est ce qui le lui fait dire.
+
+    Mesuré sur un appel réel : « douze rue du Faubourg Saint-Antoine » a été
+    posé en base sous « Rue du Faubourg Saint-Antoine 75011 Paris », sans le
+    numéro et dans le mauvais arrondissement, avec un score de 0,98. Rien dans
+    la réponse ne le signalait, et le client a confirmé la relecture.
     """
     reglages = settings or get_settings()
     texte = requete.strip()
@@ -111,7 +136,7 @@ async def rechercher_adresse(
     else:
         charge = await _interroger(client, url, parametres)
 
-    return _lire_reponse(charge, texte, reglages.ban_score_minimum)
+    return _lire_reponse(charge, texte, reglages, prise_en_charge=prise_en_charge)
 
 
 async def _interroger(
@@ -156,7 +181,9 @@ def _texte(proprietes: dict[str, Any], cle: str) -> str:
     return str(proprietes.get(cle) or "")
 
 
-def _lire_reponse(charge: Any, requete: str, seuil: float) -> Adresse:
+def _lire_reponse(
+    charge: Any, requete: str, reglages: Settings, *, prise_en_charge: bool
+) -> Adresse:
     """Extrait la première correspondance d'une FeatureCollection GeoJSON."""
     features = charge.get("features") if isinstance(charge, dict) else None
     if not isinstance(features, list):
@@ -220,6 +247,11 @@ def _lire_reponse(charge: Any, requete: str, seuil: float) -> Adresse:
         _journal.warning("BAN : coordonnée inexploitable pour %r (%s)", requete, erreur)
         raise ServiceAdressesIndisponibleError(MESSAGE_REPONSE_ILLISIBLE) from erreur
 
+    # Le seuil dépend de la granularité : une voie doit ressembler bien mieux à
+    # ce qui a été dicté qu'un numéro, parce que c'est le seul écart qui sépare
+    # « place de la République » du « Rue de Lyon » rendu pour « gare de Lyon ».
+    voie = granularite == GRANULARITE_VOIE
+    seuil = reglages.ban_score_minimum_voie if voie else reglages.ban_score_minimum
     # Strictement inférieur : le seuil est le score le plus bas encore accepté,
     # « en dessous de ce score » dit .env.example.
     sous_le_seuil = score < seuil
@@ -232,10 +264,20 @@ def _lire_reponse(charge: Any, requete: str, seuil: float) -> Adresse:
     if not granularite:
         _journal.warning("BAN : correspondance sans type pour %r", requete)
 
-    douteuse = sous_le_seuil or imprecise
+    # Une voie où le taxi doit attendre n'est pas un point de rendez-vous, quel
+    # que soit son score : aucun chiffre ne dira où se poster dans une rue.
+    voie_sans_numero = voie and prise_en_charge
+
+    douteuse = sous_le_seuil or imprecise or voie_sans_numero
     if sous_le_seuil:
         _journal.info(
             "BAN : score %.2f sous le seuil %.2f pour %r", score, seuil, requete
+        )
+    if voie_sans_numero:
+        _journal.info(
+            "BAN : voie sans numéro pour une prise en charge (%r) pour %r",
+            libelle,
+            requete,
         )
     if imprecise:
         _journal.info(

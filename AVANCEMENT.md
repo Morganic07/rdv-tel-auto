@@ -84,7 +84,7 @@ avant que le précédent soit entièrement coché.
 
 `agent/workflow.json`, `agent/prompts/`, `deploy/docker-compose.yml`
 
-- [ ] **4.0 Propriété d'une course** *(à faire avant 4.4 et 4.6)*
+- [x] **4.0 Propriété d'une course** *(à faire avant 4.4 et 4.6)*
       `deplacer` et `annuler` refusent une course qui n'appartient pas au numéro
       présenté, et le refus est indiscernable de « course introuvable » — sans quoi
       il dit à l'appelant que la course existe. Le numéro entre dans les deux
@@ -98,13 +98,13 @@ avant que le précédent soit entièrement coché.
       des fichiers disjoints sert à ce qu'un lot se vérifie en clôture sans rouvrir
       le précédent, et celle-ci est justement un report du lot 3, rattaché au lot
       qui la rend nécessaire.
-- [ ] **4.1 Dograh en local**
+- [x] **4.1 Dograh en local**
       `docker compose up` démarre la pile ; un agent décroche en français dans le
       panneau de test et tient une conversation d'accueil.
-- [ ] **4.2 Identification de l'appelant**
+- [x] **4.2 Identification de l'appelant**
       L'agent obtient le numéro : automatiquement au téléphone, en le demandant et le
       faisant confirmer chiffre par chiffre en navigateur.
-- [ ] **4.3 Branche « nouvelle course »** *(situation 1)*
+- [x] **4.3 Branche « nouvelle course »** *(situation 1)*
       Une conversation complète pose une course réelle en base. Chaque adresse est
       validée par la BAN et relue à voix haute pour confirmation ; sous le score
       minimum, l'agent demande le code postal plutôt que de faire répéter à
@@ -116,18 +116,242 @@ avant que le précédent soit entièrement coché.
       demandes correctes mal dictées. Rien dans le protocole n'oblige à passer par
       `/disponibilites` — cette garde n'existe que dans le prompt, et c'est ici
       qu'elle s'écrit.
-- [ ] **4.4 Branche « changement d'horaire »** *(situation 2)*
+- [x] **4.4 Branche « changement d'horaire »** *(situation 2)*
       L'agent retrouve la réservation par le numéro, la fait désigner si le client en
       a plusieurs, et la déplace.
-- [ ] **4.5 Branche « retard »** *(situation 3)*
+      **Deux écarts au périmètre déclaré du lot**, tous deux dans `backend/`, tous
+      deux imposés par ce que l'agent peut réellement faire :
+      1. `/courses/{course_id}/deplacement` et `/courses/{course_id}/annulation`
+         deviennent `/courses/deplacement` et `/courses/annulation`, l'identifiant
+         passant dans le corps. Un outil Dograh ne sait pas construire une URL :
+         son champ `url` est une chaîne fixe et ses `parameters` ne remplissent que
+         le corps — mesuré avec une sonde, `{{course_id}}` comme `{course_id}`
+         partent littéralement. La forme en chemin rendait les deux opérations
+         inappelables par l'agent. Décidé une fois pour les deux, la story 4.6
+         butant sur le même mur ; `PLAN.md` annonce cinq opérations, et il y en a
+         toujours cinq. Les **deux** nouvelles formes sont éprouvées par un appel
+         d'agent, pas seulement par les tests : `deplacer_course` en outil câblé,
+         et `/courses/annulation` par une sonde `http_api` jetable, créée puis
+         supprimée. C'est un appel d'agent qui a invalidé la forme en chemin ;
+         seul un appel d'agent pouvait valider celle-ci.
+      2. `operations.py` normalise le téléphone lui-même (`_numero_valide`). C'est
+         la décision que la story 4.2 laissait ouverte « avant la 4.4 » : la règle
+         vivait dans le prompt d'identification, donc dans le modèle, et la 4.4 est
+         la première story où son échec s'entend — le client s'entend dire qu'il
+         n'a rien réservé. Elle vaut désormais aussi pour la façade MCP du lot 5.
+         *Sa limite, mesurée et éprouvée* : la façade borne `telephone` à
+         `LONGUEUR_TELEPHONE`, ornements compris, et rend 422 avant que la
+         normalisation ne s'applique. `+33 (0)6 00 00 00 01` fait vingt
+         caractères et passe, `0033 (0)6 00 00 00 01` en fait vingt et un et
+         n'entre pas — deux écritures voisines du même numéro. Sans effet sur
+         l'agent, qui en envoie douze. Relever la borne demanderait de toucher la
+         colonne, que `Chauffeur.telephone` partage.
+- [x] **4.5 Branche « retard »** *(situation 3)*
       Sur refus du backend, l'agent restitue le motif au client — le chauffeur, la
       course suivante, le temps qui manque — et propose une alternative. Il ne
       calcule rien lui-même : à vérifier dans le journal des appels d'outils.
-- [ ] **4.6 Branche « annulation »** *(situation 4)*
+      **Pas de nœud à elle**, et c'est une décision : « retard » et « changement
+      d'horaire » sont la même opération, et deux nœuds auraient créé deux arêtes
+      revendiquant le même intent depuis l'identification — le défaut que la
+      relecture de la 4.4 a relevé sur l'arête 3-2. Le nœud de la 4.4 gagne donc
+      une section « quand deplacer_course refuse ».
+      **Un écart au périmètre déclaré du lot**, dans `backend/planning.py`, et il
+      vient de la mesure : le motif annonçait « ne peut pas être sur place avant
+      16 h 48 », et demander 16 h 48 rendait « il lui manque 1 minute ».
+      `heure_parlee` tronque les secondes là où la comparaison porte à la seconde.
+      Or le prompt de cette story fait de cette phrase une instruction — c'est la
+      seule alternative que l'agent a le droit de proposer, faute d'outil de
+      recherche à cette étape. `_minute_atteignable` arrondit donc cette heure, et
+      elle seule, à la minute supérieure. C'est le correctif que `_minutes_parlees`
+      appliquait déjà à la durée, avec le même motif dans sa docstring — manqué
+      sur l'heure une ligne plus haut.
+      *Sa portée, mesurée et d'abord surestimée* : elle lève l'obstacle que le
+      motif nomme, elle ne rend pas l'heure acceptable pour autant. Un chauffeur
+      serré entre deux courses la refuse encore, au titre de la suivante, et
+      l'intervalle tenable peut être vide. D'où la règle donnée à l'agent : un
+      second refus **de forme différente** veut dire « pas de place », pas
+      « mauvaise heure ».
+      *Ce qui reste à vérifier au micro*, et que le code ne dit pas : le critère
+      demande le **journal des appels d'outils**. La table `journal` porte chaque
+      appel avec ses arguments ; toute heure annoncée au client doit y être
+      précédée d'un `deplacer` qui l'a acceptée. Une confirmation sans appel
+      correspondant est une invention.
+      **Un second écart au périmètre, trouvé par l'essai au micro du 12 août**, et
+      c'est lui qui justifie l'essai : le modèle avait correctement extrait le
+      numéro de l'appelant et correctement appelé `retrouver_courses`, puis l'a
+      **retapé** en composant `deplacer` — un chiffre de trop, dix après
+      l'indicatif au lieu de neuf. Le numéro ne correspondait à personne et le
+      refus qui remontait était `CourseIntrouvableError`, **dicible**. Le client
+      s'est entendu dire que sa course n'existait pas alors qu'elle était là.
+      Deux corrections :
+      1. `telephone` n'est plus un paramètre du modèle mais un `preset_parameter`
+         `{{gathered_context.telephone}}` sur les trois outils qui le prennent,
+         `reserver_course` compris — ce dernier relève de la story 4.3, mais le
+         défaut y est identique et le laisser ouvert n'aurait rien valu. Le
+         gabarit est vérifié résolu par une conversation menée en texte
+         (`/workflow/1/text-chat/sessions`), pas supposé.
+      2. `_numero_valide` refuse désormais en `FauteAppelantError` ce qui
+         s'annonce français par `+33` ou `0033` sans avoir neuf chiffres. Même
+         raison que la garde du numéro vide de la story 4.0 : une faute de
+         l'appelant ne doit pas devenir une nouvelle pour le client. Seuls ces
+         deux indicatifs, `0` et `33` étant ambigus — `00442071234567` est
+         britannique, pas « français malformé ».
+- [x] **4.6 Branche « annulation »** *(situation 4)*
       La course est annulée, et un appel suivant peut réserver le créneau libéré.
-- [ ] **4.7 Définition du workflow versionnée**
+      **La case attend l'essai au micro**, et lui seul — `/but-for-real` est passé.
+      C'est la convention du dépôt et non une exception : les stories 4.3 à 4.5 ont
+      été cochées **après** leur essai au micro, pas avant. Le compte rendu
+      ci-dessous est détaillé parce que le travail est fait et mesuré, y compris
+      la conversation elle-même, menée en texte ; ce qui manque est la voix, qui a
+      déjà trouvé ce qu'aucune autre passe n'avait vu — le numéro retapé de la
+      story 4.5.
+      **Aucun écart au périmètre** : rien dans `backend/` n'a bougé. La route
+      `/courses/annulation` avait déjà sa forme définitive depuis la 4.4, et la
+      sonde y avait établi qu'un outil Dograh sait l'appeler. Il ne restait que
+      l'outil, le nœud et le prompt.
+      **Un nœud à part, contrairement au retard.** La 4.5 avait fusionné retard et
+      changement d'horaire parce que c'était la même opération ; annuler n'est pas
+      décaler, l'opération est irréversible, et les deux intents se disent avec des
+      mots qui ne se recouvrent pas. La conduite diffère sur le fond : une
+      confirmation explicite avant l'appel, qui n'existe pas ailleurs.
+      **Les trois nœuds d'opération sont désormais reliés entre eux**, et c'est un
+      trou que la 4.6 a révélé en ouvrant le troisième : chacun ne sait faire
+      qu'une chose, et aucun n'avait d'arête vers les deux autres — seule
+      « Annulation → Nouvelle course » existait. Une personne à qui l'on refuse un
+      déplacement et qui répond « bon, annulez-la alors » restait donc dans un nœud
+      sans l'outil **et sans l'interdit**, libre de répondre « c'est annulé » sans
+      appeler personne. Cinq arêtes ajoutées, et une section « ce que tu ne sais
+      pas faire ici » dans les trois prompts. Le gap 5↔6 précédait la story ; le
+      corriger à moitié n'aurait rien valu.
+      *Les deux moitiés du critère, mesurées par la route de test de Dograh* :
+      `annuler_course` rend `deja_annulee: false` en 21 ms, puis `true` au second
+      appel — un succès, pas une erreur ; et sur un créneau saturé chez les trois
+      chauffeurs, `chercher_disponibilites` passe de « 17 h 19 au plus tôt » à
+      « 16 h 49 avec Sonia » après l'annulation. Le chauffeur libéré reprend son
+      créneau à l'appel suivant, sans qu'aucun cache soit invalidé.
+      *`deja_annulee` ne s'atteint pas par où l'on croit*, et le prompt le disait
+      d'abord de travers : la docstring d'`annuler` le rattache au client qui
+      rappelle après une ligne coupée — vrai de l'opération, faux de cet agent.
+      `retrouver_courses` filtre sur `PREVUE`, donc une course annulée ne lui est
+      plus rendue, et le prompt lui interdit tout identifiant venu d'ailleurs. Le
+      rappel du lendemain tombe sur « aucune course ». Le champ ne se voit que sur
+      un double appel dans la même conversation.
+      *Et cette branche-là ne conclut rien*, ce qu'un premier correctif lui avait
+      pourtant fait faire : une liste vide a **trois** causes indiscernables — la
+      course annulée, son heure passée, ou un autre numéro — car la requête filtre
+      sur `PREVUE` **et** sur une fin encore devant. Affirmer « votre annulation a
+      bien été prise en compte » sur cette foi confirme, deux fois sur trois, une
+      annulation qui n'a pas eu lieu, et le taxi se présente. La branche pose donc
+      deux questions — le numéro, l'heure de la course — et ne tire quelque chose
+      de l'absence que si le numéro est le bon et l'heure encore devant.
+      **Ce que l'essai au micro a trouvé, et que la 4.5 avait introduit.** Premier
+      appel du 13 août : la relecture du numéro est coupée en deux par une
+      interruption, l'extraction rend `telephone: null`, et le nœud enchaîne quand
+      même. Dograh refuse alors d'exécuter les outils — « Preset parameter
+      'telephone' resolved to an empty value », `required: true` sur le
+      `preset_parameter` — donc **aucun appel n'atteint le backend** : le journal
+      est vide, et rien n'aurait désigné la cause sans les journaux d'exécution de
+      Dograh. L'agent a improvisé « problème technique », trois fois, et la
+      personne a raccroché.
+      C'est une régression du câblage de la 4.5 : quand le modèle tapait le
+      numéro, l'appel partait quand même et rendait au pire une liste vide. Le
+      trou n'est pas le `required`, qui a raison d'échouer vite, mais **l'absence
+      de sortie** : aucun nœud d'opération ne savait revenir à l'identification.
+      Trois arêtes ajoutées vers elle, et une section dans les trois prompts qui
+      nomme l'erreur mot pour mot et interdit la relance — l'appel échouerait à
+      l'identique, rien n'ayant changé entre-temps.
+      *Non éprouvé* : le routage de retour lui-même. Forcer une extraction nulle à
+      la demande n'a pas de moyen sûr, et la route de test d'un outil n'applique
+      pas le contrôle `required` — elle envoie le vide et récolte un 422, ce qui
+      est précisément pourquoi la panne n'avait pas été vue avant le micro.
+      *Le parcours complet, mesuré sans micro* par la route de conversation en
+      texte de Dograh (`/workflow/1/text-chat/sessions`) : `start call` →
+      `Identification de l'appelant` → `Annulation` → `End Call`, deux courses
+      énoncées et distinguées, course désignée **relue et confirmée** avant
+      l'appel, `annuler` reçu avec `course_id: 11` et un `telephone` résolu par le
+      `preset_parameter` — cet outil n'expose pas ce champ au modèle —, statut
+      passé à `annulee`, et l'identifiant jamais prononcé. C'est le critère de la
+      story, moins la voix.
+      *Ce que l'export a rattrapé*, et qui n'aurait pas été vu autrement : le
+      graphe en service portait encore les **anciens** prompts des nœuds 5 et 6,
+      ceux d'avant la bascule du téléphone en paramètre injecté, et le script de
+      cette story les a repoussés tels quels en reprenant le graphe existant. Le
+      `diff` de `agent/README.md` l'a signalé, les `.md` ont servi de source, et
+      c'est exactement ce pour quoi ce contrôle existe. Un script qui lit le
+      service pour le réécrire propage ce que le service a de faux.
+- [x] **4.7 Définition du workflow versionnée**
       `agent/workflow.json` reflète le graphe en production et permet de recréer
       l'agent depuis zéro sur une installation vierge.
+      **La case attend `/but-for-real`, et rien d'autre.** Elle se cochera dans le
+      commit de la story, comme la 4.5 et la 4.6 l'ont été dans le leur — le
+      travail est fait et mesuré, mais la passe de relecture du diff n'a pas eu
+      lieu, et elle a trouvé quelque chose à chacune des stories de ce lot. Pas
+      d'essai au micro à attendre ici : le critère porte sur la recréation, qui
+      s'éprouve sans voix, et elle l'a été.
+      **La première moitié était déjà tenue ; la seconde était fausse.** Le graphe
+      désigne ses outils par identifiant, et ces identifiants n'existent que sur
+      la machine où il a été construit. Restauré ailleurs, il donne huit nœuds
+      sans aucun outil — un agent qui tient la conversation et ne sait plus rien
+      faire, **sans que rien le signale**. Trois choses manquaient au dépôt, et
+      aucune n'était dans le graphe : les six outils, la table qui relie leurs
+      identifiants à leurs noms, et la configuration de langue et de voix — sans
+      elle un compte neuf écoute et parle en anglais.
+      Ajoutés : `agent/tools.json` (gabarit, avec `${CREDENTIAL_BACKEND}` et
+      `${BACKEND_BASE_URL}` déréférencés — le second pour que le VPS de la 8.1
+      puisse s'en servir), `agent/outils.json`, `agent/configuration.json` et
+      `agent/recreer.py`. Le jeton de service ne se versionne pas : ce qui se
+      versionne est qu'il existe, son nom et son type.
+      *Éprouvé* : l'agent a été recréé **en entier** à côté du sien depuis les
+      seuls fichiers du dépôt, et il a tenu une conversation — numéro relu chiffre
+      par chiffre, course retrouvée et relue pour confirmation, annulation
+      appliquée, `annuler` reçu par le backend avec le bon identifiant. Les deux
+      branches d'écriture d'outil sont mesurées, et pas seulement celle qui
+      tournait ici : un outil créé depuis le gabarit — dix champs de `config`, y
+      compris ceux que l'export ajoute à `null` — est accepté et son appel atteint
+      le backend. Le workflow d'épreuve a été archivé, et le graphe comme les six
+      outils de production ont été vérifiés inchangés après coup.
+      *Non éprouvé*, et il en reste deux choses. **Le remplacement d'identifiants
+      sur des outils neufs** : ici les six existent déjà, leurs identifiants ne
+      changent pas, et la branche utile ne s'exécute pas. Elle est éprouvée à
+      part, avec une table fabriquée — `remplacer_les_outils` est isolée pour
+      cette raison, et `agent/tests/test_recreer.py` tue l'inversion de la table
+      comme le tri accidentel de la liste. **Et la configuration d'un compte qui
+      n'en a pas encore** : ici `llm`, `tts` et `stt` existent et le script part
+      d'eux ; sur un compte neuf ils pourraient être nuls, et le corps se
+      réduirait à ce que le dépôt déclare, sans `api_key`. Impossible à mesurer
+      sans un second compte. Le vrai verdict est la story **8.1**.
+      *Trouvaille de bord* : l'épreuve a reproduit la panne d'extraction de la
+      4.6 — `telephone` nul, outil refusé avant de partir — et **le rattrapage
+      ajouté ce matin a fonctionné**. « Désolée, je n'ai pas bien noté votre
+      numéro. Pouvez-vous me le redonner ? », une fois, sans « problème
+      technique » et sans relance. Ce que la 4.6 déclarait non éprouvable l'est
+      donc, par accident.
+      *Ce que `--nom` n'isole pas*, et il fallait le dire : les outils, le jeton
+      et la configuration sont à l'échelle du **compte**, pas du workflow. Un
+      `DOGRAH_BACKEND_BASE_URL` faux réécrirait les six outils de production avec
+      une URL injoignable, et l'agent appellerait dans le vide sans que rien le
+      signale. Le script n'écrit donc **rien sans `--ecrire`** — c'est la passe
+      sans écriture qui laisse lire l'URL, pas un affichage juste avant d'écrire,
+      qui ne protégeait de rien (point 7 du carnet E1). `--sans-compte` ne touche
+      que le graphe, et un avertissement nomme `localhost` sans le refuser.
+      *Sémantique d'un champ omis, mesurée avant de s'en servir* : la
+      configuration réécrite sans `tts.speed` a laissé `tts.speed` à 1.0, et les
+      clés de premier niveau non renvoyées survivent de même. C'est ce qui
+      autorise à retirer les clés masquées du corps envoyé — le premier jet les
+      recopiait, faisant exactement ce que sa docstring décrivait comme
+      destructeur. Et `/validate` ne prouve rien : il rend `{"status": []}` de
+      façon stable, donc une garde « aucun message en erreur » y passe à vide. Ce
+      qui garantit, c'est la relecture champ par champ après écriture.
+      *La première étape ne s'exécutait jamais ici*, et n'était donc pas prouvée :
+      le jeton de service existait déjà, et la forme de `credential_data` — libre
+      dans le schéma de l'API — restait une supposition. Un jeton jetable créé par
+      cette voie, attaché à une sonde, a fait répondre le backend en 200 :
+      `{"token": …}` est la bonne forme pour un `bearer_token`. Sonde et jeton
+      supprimés.
+      *`DOGRAH_API_KEY` manquait à `.env.example`* alors que le script et les
+      contrôles l'exigent : quelqu'un partant du fichier d'exemple butait sur une
+      variable dont rien ne parlait. Déclarée, avec le piège de l'en-tête
+      `X-API-Key`.
 
 ## Lot 5 — Façade MCP
 
@@ -272,6 +496,19 @@ avant que le précédent soit entièrement coché.
       ment sur la sienne. Le nom est donc le seul dispositif — le jour où
       `reserver` relira ce champ, c'est lui qui dira que la valeur est fausse.
       Ne pas écrire ce test ; ne pas remplacer la constante par un littéral.
+      Huitième garde, venue de la story 4.4 : **l'ordre des alternatives de
+      `_NUMERO_FRANCAIS`**, dans `operations.py`. Le commentaire qui l'accompagnait
+      affirmait que « 0033 » devait précéder « 0 », faute de quoi le préfixe court
+      gagnerait et laisserait douze chiffres. C'est vrai d'un modèle qui applique
+      la règle une fois ; c'est faux d'un moteur d'expressions régulières, qui
+      revient en arrière jusqu'à ce que le motif entier s'accorde. Mesuré en
+      remettant les sept alternatives dans l'ordre inverse : les neuf cas de
+      `test_toutes_les_ecritures_d_un_numero_retrouvent_la_meme_course` restent
+      verts. Aucune mutation de l'ordre ne peut donc rien tuer, parce que l'ordre
+      ne fait rien. Ce qui compte est la **présence** de chaque alternative, et
+      elle, elle est éprouvée : les retirer une à une fait tomber un cas
+      nommément. Ne pas écrire de test d'ordre ; ne pas réintroduire le
+      commentaire qui l'affirmait.
 
 ## Lot 8 — Téléphonie et mise en ligne
 
@@ -288,11 +525,15 @@ avant que le précédent soit entièrement coché.
 
 ---
 
-## Dette relevée à la revue de fin du lot 2
+## Dette reportée
 
-Quinze constats que les revues de fin du lot 2 ont établis — quatorze par la revue
-de qualité, un par le scan de sécurité — et qui ne relèvent pas du lot 2 : aucun
-n'est atteignable aujourd'hui, chacun le devient dans un lot précis.
+Ouverte par les revues de fin du lot 2 : quinze constats — quatorze par la revue de
+qualité, un par le scan de sécurité — qui ne relevaient pas du lot 2, aucun
+atteignable alors, chacun le devenant dans un lot précis. Les stories suivantes y
+versent ce qu'elles reportent à leur tour, en le disant dès le premier mot ; la
+section n'est donc plus close sur ces quinze-là, et son décompte n'a plus à
+retomber juste.
+
 **Volontairement sans case à cocher** — ce ne sont pas des stories, et les compter
 comme telles ferait mentir l'avancement.
 
@@ -403,3 +644,17 @@ story 4.0 et l'entrée du lot 4 ci-dessous.)*
 
 - La table `idempotence` n'est jamais purgée : ni TTL ni ménage, et `cree_le`
   n'est lu nulle part. Volume négligeable en v1, à ne pas oublier au déploiement.
+- **Ce que la story 4.1 a retiré de la pile Dograh, et qu'il faudra reprendre en
+  8.1.** `deploy/docker-compose.yml` ne garde que les cinq services que l'amont
+  démarre sans profil. Quatre en ont été retirés — `dograh-init`, `nginx`,
+  `coturn`, `cloudflared` —, tous gardés par un profil `remote`, `local-turn` ou
+  `tunnel`, donc sans effet en local, mais ce sont précisément ceux dont
+  « la pile tourne sur un serveur distant en HTTPS » a besoin : terminaison TLS,
+  traversée de NAT, joignabilité entrante. Ils se reprennent en amont avec les
+  fichiers qu'ils montent (`./scripts`, `./deploy`, `./certs`), absents ici.
+  Dans le même mouvement : les images `dograh-api` et `dograh-ui` sont suivies
+  en `latest`, ce qui convient tant qu'on construit et plus du tout ensuite —
+  un `docker compose pull` changerait l'agent sous les pieds des clients ;
+  `ENABLE_COTURN` est à `false` ; la télémétrie est coupée et la clé PostHog de
+  l'amont n'est pas reprise ; et les publications de ports sont restreintes à
+  la boucle locale, ce qu'un serveur distant devra rouvrir derrière nginx.

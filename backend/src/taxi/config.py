@@ -47,6 +47,15 @@ class Settings(BaseSettings):
 
     ban_base_url: str = "https://api-adresse.data.gouv.fr"
     ban_score_minimum: float = Field(default=0.6, ge=0.0, le=1.0)
+    # Une voie sans numéro exige davantage qu'un numéro dans une voie. Mesuré sur
+    # la BAN le 11 août 2026 : « place de la republique paris » rend une voie à
+    # 0,97 et « rue du faubourg saint antoine paris » à 0,98, tandis que « gare
+    # de lyon paris » rend « Rue de Lyon » à 0,67 et « gare saint lazare paris »
+    # « Rue Saint-Lazare » à 0,71. Le seuil commun de 0,6 laissait passer les
+    # deux derniers — un lieu nommé par son usage, rendu par la voie qui porte
+    # son nom. Six requêtes ne font pas une campagne : ce seuil se règle, il ne
+    # se déduit pas.
+    ban_score_minimum_voie: float = Field(default=0.8, ge=0.0, le=1.0)
 
     osrm_base_url: str = "https://router.project-osrm.org"
 
