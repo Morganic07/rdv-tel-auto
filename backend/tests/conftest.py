@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from taxi.config import Settings, get_settings
 from taxi.db import creer_engine, creer_schema, creer_sessionmaker, get_engine
+from taxi.google.auth import oublier_les_demandes
 from taxi.trajets import vider_cache
 
 
@@ -27,10 +28,15 @@ def env_isole(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # Le cache des durées vit dans le module : sans purge, un test hériterait
     # d'une durée posée par un autre et passerait sans jamais appeler OSRM.
     vider_cache()
+    # Même raison pour les liens d'autorisation Google en attente : un état émis
+    # par un test resterait valable dans le suivant, et un test qui vérifie
+    # qu'un état ne sert qu'une fois passerait sur un état émis ailleurs.
+    oublier_les_demandes()
     yield
     get_settings.cache_clear()
     get_engine.cache_clear()
     vider_cache()
+    oublier_les_demandes()
 
 
 @pytest.fixture

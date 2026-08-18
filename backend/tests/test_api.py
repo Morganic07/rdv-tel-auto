@@ -28,7 +28,7 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from taxi import api, operations
+from taxi import api, dependances, operations
 from taxi.api import (
     JETON_PORTEUR,
     MESSAGE_DEMANDE_ILLISIBLE,
@@ -786,6 +786,14 @@ async def test_les_cinq_operations_ont_un_schema_declare(
         # du domaine, il rend l'horloge. Il est là parce que l'agent vocal n'a
         # aucun autre moyen de savoir quel jour on est.
         "/maintenant",
+        # Les deux du pont Google (lot 6), et l'agent vocal n'en appelle aucune :
+        # la première s'adresse à l'exploitant, la seconde au navigateur d'un
+        # chauffeur. Elles figurent quand même au document, parce que le
+        # document décrit l'API et non le seul agent — et parce que les
+        # découvrir ici est ce qui obligerait à se demander pourquoi, le jour où
+        # quelqu'un les ajouterait sans le dire.
+        "/google/autorisation",
+        "/google/callback",
     }
     reponses_reservation = schema["paths"]["/courses"]["post"]["responses"]
     assert "201" in reponses_reservation
@@ -1719,7 +1727,10 @@ async def test_un_echec_serveur_relaye_en_http_n_accuse_pas_l_appelant(
         raise StarletteHTTPException(status_code=503, detail="dépendance en vrac")
 
     app = creer_app(fabrique=sessions_independantes, settings=reglages())
-    app.dependency_overrides[api._reglages] = tomber
+    # `reglages_de` a quitté `api` pour `dependances` au lot 6, quand les routes
+    # du pont Google ont eu besoin des mêmes trois valeurs sans pouvoir importer
+    # la façade. C'est la même fonction, au même endroit du graphe.
+    app.dependency_overrides[dependances.reglages_de] = tomber
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
         async with httpx.AsyncClient(
@@ -2088,6 +2099,21 @@ ROUTES = [
     # seconde. Un POST sans jeton doit donc rendre 401 ici aussi, et non la
     # réponse d'erreur du protocole MCP.
     ("POST", "/mcp"),
+    # L'émission d'un lien d'autorisation Google (lot 6) : elle s'adresse à
+    # l'exploitant, donc elle est fermée comme les cinq opérations.
+    ("POST", "/google/autorisation"),
+]
+
+# **La seule route ouverte du dépôt**, et elle est nommée pour que l'exception
+# se voie. Google y renvoie le chauffeur depuis son navigateur, qui ne portera
+# jamais le jeton de service — l'y mettre supposerait de le confier au
+# chauffeur, c'est-à-dire de le publier. Sa garde est l'état à usage unique de
+# `taxi.google.auth`, éprouvé dans `test_google_routes.py`.
+#
+# Elle figure ici et non dans `ROUTES` parce que le contrat n'est pas le même :
+# ce qu'on vérifie d'elle est qu'elle ne rende **pas** 401.
+ROUTES_OUVERTES = [
+    ("GET", "/google/callback"),
 ]
 
 
@@ -2117,24 +2143,72 @@ async def test_sans_jeton_toute_route_rend_401(
     assert reponse.headers["WWW-Authenticate"] == "Bearer"
 
 
+@pytest.mark.parametrize(("methode", "chemin"), ROUTES_OUVERTES)
+async def test_une_route_ouverte_l_est_deliberement(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    methode: str,
+    chemin: str,
+) -> None:
+    """L'autre bord de la garde, et il compte autant.
+
+    Une exemption ajoutée par mégarde au middleware ne ferait tomber aucun des
+    tests ci-dessus : ils vérifient que des routes sont fermées, jamais qu'une
+    seule est ouverte. La liste `ROUTES_OUVERTES` est confrontée à l'application
+    par le test de montage ci-dessous, si bien qu'une route qui s'exempterait
+    sans être inscrite ici y serait vue.
+
+    Ce qui se vérifie n'est pas le succès — le retour est écarté faute d'état
+    valable — mais le fait que le refus soit celui de la route et non celui du
+    jeton.
+    """
+    async with ouvrir_api(sessions_independantes, porteur={}) as appelant:
+        reponse = await appelant.request(methode, chemin)
+
+    assert reponse.status_code != 401, reponse.text
+
+
+def _chemins_exposes(routes: object) -> set[str]:
+    """Tous les chemins de l'application, sous-routeurs compris.
+
+    **La récursion est le correctif, et elle vient d'une mesure.** Depuis
+    FastAPI 0.141, `include_router` n'aplatit plus les routes dans
+    `app.routes` : il y pose un objet `_IncludedRouter` unique, sans attribut
+    `path`, qui garde les siennes dans `original_router`. La version plate de
+    ce test voyait donc onze chemins et déclarait la couverture complète, alors
+    que les deux routes du pont Google venaient d'être montées sans qu'aucune
+    ligne ne tombe — exactement la défaillance silencieuse que ce test existe
+    pour empêcher, et il y avait succombé.
+    """
+    trouves: set[str] = set()
+    for route in routes:  # type: ignore[attr-defined]
+        chemin = getattr(route, "path", None)
+        if chemin is not None:
+            trouves.add(chemin)
+            continue
+        inclus = getattr(route, "original_router", None)
+        if inclus is not None:
+            trouves |= _chemins_exposes(inclus.routes)
+    return trouves
+
+
 async def test_aucune_route_n_echappe_a_la_garde(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Montage : la liste ci-dessus doit couvrir ce que l'application expose.
+    """Montage : les deux listes ci-dessus doivent couvrir ce que l'app expose.
 
     Sans cette confrontation, une sixième opération ajoutée au lot 3.3 resterait
     hors de `ROUTES`, donc non éprouvée, et le test précédent continuerait de
     passer en affichant une couverture complète.
+
+    Les routes ouvertes entrent dans la comparaison au même titre que les
+    autres : ce que la confrontation garantit est qu'aucun chemin n'existe sans
+    avoir été rangé d'un côté ou de l'autre — fermé, ou ouvert et dit tel.
     """
     app = creer_app(fabrique=sessions_independantes, settings=reglages())
-    exposees = {
-        chemin
-        for route in app.routes
-        if (chemin := getattr(route, "path", None)) is not None
-    }
+    exposees = _chemins_exposes(app.routes)
     # Comparaison directe : plus aucune route n'a de segment variable depuis que
     # `course_id` voyage dans le corps, donc plus de motif à reconstituer.
-    couvertes = {chemin for _, chemin in ROUTES}
+    couvertes = {chemin for _, chemin in ROUTES + ROUTES_OUVERTES}
 
     assert exposees == couvertes, (
         f"non éprouvées : {exposees - couvertes} ; "
