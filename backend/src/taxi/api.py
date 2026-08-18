@@ -78,7 +78,7 @@ from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
 from taxi.dependances import ClientHttp, Reglages, Sessions, reglages_de
 from taxi.erreurs import DicibleError, FauteAppelantError
-from taxi.google import pull, push
+from taxi.google import push, synchronisation
 from taxi.google.auth import CHEMIN_RETOUR
 from taxi.google.routes import routeur as routeur_google
 from taxi.models import (
@@ -1060,7 +1060,7 @@ def creer_app(
                     # attend un premier intervalle avant de partir : au
                     # démarrage il n'y a rien de neuf à lire, et l'application
                     # finit de se monter.
-                    pull.demarrer_la_boucle(
+                    synchronisation.demarrer_la_boucle(
                         app.state.fabrique, settings=reglages, client=propre
                     )
                     try:
@@ -1072,7 +1072,7 @@ def creer_app(
                         # suit devra les voir plutôt que de se terminer juste
                         # avant qu'elles naissent. L'ordre est déjà le bon ; il
                         # le restera.
-                        await pull.arreter_la_boucle()
+                        await synchronisation.arreter_la_boucle()
                         # Les poussées vers Google partent en tâche de fond et
                         # se servent de ce client-ci. Sortir d'abord le
                         # fermerait sous leurs pieds : la course resterait

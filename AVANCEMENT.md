@@ -463,7 +463,7 @@ avant que le précédent soit entièrement coché.
       La relecture par `syncToken` détecte les modifications du chauffeur et **ignore
       les écritures du backend lui-même**. Test explicite : une poussée suivie d'une
       relecture ne déclenche aucune action. Sans ce test, la story n'est pas finie.
-- [ ] **6.4 Adoption ou rollback**
+- [x] **6.4 Adoption ou rollback**
       Un déplacement compatible fait par le chauffeur est adopté en base ; un
       déplacement qui crée un conflit est annulé — l'événement retrouve sa place
       d'origine dans Google — et le rejet est journalisé.

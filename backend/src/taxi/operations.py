@@ -1086,7 +1086,7 @@ async def reserver(
             depart=depart_point,
             destination=destination_point,
         )
-        _verifier_bornes(creneau, instant, reglages)
+        verifier_bornes(creneau, instant, reglages)
         await verifier_creneau(
             lecture, chauffeur, creneau, settings=reglages, client=client
         )
@@ -1365,7 +1365,7 @@ async def deplacer(
     async with fabrique() as lecture:
         course = await _course_deplacable(lecture, course_id, numero, instant)
         creneau = _creneau_de(course, nouvelle_heure)
-        _verifier_bornes(creneau, instant, reglages)
+        verifier_bornes(creneau, instant, reglages)
         chauffeur = await _chauffeur(lecture, course.chauffeur_id)
         await verifier_creneau(
             lecture,
@@ -1397,7 +1397,7 @@ async def deplacer(
             # ORM détaché de sa session dirait l'état d'avant.
             course = await _course_deplacable(ecriture, course_id, numero, instant)
             creneau = _creneau_de(course, nouvelle_heure)
-            _verifier_bornes(creneau, instant, reglages)
+            verifier_bornes(creneau, instant, reglages)
             chauffeur = await _chauffeur(ecriture, course.chauffeur_id)
             await verifier_creneau(
                 ecriture,
@@ -2213,12 +2213,20 @@ def _verifier_bornes_du_depart(
         raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
 
 
-def _verifier_bornes(creneau: Creneau, instant: datetime, reglages: Settings) -> None:
+def verifier_bornes(creneau: Creneau, instant: datetime, reglages: Settings) -> None:
     """Les bornes commerciales d'un créneau qu'on s'apprête à écrire.
 
     Communes à `reserver` et à `deplacer`, et tenues à un seul endroit : ce sont
     trois décisions de la compagnie, et les écrire deux fois ferait deux endroits
     à changer le jour où l'une d'elles bouge.
+
+    **Publique depuis la story 6.4**, où l'arbitrage des modifications faites
+    par le chauffeur en a eu besoin. Il ne posait que la règle de conflit, si
+    bien qu'un chauffeur pouvait glisser sa course dans le passé ou au-delà de
+    l'horizon depuis son agenda : le planning y voyait un créneau libre, faute
+    de voisine à cette heure-là, et acceptait un horaire que le téléphone
+    refuse. Deux vérités pour un seul planning — exactement ce que cette
+    fonction existe pour empêcher, à un appelant près.
 
     Le retard toléré couvre un départ un peu en retard — le temps que le client
     dise oui —, jamais une course entièrement derrière. Mesuré : une course de
