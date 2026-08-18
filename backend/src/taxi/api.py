@@ -78,7 +78,7 @@ from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
 from taxi.dependances import ClientHttp, Reglages, Sessions, reglages_de
 from taxi.erreurs import DicibleError, FauteAppelantError
-from taxi.google import push
+from taxi.google import pull, push
 from taxi.google.auth import CHEMIN_RETOUR
 from taxi.google.routes import routeur as routeur_google
 from taxi.models import (
@@ -1056,9 +1056,20 @@ def creer_app(
                 # Monté dans une application hôte, le SDK désactive son propre
                 # cycle de vie : sans ce `run()`, toute requête MCP échoue.
                 async with serveur_mcp.session_manager.run():
+                    # La relecture périodique des agendas (story 6.3). Elle
+                    # attend un premier intervalle avant de partir : au
+                    # démarrage il n'y a rien de neuf à lire, et l'application
+                    # finit de se monter.
+                    pull.demarrer_la_boucle(
+                        app.state.fabrique, settings=reglages, client=propre
+                    )
                     try:
                         yield
                     finally:
+                        # Arrêtée avant les poussées : elle peut en déclencher
+                        # une, et l'attente qui suit doit voir cette poussée-là
+                        # plutôt que de se terminer juste avant qu'elle naisse.
+                        await pull.arreter_la_boucle()
                         # Les poussées vers Google partent en tâche de fond et
                         # se servent de ce client-ci. Sortir d'abord le
                         # fermerait sous leurs pieds : la course resterait

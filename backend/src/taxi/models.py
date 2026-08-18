@@ -115,6 +115,17 @@ class Chauffeur(Base):
     actif: Mapped[bool] = mapped_column(default=True)
     # Renseigné au lot 6, quand le chauffeur autorise l'accès à son agenda.
     calendrier_google: Mapped[str | None] = mapped_column(String(200), default=None)
+    # Où en est la relecture incrémentale de cet agenda (story 6.3). Google rend
+    # ce jeton à la fin d'un balayage et ne redonne ensuite que ce qui a changé
+    # depuis. Absent, la relecture repart d'un balayage complet borné à
+    # l'horizon — c'est le cas au premier passage, et après une expiration du
+    # jeton, que Google signale par un 410.
+    #
+    # 512 caractères : Google n'en documente aucune longueur maximale, et le
+    # jeton est opaque. Les valeurs observées font quelques dizaines
+    # d'octets ; la marge est là parce qu'un jeton tronqué ne se verrait qu'à la
+    # relecture suivante, sous la forme d'un balayage complet silencieux.
+    sync_token_google: Mapped[str | None] = mapped_column(String(512), default=None)
 
     # passive_deletes : sans lui, supprimer un chauffeur ferait tenter un
     # UPDATE course SET chauffeur_id = NULL — une dissociation destructrice,

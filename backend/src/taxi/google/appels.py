@@ -84,11 +84,19 @@ async def appeler(
     jeton_acces: str,
     client: httpx.AsyncClient | None,
     json: dict[str, Any] | None = None,
+    parametres: dict[str, Any] | None = None,
     absence_toleree: bool = False,
     conflit_tolere: bool = False,
     corps_attendu: bool = True,
 ) -> dict[str, Any]:
     """Appelle l'API Calendar et rend la charge JSON, ou traduit le refus.
+
+    `parametres` est la chaîne de requête, que la relecture de la story 6.3
+    emploie seule — jeton de synchronisation, bornes, pagination. Elle passe par
+    `httpx` plutôt que par une URL assemblée à la main : un jeton de
+    synchronisation est opaque et peut porter n'importe quel caractère, et le
+    concaténer sans l'encoder produirait une requête que Google lit de travers,
+    donc un balayage complet à chaque passage.
 
     `corps_attendu` existe pour la suppression d'un événement, à laquelle Google
     répond `204 No Content` : exiger un objet JSON de cette réponse-là ferait
@@ -101,9 +109,11 @@ async def appeler(
     if client is None:
         async with httpx.AsyncClient() as propre:
             return await _appeler_avec(
-                propre, methode, url, jeton_acces, json, tolerances
+                propre, methode, url, jeton_acces, json, parametres, tolerances
             )
-    return await _appeler_avec(client, methode, url, jeton_acces, json, tolerances)
+    return await _appeler_avec(
+        client, methode, url, jeton_acces, json, parametres, tolerances
+    )
 
 
 async def _appeler_avec(
@@ -112,6 +122,7 @@ async def _appeler_avec(
     url: str,
     jeton_acces: str,
     corps: dict[str, Any] | None,
+    parametres: dict[str, Any] | None,
     tolerances: _Tolerances,
 ) -> dict[str, Any]:
     try:
@@ -120,6 +131,7 @@ async def _appeler_avec(
             url,
             headers={"Authorization": f"Bearer {jeton_acces}"},
             json=corps,
+            params=parametres,
             timeout=DELAI_REPONSE_S,
         )
     except httpx.HTTPError as erreur:
