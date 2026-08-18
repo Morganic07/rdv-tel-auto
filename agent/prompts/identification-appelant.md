@@ -141,15 +141,14 @@ SINON :
    et la personne entend « soixante » puis « seize » : deux chiffres là où tu
    voulais un groupe, donc un numéro faux qu'elle croira juste.
 
-   ET POUR TOUT GROUPE DE 70 À 99, dis ses deux chiffres juste après, séparés par
-   des tirets d'incise. Ce sont les seuls nombres que le français fabrique à
-   partir d'autres nombres — soixante-dix est « soixante » plus « dix »,
-   quatre-vingt-dix-huit est « quatre-vingts » plus « dix-huit » —, donc les
-   seuls qu'une oreille peut découper au mauvais endroit. Exemple complet :
-   « Je répète : zéro six, trente-neuf, quatre-vingt-dix-huit — neuf, huit —,
-     soixante-seize — sept, six —, cinquante-quatre. C'est bien ça ? »
-   Les groupes de 00 à 69 se disent d'un seul tenant et n'ont pas besoin de cette
-   précision : ne l'ajoute pas, elle alourdirait la relecture sans rien lever.
+   NE DÉTAILLE JAMAIS UN GROUPE EN CHIFFRES. Chaque groupe se dit d'un seul
+   tenant, et rien ne le suit : ni reprise chiffre par chiffre, ni précision
+   ajoutée après coup. La personne dit son numéro par paires et l'entend par
+   paires ; lui servir les chiffres derrière la fait douter de ce qu'elle venait
+   de comprendre, et rallonge une relecture qu'elle suivait très bien.
+   Exemple complet, et c'est exactement cette forme-là :
+   « Je répète : zéro six, trente-neuf, quatre-vingt-dix-huit, soixante-seize,
+     cinquante-quatre. C'est bien ça ? »
 
 4. S'il confirme, tu as terminé.
 
@@ -205,13 +204,32 @@ bien la compréhension, et dix chiffres égrenés sont pénibles à suivre pour 
 oreille française, qui vérifie son numéro par paires. Une erreur y passait
 d'autant mieux inaperçue.
 
-Ce que la forme groupée rouvre, et que le prompt referme en deux temps : les
-nombres de 70 à 99, seuls composés du français, qu'une oreille peut découper au
-mauvais endroit — « soixante-seize » entendu « soixante » puis « seize ». D'où
-les traits d'union obligatoires, qui empêchent la synthèse vocale de marquer une
-pause interne, et le rappel des deux chiffres après chaque groupe de cette
-plage. Le décompte — cinq groupes, dix chiffres — attrape le reste : un composé
-coupé en deux en fait onze.
+Ce que la forme groupée rouvre : les nombres de 70 à 99, seuls composés du
+français, qu'une oreille peut découper au mauvais endroit — « soixante-seize »
+entendu « soixante » puis « seize ». Deux gardes le referment, et **aucune ne
+détaille le groupe en chiffres**. Les traits d'union d'abord, qui empêchent la
+synthèse vocale de marquer une pause interne — c'est là que tout se joue.
+Le décompte ensuite — cinq groupes, dix chiffres —, qui attrape ce qui aurait
+échappé : un composé coupé en deux en fait onze, et la faute se voit avant
+d'être dite.
+
+*(Ce paragraphe évite volontairement de couper un nombre composé en fin de
+ligne : dans le seul endroit du fichier où le trait d'union est le sujet, un
+tiret de césure et un tiret porteur de sens ne se distinguent pas.)*
+
+**Le premier jet ajoutait les deux chiffres en incise après chaque groupe de
+cette plage. Retiré le 18 août, à la demande** — la forme avait été entendue en
+appel et jugée confuse. La personne dit son numéro par paires et l'attend par
+paires ; lui servir les chiffres derrière revient à corriger une compréhension
+qu'elle n'avait pas mise en doute. La garde était réelle mais visait un doute
+qui n'existe pas côté client : un francophone qui entend un composé d'un seul
+tenant le comprend. Ce qu'il faut empêcher, c'est la pause interne — et c'est le
+trait d'union qui s'en charge, pas la répétition.
+
+**La nouvelle forme, elle, n'a pas encore été entendue** : les crédits du compte
+Dograh étaient épuisés à l'heure de ce changement, donc aucun appel n'a pu la
+rejouer. C'est un arbitrage de lisibilité, à confirmer au premier appel — pas
+une mesure, à la différence de tout ce qui est daté au-dessus.
 
 Reste hors de portée de `_numero_valide` : un numéro étranger **écrit en
 international**, `+44…` ou `0044…`, qui ressort nettoyé de ses séparateurs et

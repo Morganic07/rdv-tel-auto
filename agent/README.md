@@ -80,7 +80,8 @@ l'API les rend masquées, et elles n'ont donc rien à faire dans le dépôt.
 
 L'agent a été recréé en entier à côté du sien — outils, configuration, graphe —
 et **il a tenu une conversation**, relevée mot pour mot : numéro dicté puis relu
-chiffre par chiffre, course unique retrouvée et relue pour confirmation,
+chiffre par chiffre — c'était la forme d'alors, remplacée par une relecture par
+paires le 17 août —, course unique retrouvée et relue pour confirmation,
 annulation appliquée, `annuler` reçu par le backend avec le bon identifiant et un
 téléphone résolu par le `preset_parameter`. Le workflow d'épreuve a ensuite été
 archivé, et les contrôles ci-dessous ont confirmé que le graphe et les six outils

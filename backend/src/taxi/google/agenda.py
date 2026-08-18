@@ -14,7 +14,6 @@ prévue dès le lot 1 pour cette story.
 
 import logging
 from dataclasses import dataclass
-from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -22,8 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from taxi.config import Settings, get_settings
 from taxi.db import transaction_ecriture
+from taxi.google.appels import RessourceAbsenteError, appeler
 from taxi.google.erreurs import (
-    AutorisationRefuseeError,
     ChauffeurInconnuError,
     ServiceGoogleIndisponibleError,
 )
@@ -35,9 +34,6 @@ _journal = logging.getLogger(__name__)
 # que les URL d'OAuth : un jeton d'accès part dans l'en-tête de ces requêtes.
 URL_CALENDRIERS = "https://www.googleapis.com/calendar/v3/calendars"
 
-# Personne n'attend au téléphone : voir `auth.DELAI_REPONSE_S`.
-DELAI_REPONSE_S = 10.0
-
 # Ce que le chauffeur verra dans la liste de ses agendas. Le prénom y figure
 # parce qu'un compte Google peut porter plusieurs agendas de ce genre — un
 # chauffeur qui remplace un collègue, un essai de déploiement.
@@ -48,22 +44,6 @@ DESCRIPTION = (
     "événement ici modifie le planning ; le standard peut refuser la "
     "modification et la remettre en place."
 )
-
-
-class AgendaAbsentError(Exception):
-    """Détail interne : Google dit que ce calendrier n'existe pas (ou plus).
-
-    Volontairement hors de la famille `GoogleError` : elle ne traverse pas ce
-    module. Ce qui en sort est un booléen, parce que « l'agenda n'est plus là »
-    n'est pas un échec du pont — c'est un état que le chauffeur a le droit de
-    produire depuis son compte.
-
-    Et elle n'est levée que là où l'absence est une réponse attendue : sur une
-    création, un 404 ne veut pas dire « l'agenda n'existe pas », il veut dire
-    que la requête est partie quelque part où l'on ne comprend pas ce qu'on
-    demande. La laisser s'échapper de là ferait sortir du module une exception
-    que personne n'attrape.
-    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +148,7 @@ async def creer_un_agenda(
     c'est cet affichage qui lui dit quand partir.
     """
     reglages = settings or get_settings()
-    charge = await _appeler(
+    charge = await appeler(
         "POST",
         URL_CALENDRIERS,
         jeton_acces=jeton_acces,
@@ -207,95 +187,13 @@ async def agenda_existe(
     colonne, et la requête part ailleurs que sur le calendrier qu'elle nomme.
     """
     try:
-        await _appeler(
+        await appeler(
             "GET",
             f"{URL_CALENDRIERS}/{quote(calendrier_id, safe='')}",
             jeton_acces=jeton_acces,
             client=client,
             absence_toleree=True,
         )
-    except AgendaAbsentError:
+    except RessourceAbsenteError:
         return False
     return True
-
-
-async def _appeler(
-    methode: str,
-    url: str,
-    *,
-    jeton_acces: str,
-    client: httpx.AsyncClient | None,
-    json: dict[str, Any] | None = None,
-    absence_toleree: bool = False,
-) -> Any:
-    """Appelle l'API Calendar et rend la charge JSON, ou traduit le refus."""
-    if client is None:
-        async with httpx.AsyncClient() as propre:
-            return await _appeler_avec(
-                propre, methode, url, jeton_acces, json, absence_toleree
-            )
-    return await _appeler_avec(client, methode, url, jeton_acces, json, absence_toleree)
-
-
-async def _appeler_avec(
-    client: httpx.AsyncClient,
-    methode: str,
-    url: str,
-    jeton_acces: str,
-    corps: dict[str, Any] | None,
-    absence_toleree: bool,
-) -> Any:
-    try:
-        reponse = await client.request(
-            methode,
-            url,
-            headers={"Authorization": f"Bearer {jeton_acces}"},
-            json=corps,
-            timeout=DELAI_REPONSE_S,
-        )
-    except httpx.HTTPError as erreur:
-        _journal.warning("Google : appel %s %s en échec (%s)", methode, url, erreur)
-        raise ServiceGoogleIndisponibleError("Google ne répond pas.") from erreur
-
-    if reponse.is_error:
-        _lever_pour(reponse, methode, url, absence_toleree)
-
-    try:
-        charge = reponse.json()
-    except ValueError as erreur:
-        raise ServiceGoogleIndisponibleError(
-            "Google a répondu quelque chose d'illisible."
-        ) from erreur
-    if not isinstance(charge, dict):
-        raise ServiceGoogleIndisponibleError(
-            "Google a répondu autre chose qu'un objet JSON."
-        )
-    return charge
-
-
-def _lever_pour(
-    reponse: httpx.Response, methode: str, url: str, absence_toleree: bool
-) -> None:
-    """Traduit un refus de l'API Calendar, selon ce qu'il faut en faire.
-
-    Trois conduites, comme au point d'entrée des jetons : redemander
-    l'autorisation (le jeton ne vaut plus, ou la portée ne suffit pas), traiter
-    l'absence de l'agenda, ou réessayer plus tard. Le message de Google n'est
-    pas relayé — il cite l'objet demandé.
-    """
-    code = reponse.status_code
-    _journal.warning("Google : réponse %s pour %s %s", code, methode, url)
-    if absence_toleree and code in (httpx.codes.NOT_FOUND, httpx.codes.GONE):
-        raise AgendaAbsentError
-    if code == httpx.codes.UNAUTHORIZED:
-        raise AutorisationRefuseeError(
-            "Google refuse le jeton d'accès : l'autorisation est à redemander "
-            "au chauffeur."
-        )
-    if code == httpx.codes.FORBIDDEN:
-        raise AutorisationRefuseeError(
-            "Google refuse l'accès à l'agenda : portée insuffisante ou quota "
-            "dépassé ; l'autorisation est à redemander avec la portée "
-            "attendue."
-        )
-    raise ServiceGoogleIndisponibleError(f"Google a refusé la demande (HTTP {code}).")
