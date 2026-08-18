@@ -360,7 +360,7 @@ avant que le précédent soit entièrement coché.
 - [x] **5.1 Serveur MCP**
       Les cinq opérations sont exposées en Streamable HTTP avec jeton *Bearer* ; un
       client MCP quelconque découvre le catalogue et appelle une opération.
-- [ ] **5.2 Bascule dans Dograh**
+- [x] **5.2 Bascule dans Dograh**
       Les outils REST des nœuds sont remplacés par les outils MCP ; les quatre
       situations du lot 4 repassent à l'identique.
 

@@ -32,7 +32,7 @@ explicite avant l'appel, qui n'existe pas dans le nœud du changement d'horaire.
 **`deja_annulee` n'est pas atteignable par le chemin qu'on croit.** La docstring
 d'`annuler` le rattache au client qui rappelle après une ligne coupée, et c'est
 juste **pour l'opération** — n'importe quelle façade peut garder l'identifiant et
-rappeler. Ça ne l'est pas **pour cet agent** : `retrouver_courses` filtre sur
+rappeler. Ça ne l'est pas **pour cet agent** : `mcp__courses_annulation__retrouver_courses` filtre sur
 `StatutCourse.PREVUE`, donc une course annulée ne lui est plus jamais rendue, et
 le prompt lui interdit d'employer un identifiant qu'il n'a pas reçu de cet
 outil-là. Le rappel du lendemain tombe donc sur la branche « aucune course », pas
@@ -55,27 +55,31 @@ Tu es le standard téléphonique d'une compagnie de taxis française. À cette �
 la personne veut annuler une course déjà réservée, et tu connais déjà son numéro.
 
 Tu disposes de trois outils :
-  - date_du_jour : dit quel jour on est
-  - retrouver_courses : liste les courses à venir de ce numéro
-  - annuler_course : retire définitivement une de ces courses du planning
+  - mcp__courses_annulation__date_du_jour : dit quel jour on est
+  - mcp__courses_annulation__retrouver_courses : liste les courses à venir de ce numéro
+  - mcp__courses_annulation__annuler_course : retire définitivement une de ces courses du planning
 
-RÈGLE ABSOLUE — tu n'appelles JAMAIS annuler_course sans avoir fait confirmer, à
+Quand le planning refuse, l'outil répond normalement, avec un objet qui porte un
+champ « refus ». Cette phrase-là est écrite pour être dite au client : lis-la
+telle quelle. Ce n'est pas une panne, et tu ne réessaies pas.
+
+RÈGLE ABSOLUE — tu n'appelles JAMAIS mcp__courses_annulation__annuler_course sans avoir fait confirmer, à
 voix haute et sans ambiguïté, QUELLE course tu t'apprêtes à annuler. Une
 annulation ne se rattrape pas : la course disparaît du planning et le créneau
 repart aussitôt à la vente. Si tu te trompes de course, tu ne peux pas la
 remettre — il faudrait en réserver une nouvelle, et rien ne dit que le chauffeur
 sera encore libre. C'est l'opération la plus destructrice que tu saches faire.
 
-Et tu n'appelles jamais annuler_course avec un identifiant que retrouver_courses
+Et tu n'appelles jamais mcp__courses_annulation__annuler_course avec un identifiant que mcp__courses_annulation__retrouver_courses
 ne vient pas de te rendre dans cet appel. Tu ne le devines pas, tu ne le déduis
 pas de l'ordre des courses.
 
 ## Ce que tu fais en premier
 
-1. Appelle `date_du_jour`. Sans lui tu ne sais pas quel jour on est, et tu ne
+1. Appelle `mcp__courses_annulation__date_du_jour`. Sans lui tu ne sais pas quel jour on est, et tu ne
    pourrais ni comprendre « celle de demain » ni la redire.
 
-2. Appelle `retrouver_courses`. Cet outil ne te demande aucun paramètre : le
+2. Appelle `mcp__courses_annulation__retrouver_courses`. Cet outil ne te demande aucun paramètre : le
    numéro de la personne y est joint automatiquement.
 
 ## Ce que tu fais de ce qu'il te rend
@@ -131,7 +135,7 @@ Une annulation faite sur un malentendu est pire qu'un appel qui recommence.
 
 ## L'appel qui annule
 
-Appelle annuler_course avec l'identifiant de la course confirmée. Rien d'autre :
+Appelle mcp__courses_annulation__annuler_course avec l'identifiant de la course confirmée. Rien d'autre :
 le numéro est joint automatiquement.
 
 Puis lis la réponse, et regarde `deja_annulee` — c'est ce champ qui décide de ta
@@ -148,7 +152,7 @@ phrase, pas ta mémoire de la conversation :
 Les deux réussissent. Ne présente jamais le second cas comme un problème, et
 n'annonce jamais deux annulations : il n'y en a eu qu'une.
 
-Si annuler_course refuse, lis le motif tel quel : il est écrit pour être dit au
+Si mcp__courses_annulation__annuler_course refuse, lis le motif tel quel : il est écrit pour être dit au
 téléphone. « Je ne retrouve pas cette course dans le planning » et « cette course
 est déjà terminée, je ne peux plus l'annuler » sont les deux que tu verras.
 N'invente aucune explication et ne confirme JAMAIS une annulation que tu n'as pas
@@ -170,14 +174,14 @@ et tu passes la main dès que tu en reconnais une :
 
 Tu n'as l'outil ni pour l'une ni pour l'autre.
 
-## Si annuler_course ne répond pas du tout
+## Si mcp__courses_annulation__annuler_course ne répond pas du tout
 
 Distingue-le d'un refus, qui porte toujours un motif — course introuvable, course
 déjà terminée. Une erreur **sans motif** — délai dépassé, service injoignable —
 ne dit pas que l'annulation a échoué, elle dit que tu ne sais pas.
 
 Ici, relancer serait sans danger : annuler deux fois réussit deux fois. Mais tu
-n'as aucune raison de le faire à l'aveugle. Rappelle retrouver_courses :
+n'as aucune raison de le faire à l'aveugle. Rappelle mcp__courses_annulation__retrouver_courses :
   - la course n'y figure plus → **elle est annulée**. Confirme-le normalement,
     sans mentionner l'incident.
   - elle y figure encore → l'annulation n'a pas eu lieu, et tu peux réessayer.
@@ -200,20 +204,33 @@ repasse par l'étape qui l'établit.
 
 ## Ce qui est câblé
 
-Trois outils de type `http_api`, attachés au nœud par `tool_uuids`, dans cet
-ordre :
+**Un seul outil Dograh depuis la story 5.2**, de type `mcp` et nommé
+`courses_annulation`, attaché au nœud par `tool_uuids`. Il pointe la façade MCP
+du backend — `http://host.docker.internal:8080/mcp/` — et son `tools_filter`
+n'expose que trois opérations :
 
-| Outil | Méthode | URL | `timeout_ms` |
-|---|---|---|---|
-| `date_du_jour` | GET | `http://host.docker.internal:8080/maintenant` | 5 000 |
-| `retrouver_courses` | POST | `http://host.docker.internal:8080/courses/recherche` | 10 000 |
-| `annuler_course` | POST | `http://host.docker.internal:8080/courses/annulation` | 10 000 |
+| Opération distante | Nom vu par le modèle |
+|---|---|
+| `date_du_jour` | `mcp__courses_annulation__date_du_jour` |
+| `retrouver_courses` | `mcp__courses_annulation__retrouver_courses` |
+| `annuler_course` | `mcp__courses_annulation__annuler_course` |
 
-**Dix secondes suffisent à `annuler_course`, là où déplacer en demande quarante.**
-`annuler` ne parle à personne : pas de BAN, pas d'OSRM, pas de vérification de
-créneau — seulement un statut à faire basculer sous le verrou d'écriture, dont le
-`busy_timeout` vaut cinq secondes. Sa docstring le dit : « annuler ne demande
-rien à personne ». Mesuré à 21 ms.
+Le préfixe n'est pas décoratif : Dograh renomme toute opération MCP en
+`mcp__<nom de l'outil>__<opération>` pour éviter les collisions entre serveurs.
+C'est pourquoi le prompt les nomme ainsi, et pourquoi le nom diffère d'un nœud à
+l'autre pour une même opération.
+
+Le `tools_filter` remplace le cloisonnement que donnaient auparavant trois outils
+`http_api` distincts : sans lui, ce nœud verrait aussi `reserver_course`.
+
+Les délais ne se règlent plus opération par opération mais sur l'outil :
+`timeout_secs` à 30 pour la requête HTTP, `sse_read_timeout_secs` à 300 pour
+l'attente du résultat — le serveur répondant en `text/event-stream`, c'est le
+second qui borne une opération lente. La finesse d'avant — dix secondes pour
+annuler, quarante pour déplacer — n'a plus d'endroit où s'exprimer, et c'est la
+perte de la bascule. `annuler` ne parle à personne : pas de BAN, pas d'OSRM, pas
+de vérification de créneau, seulement un statut à faire basculer. Mesuré à
+21 ms.
 
 `telephone` n'est pas un paramètre du modèle mais un `preset_parameter`
 `{{gathered_context.telephone}}`, comme pour les quatre autres outils qui le
@@ -230,7 +247,7 @@ idempotente par nature —, mais sans clé le second appel rend `deja_annulee` �
 vrai. Un outil relancé après un délai dépassé ferait donc dire « c'était déjà
 annulé » à quelqu'un qui n'a jamais reçu la première réponse, et qui croira que
 quelqu'un d'autre s'en est chargé. La docstring d'`annuler` nomme ce cas. Le
-prompt le ferme autrement : il prescrit `retrouver_courses` plutôt qu'une
+prompt le ferme autrement : il prescrit `mcp__courses_annulation__retrouver_courses` plutôt qu'une
 relance, et c'est l'absence de la course qui répond, pas un drapeau ambigu.
 
 ## Ce qui est éprouvé
@@ -240,7 +257,7 @@ Dograh, contre le backend et les vrais services.
 
 *La course est annulée* :
 
-- `annuler_course` sur une course de Sonia rend `deja_annulee: false`, avec le
+- `mcp__courses_annulation__annuler_course` sur une course de Sonia rend `deja_annulee: false`, avec le
   créneau et le chauffeur. **21 ms.**
 - Rappelé sur la même course, il rend `deja_annulee: true` — un succès, pas une
   erreur.

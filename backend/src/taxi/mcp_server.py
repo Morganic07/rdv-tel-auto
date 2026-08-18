@@ -36,9 +36,17 @@ union que le SDK publie en `anyOf` et livre avec `is_error=False` — le message
 arrive intact. Les pannes, elles, lèvent : le préfixe anglais n'y gêne personne,
 puisque rien de ce qui est indicible ne se lit au client.
 
-Lancer :
+**La façade est montée dans l'application REST, sur `/mcp`**, et n'écoute donc
+pas sur un port à elle — `uv run uvicorn taxi.api:app` sert les deux. Ce n'était
+pas le premier jet : un second processus sur 8081 a été écrit, puis défait, parce
+que Dograh ne peut joindre l'hôte que sur 8080. Mesuré depuis le conteneur : un
+port fermé et un port ouvert non autorisé donnent le **même** délai d'attente,
+c'est-à-dire que tout est jeté sauf 8080. Un second port aurait donc demandé une
+règle de pare-feu ici, puis une autre sur le serveur de la story 8.1.
 
-    uv run python -m taxi.mcp_server
+Le montage a d'autres mérites que de contourner cela : une seule surface exposée,
+un seul jeton à présenter, un seul client HTTP pour tout le processus — celui de
+l'application, que les outils reçoivent au lieu d'en ouvrir un second.
 
 Rien n'est construit à l'import — pas même le serveur. `test_erreurs.py` parcourt
 le paquet sans configuration, et `get_settings()` y échouerait faute de
@@ -48,14 +56,12 @@ le paquet sans configuration, et `get_settings()` y échouerait faute de
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from datetime import datetime
 from hmac import compare_digest
 from typing import Annotated
 
 import httpx
-import uvicorn
 from mcp.server import MCPServer
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
@@ -94,9 +100,13 @@ _journal = logging.getLogger(__name__)
 
 NOM_SERVEUR = "Courses taxi"
 
-# Le chemin que sert le transport Streamable HTTP. Celui du SDK, laissé tel quel
-# : c'est ce que les clients MCP essaient d'abord.
+# Le chemin auquel la façade est montée dans l'application REST. Celui du SDK,
+# laissé tel quel : c'est ce que les clients MCP essaient d'abord.
 CHEMIN_MCP = "/mcp"
+
+# Ce qu'un client doit appeler, slash compris. Le montage ne répond qu'à cette
+# forme — `app_du_transport` dit pourquoi, et ce que coûte l'oubli du slash.
+URL_MCP = f"{CHEMIN_MCP}/"
 
 # La portée exigée de tout appelant. Une seule, parce qu'il n'y a qu'un seul
 # niveau d'accès : la compagnie. Découper « lire » de « écrire » supposerait deux
@@ -173,48 +183,29 @@ def _url(reglages: Settings) -> AnyHttpUrl:
     hote = reglages.backend_host
     if hote in ("0.0.0.0", "::", ""):
         hote = "127.0.0.1"
-    return AnyHttpUrl(f"http://{hote}:{reglages.mcp_port}{CHEMIN_MCP}")
+    return AnyHttpUrl(f"http://{hote}:{reglages.backend_port}{URL_MCP}")
 
 
 def creer_serveur(
     *,
+    client_http: Callable[[], httpx.AsyncClient],
     fabrique: async_sessionmaker[AsyncSession] | None = None,
     settings: Settings | None = None,
 ) -> MCPServer[None]:
-    """Construit le serveur et ses six outils, sans rien ouvrir encore.
+    """Construit le serveur et ses six outils, sans rien ouvrir.
 
-    Les deux arguments existent pour les tests, comme `creer_app`. À vide, les
-    réglages sont lus ici — et non à l'import : ce module doit pouvoir être
-    importé sans configuration.
+    `client_http` est un **fournisseur**, appelé à chaque usage et non capturé :
+    le client de l'application n'existe pas encore quand cette fonction tourne,
+    il est ouvert par le cycle de vie. C'est celui de la façade REST, partagé —
+    un client par appel repaierait la poignée de main TLS pendant que le client
+    patiente, et deux clients pour un même processus n'auraient aucun sens.
 
-    Le client HTTP est ouvert par le `lifespan`, partagé par tout le processus,
-    pour la raison qu'`api.py` donne : un client par appel repaierait la poignée
-    de main TLS pendant que le client patiente.
+    Les deux autres arguments existent pour les tests. À vide, les réglages sont
+    lus ici — et non à l'import : ce module doit pouvoir être importé sans
+    configuration.
     """
     reglages = settings or get_settings()
     sessions = fabrique or creer_sessionmaker(get_engine())
-    # Rempli par le `lifespan`, jamais avant : ouvrir un client `httpx` à la
-    # construction laisserait des connexions ouvertes dans tout test qui
-    # construit un serveur sans le démarrer.
-    ouverts: dict[str, httpx.AsyncClient] = {}
-
-    def client_http() -> httpx.AsyncClient:
-        try:
-            return ouverts["http"]
-        except KeyError:  # pragma: no cover - le lifespan le pose toujours
-            raise RuntimeError(
-                "client HTTP absent : le serveur MCP a été appelé hors de son "
-                "cycle de vie"
-            ) from None
-
-    @asynccontextmanager
-    async def cycle(_: MCPServer[None]) -> AsyncIterator[None]:
-        async with httpx.AsyncClient() as propre:
-            ouverts["http"] = propre
-            try:
-                yield
-            finally:
-                ouverts.pop("http", None)
 
     serveur: MCPServer[None] = MCPServer(
         NOM_SERVEUR,
@@ -224,7 +215,9 @@ def creer_serveur(
             "pas une panne : c'est le planning qui répond, et la phrase est à "
             "lire au client telle quelle."
         ),
-        lifespan=cycle,
+        # Pas de `lifespan` ici : monté dans une application hôte, celui du SDK
+        # est désactivé, et c'est le cycle de vie de la façade REST qui ouvre
+        # tout — le client HTTP comme le gestionnaire de sessions du transport.
         token_verifier=JetonDeCompagnie(reglages),
         auth=AuthSettings(
             # Le jeton n'est émis par personne : la compagnie le distribue à la
@@ -434,41 +427,37 @@ def creer_serveur(
     return serveur
 
 
-def creer_app(
-    *,
-    fabrique: async_sessionmaker[AsyncSession] | None = None,
-    settings: Settings | None = None,
-) -> Starlette:
-    """L'application ASGI du transport Streamable HTTP.
+def app_du_transport(serveur: MCPServer[None], reglages: Settings) -> Starlette:
+    """L'application ASGI du transport Streamable HTTP, prête à être montée.
+
+    `streamable_http_path="/"` parce que le préfixe vient du montage.
+
+    **L'URL à publier porte donc un slash final : `…/mcp/`.** Monté sur `/mcp`,
+    le routeur interne ne connaît que `/` : `/mcp` sans slash déclenche un 307
+    vers `/mcp/`, que le client du SDK ne suit pas — il rend « Unexpected
+    content type » sur une réponse vide, une erreur qui ne désigne pas la cause.
+    Mesuré : `/mcp/` répond 200 là où `/mcp` échoue. Le SDK refusant un chemin
+    qui ne commence pas par `/`, aucun réglage ne fait répondre les deux formes,
+    et un montage racine — qui le permettrait — happe tout ce que les routes
+    REST n'ont pas pris. C'est donc l'URL publiée qui porte le slash, et
+    `_url()` comme la configuration de Dograh l'écrivent ainsi.
 
     `transport_security` est explicite parce que le défaut du SDK ne répond
     qu'aux requêtes adressées à `localhost` : sans allowlist, Dograh — qui
     appelle depuis son conteneur, par `host.docker.internal` — se verrait refuser
     avant même le jeton, avec une erreur qui ne désigne pas la cause. On y
-    déclare l'hôte que la configuration destine déjà à Dograh.
+    déclare l'hôte que la configuration destine déjà à Dograh, sur le port de
+    l'application, puisque la façade y est montée.
     """
-    reglages = settings or get_settings()
     hote_dograh = httpx.URL(reglages.dograh_backend_base_url).host
-    return creer_serveur(fabrique=fabrique, settings=reglages).streamable_http_app(
-        streamable_http_path=CHEMIN_MCP,
+    port = reglages.backend_port
+    return serveur.streamable_http_app(
+        streamable_http_path="/",
         transport_security=TransportSecuritySettings(
             allowed_hosts=[
-                f"{hote_dograh}:{reglages.mcp_port}",
-                f"127.0.0.1:{reglages.mcp_port}",
-                f"localhost:{reglages.mcp_port}",
+                f"{hote_dograh}:{port}",
+                f"127.0.0.1:{port}",
+                f"localhost:{port}",
             ],
         ),
     )
-
-
-def main() -> None:  # pragma: no cover - point d'entrée
-    reglages = get_settings()
-    uvicorn.run(
-        creer_app(settings=reglages),
-        host=reglages.backend_host,
-        port=reglages.mcp_port,
-    )
-
-
-if __name__ == "__main__":  # pragma: no cover - point d'entrée
-    main()

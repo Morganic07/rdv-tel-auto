@@ -6,11 +6,15 @@ Cinq choses vivent ici, et elles ne jouent pas le même rôle :
   source : on les modifie ici, puis on les pousse dans Dograh.
 - `workflow.json` — l'**export** du graphe tel qu'il est en service. On ne le
   modifie pas à la main : on le régénère.
-- `tools.json` — les six outils, **en gabarit** : deux valeurs y sont
-  déréférencées, `${CREDENTIAL_BACKEND}` et `${BACKEND_BASE_URL}`. La première
-  parce que l'identifiant du jeton diffère d'une installation à l'autre, la
-  seconde parce que l'URL du backend ne sera pas la même sur le VPS de la story
-  8.1 qu'en local.
+- `tools.json` — les **trois outils MCP** depuis la story 5.2, un par nœud
+  outillé, **en gabarit** : deux valeurs y sont déréférencées,
+  `${CREDENTIAL_BACKEND}` et `${BACKEND_BASE_URL}`. La première parce que
+  l'identifiant du jeton diffère d'une installation à l'autre, la seconde parce
+  que l'URL du backend ne sera pas la même sur le VPS de la story 8.1 qu'en
+  local. Chacun pointe `…/mcp/` — slash final compris, sans lequel le montage
+  répond par une redirection que le client MCP ne suit pas — et porte un
+  `tools_filter` qui reproduit ce que le nœud voyait du temps des six outils
+  `http_api`.
 - `outils.json` — la table qui relie chaque identifiant d'outil du graphe à son
   nom. Le graphe ne porte que des identifiants ; sans cette table, rien ne dit
   lequel est lequel.
@@ -37,9 +41,15 @@ uv run python agent/recreer.py --nom "Standard de rdv - inbound"
 uv run python agent/recreer.py --nom "Standard de rdv - inbound" --ecrire
 ```
 
-Le script crée le jeton de service, crée les six outils, pose la configuration,
-remplace les identifiants d'outils dans le graphe, puis crée et publie le
-workflow.
+Le script crée le jeton de service, crée les outils du compte, pose la
+configuration, remplace les identifiants d'outils dans le graphe, puis crée et
+publie le workflow.
+
+Depuis la story 5.2, la vérification de bout en bout n'est plus un appel d'outil
+mais le **catalogue MCP** : Dograh ne peuple `discovered_tools` qu'après avoir
+joint le serveur et présenté le jeton, donc un catalogue amputé arrête le script.
+`POST /tools/{uuid}/test` ne sert plus à rien ici — il rend « Only HTTP API tools
+can be tested ».
 
 **Rien n'est écrit sans `--ecrire`**, et c'est la seule garde qui vaille ici. Le
 premier jet se contentait d'afficher l'URL juste avant d'écrire, en annonçant
@@ -52,7 +62,7 @@ sont à l'échelle du **compte**, et un passage avec `--ecrire` les réécrit : 
 outil du même nom est mis à jour, jamais dupliqué. Recréer « à côté » ne met donc
 à l'abri que le graphe. La conséquence à surveiller est l'URL du backend : un
 `DOGRAH_BACKEND_BASE_URL` faux — `localhost` au lieu de `host.docker.internal` —
-réécrirait les six outils **de production** avec une URL injoignable depuis le
+réécrirait les outils **de production** avec une URL injoignable depuis le
 conteneur, et l'agent publié appellerait dans le vide. Le script avertit
 explicitement sur `localhost` et `127.0.0.1`, sans refuser : sur un VPS où Dograh
 et le backend partagent la machine, c'est la bonne valeur.
@@ -203,13 +213,26 @@ for depot in json.loads(gabarit):
     o = service.get(depot['name'])
     if o is None:
         print(f\"{depot['name']} : ABSENT du service\"); continue
+    def sans_catalogue(d):
+        c = (d or {}).get('config') or {}
+        if 'discovered_tools' not in c: return d
+        return {**d, 'config': {k: v for k, v in c.items() if k != 'discovered_tools'}}
     ecarts = [c for c in ('description','category','icon','icon_color','definition')
-              if o[c] != depot[c]]
+              if (sans_catalogue(o[c]) if c == 'definition' else o[c]) != depot[c]]
     print(f\"{depot['name']} : {'concordant' if not ecarts else 'DIVERGENT sur ' + str(ecarts)}\")
+    vus = {t.get('name') for t in ((o['definition'].get('config') or {}).get('discovered_tools') or [])}
+    manque = set(depot['definition']['config'].get('tools_filter') or []) - vus
+    if manque:
+        print(f\"  catalogue MCP amputé : {sorted(manque)} — serveur injoignable ou jeton refusé\")
     if table.get(o['tool_uuid']) != depot['name']:
         print(f\"  outils.json : {o['tool_uuid']} devrait valoir {depot['name']}\")
 "
 ```
+
+`discovered_tools` est retiré de la comparaison : le serveur le remplit lui-même
+— « Do not author this field » — et le dépôt ne le déclare pas. Il sert en
+revanche de sonde juste après : un catalogue amputé dit que Dograh n'a pas pu
+lire le serveur MCP, ce qu'aucune comparaison de champs ne révélerait.
 
 La substitution de l'URL suppose l'installation locale. Sur un autre déploiement,
 y mettre la valeur de `DOGRAH_BACKEND_BASE_URL` de cette installation-là — c'est

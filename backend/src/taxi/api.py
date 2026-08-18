@@ -70,6 +70,7 @@ from pydantic import BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import RequestResponseEndpoint
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from taxi import operations
 from taxi.adresses import Adresse, rechercher_adresse
@@ -999,18 +1000,63 @@ def creer_app(
     des routes.
     """
 
+    # Importé ici et non en tête de module : `mcp_server` importe d'`api` les
+    # modèles, la conversion de fuseau et le journal, donc un import croisé au
+    # premier niveau boucle. La dépendance est orientée dans ce sens-là parce que
+    # la façade MCP est celle qui vient par-dessus — décision D4 du PLAN.
+    from taxi import mcp_server
+
+    # La façade MCP est construite dans le cycle de vie, jamais ici : la
+    # construire maintenant demanderait les réglages, donc lirait
+    # l'environnement, ce que cette fonction s'interdit — `test_erreurs.py`
+    # parcourt le paquet sans configuration. Le montage ci-dessous délègue donc
+    # à ce que le cycle de vie aura posé.
+    monte: dict[str, ASGIApp] = {}
+
+    async def relais_mcp(scope: Scope, receive: Receive, send: Send) -> None:
+        transport = monte.get("mcp")
+        # Inatteignable par une requête, et mesuré : hors du cycle de vie, le
+        # middleware du jeton tombe d'abord sur `app.state.reglages` absent, donc
+        # aucune requête n'arrive jamais jusqu'ici. La garde reste parce que ce
+        # qui la rend inatteignable est l'ordre du middleware, pas une propriété
+        # de cette fonction — et parce qu'un `None` appelé donnerait une trace
+        # qui ne désigne pas la cause.
+        if transport is None:  # pragma: no cover - voir ci-dessus
+            raise RuntimeError(
+                "façade MCP appelée hors du cycle de vie de l'application"
+            )
+        await transport(scope, receive, send)
+
     @asynccontextmanager
     async def cycle(app: FastAPI) -> AsyncIterator[None]:
-        app.state.reglages = settings or get_settings()
+        reglages = settings or get_settings()
+        app.state.reglages = reglages
         app.state.fabrique = fabrique or creer_sessionmaker(get_engine())
+        serveur_mcp = mcp_server.creer_serveur(
+            client_http=lambda: app.state.client_http,
+            fabrique=app.state.fabrique,
+            settings=reglages,
+        )
+        monte["mcp"] = mcp_server.app_du_transport(serveur_mcp, reglages)
         # Un client partagé par tout le processus : les connexions vers la BAN et
         # OSRM restent ouvertes d'un appel à l'autre, là où un client par requête
         # repaierait la poignée de main TLS pendant que le client patiente. Le
         # délai de garde n'est pas posé ici : `adresses.py` et `trajets.py` le
-        # passent à chaque appel, chacun le sien.
-        async with httpx.AsyncClient() as propre:
-            app.state.client_http = propre
-            yield
+        # passent à chaque appel, chacun le sien. La façade MCP le reçoit et n'en
+        # ouvre pas un second.
+        try:
+            async with httpx.AsyncClient() as propre:
+                app.state.client_http = propre
+                # Monté dans une application hôte, le SDK désactive son propre
+                # cycle de vie : sans ce `run()`, toute requête MCP échoue.
+                async with serveur_mcp.session_manager.run():
+                    yield
+        finally:
+            # Retiré à l'arrêt, sinon une requête tardive atteindrait un
+            # transport dont le gestionnaire de sessions est déjà fermé, et
+            # échouerait de l'intérieur du SDK plutôt que sur la faute claire
+            # que `relais_mcp` sait dire.
+            monte.pop("mcp", None)
 
     app = FastAPI(
         title="Backend courses",
@@ -1283,6 +1329,17 @@ def creer_app(
             trace.course_id = annulation.course_id
             return rendu
 
+    # Monté **après** les routes, comme le SDK le demande : Starlette les essaie
+    # dans l'ordre, donc un `Mount` posé plus tôt happerait les chemins déclarés
+    # ensuite. Sur `/mcp` et non à la racine : un montage racine happe tout ce
+    # que les routes n'ont pas pris, et rendait alors 404 là où l'API répondait
+    # 405 — mesuré, trois tests du lot 3 sont tombés dessus.
+    #
+    # Le middleware du jeton s'applique aussi à cette route, puisqu'il précède
+    # le routage : le jeton est donc vérifié deux fois, ici et par le
+    # `TokenVerifier` du SDK. C'est voulu — la story du lot 3 dit « toute
+    # route », et la seconde vérification est celle qui porte la portée MCP.
+    app.mount(mcp_server.CHEMIN_MCP, relais_mcp)
     return app
 
 

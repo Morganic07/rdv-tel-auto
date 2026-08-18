@@ -6,13 +6,7 @@ from pathlib import Path
 from typing import Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import (
-    Field,
-    SecretStr,
-    ValidationError,
-    field_validator,
-    model_validator,
-)
+from pydantic import Field, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # En dépôt, le .env vit à la racine ; une fois le paquet installé dans un
@@ -43,14 +37,6 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+aiosqlite:///data/taxi.db"
     backend_host: str = "0.0.0.0"
     backend_port: int = Field(default=8080, ge=1, le=65535)
-
-    # La façade MCP est un second processus — `python -m taxi.mcp_server` —, donc
-    # un second port : partager `BACKEND_PORT` empêcherait les deux façades de
-    # tourner ensemble, et la seconde démarrée mourrait sur « address already in
-    # use », une erreur qui ne dit pas que c'est la configuration qui est en
-    # cause. Un validateur croisé refuse l'égalité plutôt que de la laisser
-    # découvrir au démarrage.
-    mcp_port: int = Field(default=8081, ge=1, le=65535)
 
     # Aucune valeur par défaut : sans jeton, l'API serait ouverte à tous.
     backend_token: SecretStr
@@ -107,22 +93,6 @@ class Settings(BaseSettings):
                 'python -c "import secrets; print(secrets.token_urlsafe(32))"'
             )
         return SecretStr(nettoye)
-
-    @model_validator(mode="after")
-    def _deux_ports_distincts(self) -> Self:
-        """Deux façades, deux processus, donc deux ports.
-
-        Sans cette garde, l'égalité ne se découvre qu'au démarrage de la seconde,
-        par un « address already in use » qui accuse le réseau et non la
-        configuration — et seulement si les deux sont lancées dans cet ordre.
-        """
-        if self.mcp_port == self.backend_port:
-            raise ValueError(
-                f"MCP_PORT et BACKEND_PORT valent tous deux {self.backend_port} ; "
-                "les deux façades sont deux processus et ne peuvent pas écouter "
-                "le même port"
-            )
-        return self
 
     @field_validator("compagnie_timezone")
     @classmethod

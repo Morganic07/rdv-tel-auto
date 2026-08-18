@@ -45,20 +45,20 @@ from test_api import (
 )
 
 from taxi import api, operations
-from taxi.mcp_server import CHEMIN_MCP, PORTEE, JetonDeCompagnie, creer_app
+from taxi.api import creer_app
+from taxi.mcp_server import CHEMIN_MCP, PORTEE, URL_MCP, JetonDeCompagnie
 from taxi.models import Chauffeur, EntreeJournal
 
 # L'hôte que le transport ASGI présente. Il figure dans l'allowlist du serveur
 # parce que `dograh_backend_base_url` le désigne : sans cela le transport
 # refuserait avant même de lire le jeton.
 #
-# Le port est celui de la façade MCP — 8081 par défaut, et distinct de celui du
-# backend REST. L'allowlist est construite dessus : la porter à 8080 fait
-# refuser les dix appels avant toute authentification, sur une erreur qui ne
-# nomme pas le port. Mesuré en changeant le réglage.
+# Le port est celui de l'application, puisque la façade MCP y est montée. Le
+# changer sans changer l'allowlist fait refuser tous les appels avant toute
+# authentification, sur une erreur qui ne nomme pas le port.
 HOTE = "mcp.test"
-PORT_MCP = 8081
-BASE = f"http://{HOTE}:{PORT_MCP}"
+PORT = 8080
+BASE = f"http://{HOTE}:{PORT}"
 
 
 @pytest.fixture(autouse=True)
@@ -116,7 +116,7 @@ async def ouvrir_mcp(
             base_url=BASE,
             headers=entetes,
         ) as http,
-        streamable_http_client(f"{BASE}{CHEMIN_MCP}", http_client=http) as flux,
+        streamable_http_client(f"{BASE}{URL_MCP}", http_client=http) as flux,
     ):
         lecture, ecriture = flux[0], flux[1]
         async with ClientSession(lecture, ecriture) as session:
@@ -196,7 +196,10 @@ async def test_une_operation_repond_par_le_transport(
 
 
 async def frapper(
-    fabrique: async_sessionmaker[AsyncSession], *, jeton: str | None
+    fabrique: async_sessionmaker[AsyncSession],
+    *,
+    jeton: str | None,
+    chemin: str = URL_MCP,
 ) -> httpx2.Response:
     """Une requête d'initialisation brute, sans passer par le client MCP.
 
@@ -220,7 +223,7 @@ async def frapper(
         ) as http,
     ):
         return await http.post(
-            CHEMIN_MCP,
+            chemin,
             headers=entetes,
             json={
                 "jsonrpc": "2.0",
@@ -249,6 +252,28 @@ async def test_sans_jeton_rien_ne_s_ouvre(
     # Exigé par la RFC 7235 sur tout 401, comme côté REST : il dit au client
     # comment s'authentifier au lieu de le laisser deviner.
     assert "Bearer" in reponse.headers.get("www-authenticate", "")
+
+
+async def test_l_url_sans_slash_final_redirige_au_lieu_de_repondre(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """Le piège de la bascule, figé ici parce qu'il a coûté cher à diagnostiquer.
+
+    La façade est montée sur `/mcp` et son routeur interne ne connaît que `/` :
+    `/mcp` sans slash déclenche un 307 que le client du SDK ne suit pas — il rend
+    « Unexpected content type » sur une réponse vide, une erreur qui ne désigne
+    pas la cause. C'est pourquoi l'URL publiée est `URL_MCP`, slash compris.
+
+    Ce test tombe si quelqu'un change le montage sans changer l'URL publiée, ou
+    l'inverse.
+    """
+    redirige = await frapper(sessions_independantes, jeton=JETON, chemin=CHEMIN_MCP)
+    assert redirige.status_code == 307
+    assert redirige.headers["location"].endswith(URL_MCP)
+
+    repond = await frapper(sessions_independantes, jeton=JETON, chemin=URL_MCP)
+    assert repond.status_code == 200
+    assert repond.headers["content-type"].startswith("text/event-stream")
 
 
 async def test_un_jeton_faux_ne_vaut_pas_mieux_qu_aucun(

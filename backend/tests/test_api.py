@@ -2082,6 +2082,12 @@ ROUTES = [
     ("GET", "/docs"),
     ("GET", "/docs/oauth2-redirect"),
     ("GET", "/redoc"),
+    # La façade MCP du lot 5, montée dans cette application faute de second port
+    # joignable depuis Dograh. Le middleware la couvre comme le reste — c'est
+    # même la première vérification du jeton, le `TokenVerifier` du SDK étant la
+    # seconde. Un POST sans jeton doit donc rendre 401 ici aussi, et non la
+    # réponse d'erreur du protocole MCP.
+    ("POST", "/mcp"),
 ]
 
 
