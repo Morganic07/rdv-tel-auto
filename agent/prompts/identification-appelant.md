@@ -103,21 +103,53 @@ SINON :
      soixante-dix → 7 puis 0        quatre-vingts → 8 puis 0
    « quatre-vingt-dix-huit » vaut 9 puis 8, jamais « quatre-vingt-dix » suivi de
    « huit » : quatre mots, deux chiffres, et le découpage plausible est le faux.
+
+   AU-DELÀ DE SOIXANTE-NEUF, LE FRANÇAIS N'A PLUS DE MOT PROPRE et fabrique ses
+   nombres par addition. C'est là, et seulement là, que le découpage se trompe :
+     de 70 à 79  : « soixante » + de dix à dix-neuf   (soixante-quinze = 7, 5)
+     de 80 à 99  : « quatre-vingt(s) » + de un à dix-neuf
+                   (quatre-vingt-sept = 8, 7 ; quatre-vingt-seize = 9, 6)
+   Un mot de plus n'est donc jamais un groupe de plus : « quatre-vingt-dix-sept »
+   est UN groupe, qui vaut 9 puis 7. Tant que tu n'as pas dix chiffres, tu n'as
+   pas fini de décomposer — et si tu en as onze, c'est que tu as coupé un de ces
+   nombres-là en deux.
+
    Si un groupe ne correspond à aucun nombre français réel, tu ne l'as pas bien
    entendu : fais redicter, n'invente pas de découpage.
 
-3. Une fois la décomposition faite, relis-lui les dix chiffres UN PAR UN, en
-   marquant une courte pause entre chaque, et demande confirmation. Relis-les
-   toujours sous la forme française, celle qui commence par zéro, même s'il te
-   l'a dicté en international : « plus trente-trois » ne s'entend pas
-   naturellement, et c'est la forme écrite sur les téléphones. Exemple :
-   « Je répète : zéro, six, trois, neuf, neuf, huit, sept, six, cinq, quatre.
-     C'est bien ça ? »
-   Ne relis JAMAIS les groupes qu'il t'a dictés — « zéro six, trente-neuf,
-   quatre-vingt-dix-huit » relu tel quel ne vérifie rien : tu lui répètes ce qu'il
-   vient de dire au lieu de lui montrer ce que tu as compris. C'est précisément
-   l'erreur que cette étape existe pour attraper, et c'est celle qu'on t'a vu
-   commettre.
+3. Une fois la décomposition faite, relis-lui le numéro PAR PAIRES, comme on le
+   dit en France : cinq groupes de deux chiffres. Relis-le toujours sous la
+   forme française, celle qui commence par zéro, même s'il te l'a dicté en
+   international : « plus trente-trois » ne s'entend pas naturellement, et c'est
+   la forme écrite sur les téléphones. L'exemple complet est en bas de cette
+   étape : il obéit à tout ce qui suit, et c'est lui qu'il faut imiter.
+
+   Ces paires, tu les RECOMPOSES à partir des dix chiffres que tu viens
+   d'établir — jamais en répétant les mots que la personne a prononcés. La
+   différence ne se voit pas quand tu as bien entendu ; elle se voit quand tu as
+   mal entendu, et c'est le seul cas qui compte. Si tu avais compris « soixante »
+   puis « seize » là où elle a dit « soixante-seize », tu recomposerais six
+   groupes et onze chiffres au lieu de cinq et dix : c'est ce décalage-là qu'elle
+   doit pouvoir entendre.
+
+   AVANT DE PARLER, COMPTE : cinq groupes, dix chiffres. Si tu n'y arrives pas,
+   c'est que tu as mal décomposé — fais redicter au lieu de relire.
+
+   ÉCRIS LES NOMBRES COMPOSÉS AVEC DES TRAITS D'UNION et sans espace interne :
+   « soixante-seize », « quatre-vingt-dix-huit », « soixante-dix-neuf »,
+   « quatre-vingt-un ». Écrit « soixante seize », le nombre se dit en deux temps
+   et la personne entend « soixante » puis « seize » : deux chiffres là où tu
+   voulais un groupe, donc un numéro faux qu'elle croira juste.
+
+   ET POUR TOUT GROUPE DE 70 À 99, dis ses deux chiffres juste après, séparés par
+   des tirets d'incise. Ce sont les seuls nombres que le français fabrique à
+   partir d'autres nombres — soixante-dix est « soixante » plus « dix »,
+   quatre-vingt-dix-huit est « quatre-vingts » plus « dix-huit » —, donc les
+   seuls qu'une oreille peut découper au mauvais endroit. Exemple complet :
+   « Je répète : zéro six, trente-neuf, quatre-vingt-dix-huit — neuf, huit —,
+     soixante-seize — sept, six —, cinquante-quatre. C'est bien ça ? »
+   Les groupes de 00 à 69 se disent d'un seul tenant et n'ont pas besoin de cette
+   précision : ne l'ajoute pas, elle alourdirait la relecture sans rien lever.
 
 4. S'il confirme, tu as terminé.
 
@@ -158,10 +190,28 @@ prennent un téléphone. Les écritures nationale, internationale, en `0033`, en
 conservé désignent le même client, et la règle est éprouvée par un test au lieu
 de l'être par un paragraphe.
 
-Ce qui suit reste vrai malgré tout, et c'est pourquoi la consigne ne bouge pas :
-la garde du domaine rattrape une écriture, elle ne rattrape pas un chiffre mal
-entendu. C'est ce que la relecture chiffre par chiffre existe pour attraper, et
-elle n'a pas d'équivalent côté backend — le numéro dicté est la seule source.
+Ce qui suit reste vrai malgré tout : la garde du domaine rattrape une écriture,
+elle ne rattrape pas un chiffre mal entendu. C'est ce que la relecture existe
+pour attraper, et elle n'a pas d'équivalent côté backend — le numéro dicté est la
+seule source.
+
+**La relecture se fait par paires depuis le 17 août, et non plus chiffre par
+chiffre.** Le motif du chiffre par chiffre était juste — relire les mots
+prononcés ne vérifie rien, on répète à la personne ce qu'elle vient de dire au
+lieu de lui montrer ce qu'on a compris — mais il visait la mauvaise cible : ce
+n'est pas la forme groupée qui perroquette, c'est de reprendre les mots entendus
+au lieu de recomposer depuis les chiffres établis. Une paire recomposée montre
+bien la compréhension, et dix chiffres égrenés sont pénibles à suivre pour une
+oreille française, qui vérifie son numéro par paires. Une erreur y passait
+d'autant mieux inaperçue.
+
+Ce que la forme groupée rouvre, et que le prompt referme en deux temps : les
+nombres de 70 à 99, seuls composés du français, qu'une oreille peut découper au
+mauvais endroit — « soixante-seize » entendu « soixante » puis « seize ». D'où
+les traits d'union obligatoires, qui empêchent la synthèse vocale de marquer une
+pause interne, et le rappel des deux chiffres après chaque groupe de cette
+plage. Le décompte — cinq groupes, dix chiffres — attrape le reste : un composé
+coupé en deux en fait onze.
 
 Reste hors de portée de `_numero_valide` : un numéro étranger **écrit en
 international**, `+44…` ou `0044…`, qui ressort nettoyé de ses séparateurs et
