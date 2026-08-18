@@ -33,6 +33,18 @@ DELAI_REPONSE_S = 10.0
 class RessourceAbsenteError(Exception):
     """Détail interne du pont : Google dit que cet objet n'existe pas (ou plus).
 
+    **Elle porte le code HTTP**, parce que deux situations très différentes se
+    présentent sous la même forme : 404, l'objet demandé n'existe pas — un
+    agenda que le chauffeur a supprimé —, et 410, ce qui existait a disparu,
+    ce que la relecture reçoit quand son jeton de synchronisation est trop
+    vieux. Les confondre faisait tenter un balayage complet sur un agenda
+    absent, donc une requête vouée à l'échec toutes les quarante-cinq
+    secondes, précédée d'un avertissement qui annonçait un jeton périmé alors
+    que le jeton n'était pour rien dans l'affaire.
+
+    Les appelants qui n'ont pas à faire la différence — la poussée, la
+    vérification d'un agenda — l'attrapent sans regarder ce code.
+
     Volontairement hors de la famille `GoogleError`, et jamais rendue à un
     appelant du pont : l'absence n'est pas un échec. Un agenda supprimé depuis
     le compte du chauffeur se recrée, un événement qu'il a effacé se repose. Ce
@@ -44,6 +56,10 @@ class RessourceAbsenteError(Exception):
     n'existe pas », il dit que la requête est partie quelque part où l'on ne
     comprend pas ce qu'elle demande.
     """
+
+    def __init__(self, code: int) -> None:
+        super().__init__(f"Google : ressource absente (HTTP {code})")
+        self.code = code
 
 
 class RessourceExistanteError(Exception):
@@ -84,11 +100,19 @@ async def appeler(
     jeton_acces: str,
     client: httpx.AsyncClient | None,
     json: dict[str, Any] | None = None,
+    parametres: dict[str, Any] | None = None,
     absence_toleree: bool = False,
     conflit_tolere: bool = False,
     corps_attendu: bool = True,
 ) -> dict[str, Any]:
     """Appelle l'API Calendar et rend la charge JSON, ou traduit le refus.
+
+    `parametres` est la chaîne de requête, que la relecture de la story 6.3
+    emploie seule — jeton de synchronisation, bornes, pagination. Elle passe par
+    `httpx` plutôt que par une URL assemblée à la main : un jeton de
+    synchronisation est opaque et peut porter n'importe quel caractère, et le
+    concaténer sans l'encoder produirait une requête que Google lit de travers,
+    donc un balayage complet à chaque passage.
 
     `corps_attendu` existe pour la suppression d'un événement, à laquelle Google
     répond `204 No Content` : exiger un objet JSON de cette réponse-là ferait
@@ -101,9 +125,11 @@ async def appeler(
     if client is None:
         async with httpx.AsyncClient() as propre:
             return await _appeler_avec(
-                propre, methode, url, jeton_acces, json, tolerances
+                propre, methode, url, jeton_acces, json, parametres, tolerances
             )
-    return await _appeler_avec(client, methode, url, jeton_acces, json, tolerances)
+    return await _appeler_avec(
+        client, methode, url, jeton_acces, json, parametres, tolerances
+    )
 
 
 async def _appeler_avec(
@@ -112,6 +138,7 @@ async def _appeler_avec(
     url: str,
     jeton_acces: str,
     corps: dict[str, Any] | None,
+    parametres: dict[str, Any] | None,
     tolerances: _Tolerances,
 ) -> dict[str, Any]:
     try:
@@ -120,6 +147,7 @@ async def _appeler_avec(
             url,
             headers={"Authorization": f"Bearer {jeton_acces}"},
             json=corps,
+            params=parametres,
             timeout=DELAI_REPONSE_S,
         )
     except httpx.HTTPError as erreur:
@@ -158,7 +186,7 @@ def _lever_pour(
     code = reponse.status_code
     _journal.warning("Google : réponse %s pour %s %s", code, methode, url)
     if tolerances.absence and code in (httpx.codes.NOT_FOUND, httpx.codes.GONE):
-        raise RessourceAbsenteError
+        raise RessourceAbsenteError(code)
     if tolerances.conflit and code == httpx.codes.CONFLICT:
         raise RessourceExistanteError
     if code == httpx.codes.UNAUTHORIZED:
