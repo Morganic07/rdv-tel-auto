@@ -16,13 +16,13 @@ sur la course : un événement dont les horaires donnent la même empreinte est 
 nôtre, et il ne s'est rien passé.
 
 **Ce module ne décide rien.** Il rend ce qu'il a vu — modifications, échos,
-étrangers — et journalise. L'adoption ou le retour à l'état d'origine est la
-story 6.4 ; l'y mêler ferait décider deux modules du même sujet.
+étrangers — et journalise. L'adoption ou le retour à l'état d'origine est
+l'affaire d'`arbitrage.py` ; l'y mêler ferait décider deux modules du même
+sujet. C'est `synchronisation.py` qui enchaîne les deux, et lui seul les
+connaît tous les deux.
 """
 
-import asyncio
 import logging
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -66,11 +66,6 @@ EVENEMENTS_PAR_PAGE = 250
 # `nextPageToken` ferait tourner la relecture sans fin, dans une tâche de fond
 # que personne ne regarde.
 PAGES_MAX = 20
-
-# La tâche de relecture périodique, quand elle tourne. Une seule par processus :
-# deux boucles sur le même agenda consommeraient le même jeton de
-# synchronisation et se voleraient leurs modifications.
-_BOUCLE: asyncio.Task[None] | None = None
 
 
 class Genre(StrEnum):
@@ -118,6 +113,15 @@ class Relecture:
     echos: int = 0
     etrangers: int = 0
     balayage_complet: bool = False
+    # Le jeton que Google a rendu pour la suite, **non écrit en base**. C'est
+    # l'appelant qui décide de l'y poser, et seulement s'il a fini d'arbitrer ce
+    # que cette passe a trouvé : écrit ici, il déclarait vues des modifications
+    # que l'arbitrage n'avait pas encore traitées, et une lecture incrémentale
+    # ne redonne jamais un événement qui n'a pas rebougé depuis. Une
+    # modification reportée était donc perdue pour de bon, planning et agenda
+    # restant durablement en désaccord — le silence même que ce lot existe pour
+    # supprimer.
+    prochain_jeton: str | None = None
 
 
 async def relire_les_agendas(
@@ -160,10 +164,14 @@ async def relire_un_agenda(
 ) -> Relecture:
     """Relit un agenda depuis son jeton, et classe ce qui en revient.
 
-    Le jeton de synchronisation n'est écrit **qu'à la fin**, une fois les
-    modifications classées : posé plus tôt, une panne au milieu du classement
-    ferait repartir la relecture suivante d'après les changements qu'on vient
-    de perdre — et le déplacement d'un chauffeur ne serait jamais vu.
+    **Le jeton rendu n'est pas écrit ici**, il voyage dans
+    `Relecture.prochain_jeton`. Le poser voudrait dire « tout ce qui précède est
+    traité », et cette fonction ne fait que lire : c'est
+    `synchronisation.une_passe` qui l'écrit par `noter_le_jeton`, une fois
+    l'arbitrage conclu. Elle l'écrivait elle-même jusqu'à la story 6.4, et une
+    modification que l'arbitrage ne concluait pas était alors déclarée vue —
+    donc perdue, une lecture incrémentale ne redonnant jamais un événement qui
+    n'a pas rebougé depuis le jeton.
     """
     async with fabrique() as session:
         chauffeur = await session.get(Chauffeur, chauffeur_id)
@@ -205,9 +213,8 @@ async def relire_un_agenda(
     relecture = await _classer(fabrique, chauffeur_id, evenements)
     relecture.balayage_complet = complet
 
-    if prochain_jeton:
-        await _noter_le_jeton(fabrique, chauffeur_id, prochain_jeton)
-    else:
+    relecture.prochain_jeton = prochain_jeton
+    if not prochain_jeton:
         # Google rend `nextSyncToken` sur la dernière page, et lui seul. Son
         # absence n'est pas une panne — une réponse tronquée par le plafond de
         # pages en est privée —, mais elle condamne la relecture suivante à
@@ -526,84 +533,20 @@ def _instant(borne: Any) -> datetime | None:
     return lu.astimezone(UTC)
 
 
-async def _noter_le_jeton(
+async def noter_le_jeton(
     fabrique: async_sessionmaker[AsyncSession], chauffeur_id: int, jeton_sync: str
 ) -> None:
-    """Mémorise où en est la relecture de cet agenda."""
+    """Mémorise où en est la relecture de cet agenda.
+
+    **Appelée par `synchronisation.py`, jamais d'ici.** Poser ce jeton veut dire
+    « tout ce qui précède est traité », et la relecture ne sait pas si ça l'est :
+    elle n'a fait que lire. Le jour où elle l'écrivait elle-même, une
+    modification que l'arbitrage n'avait pas conclue était déclarée vue, et
+    Google ne la redonnait plus jamais — l'agenda et le planning restaient en
+    désaccord sans que rien ne le signale.
+    """
     async with fabrique() as session, transaction_ecriture(session):
         chauffeur = await session.get(Chauffeur, chauffeur_id)
         if chauffeur is None:
             return
         chauffeur.sync_token_google = jeton_sync
-
-
-def demarrer_la_boucle(
-    fabrique: async_sessionmaker[AsyncSession],
-    *,
-    settings: Settings | None,
-    client: httpx.AsyncClient | None = None,
-) -> None:
-    """Lance la relecture périodique, si le pont est configuré.
-
-    Même garde que la poussée : sans identifiants Google, il n'y a pas de pont,
-    et le backend tourne très bien sans — ce que la story 6.5 exige.
-    """
-    global _BOUCLE
-    if settings is None or not settings.google_client_id.strip():
-        return
-    if _BOUCLE is not None and not _BOUCLE.done():
-        _journal.warning("Google : la relecture périodique tourne déjà")
-        return
-    _BOUCLE = asyncio.create_task(_boucler(fabrique, settings=settings, client=client))
-
-
-async def arreter_la_boucle() -> None:
-    """Arrête la relecture périodique et attend qu'elle ait rendu la main.
-
-    **L'annulation peut tomber au milieu d'une passe**, entre les événements lus
-    et le jeton mémorisé, et c'est sans conséquence : le jeton s'écrit en une
-    transaction, donc jamais à moitié, et la passe suivante repartira de
-    l'ancien. Elle relira alors des modifications déjà vues — que la story 6.4
-    comparera à l'état de la base, où elles n'auront rien changé. Perdre du
-    travail est ici préférable à en inventer.
-    """
-    global _BOUCLE
-    if _BOUCLE is None:
-        return
-    tache, _BOUCLE = _BOUCLE, None
-    tache.cancel()
-    # L'annulation attendue : c'est nous qui venons de la demander. La laisser
-    # remonter la ferait apparaître dans l'arrêt du processus, qui n'a rien à en
-    # faire — et `suppress` dit cela mieux qu'un `except … pass`, que les
-    # conventions du dépôt interdisent par ailleurs.
-    with suppress(asyncio.CancelledError):
-        await tache
-
-
-async def _boucler(
-    fabrique: async_sessionmaker[AsyncSession],
-    *,
-    settings: Settings,
-    client: httpx.AsyncClient | None,
-) -> None:
-    """Relit tous les agendas, à intervalle régulier, jusqu'à l'arrêt.
-
-    **L'attente vient d'abord.** Au démarrage, le pont n'a encore rien poussé et
-    l'application finit de se monter ; relire tout de suite ne trouverait rien
-    et ferait partir une requête pendant que le cycle de vie s'installe. C'est
-    aussi ce qui laisse un test dérouler ce cycle sans qu'aucun appel sortant ne
-    parte.
-
-    Aucune erreur ne sort d'ici : une exception laissée s'échapper tuerait la
-    tâche, et la synchronisation s'arrêterait pour de bon — en silence, jusqu'au
-    prochain redémarrage.
-    """
-    intervalle = settings.google_sync_interval_s
-    while True:
-        await asyncio.sleep(intervalle)
-        try:
-            await relire_les_agendas(fabrique, settings=settings, client=client)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            _journal.exception("Google : passe de relecture en échec")

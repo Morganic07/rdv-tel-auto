@@ -410,7 +410,11 @@ async def test_le_premier_balayage_est_borne_et_rend_un_jeton(
     assert "syncToken" not in envoyes
     assert envoyes["showDeleted"] == "true"
     assert "timeMin" in envoyes and "timeMax" in envoyes
-    assert await jeton_memorise(sessions_independantes, chauffeur_id) == "sync-1"
+    # **Rendu, pas écrit.** Poser ce jeton veut dire « tout ce qui précède est
+    # traité », et la relecture ne fait que lire : c'est `synchronisation.py`
+    # qui l'écrit, une fois l'arbitrage conclu.
+    assert relecture.prochain_jeton == "sync-1"
+    assert await jeton_memorise(sessions_independantes, chauffeur_id) is None
 
 
 @respx.mock
@@ -442,7 +446,7 @@ async def test_la_relecture_suivante_repart_du_jeton_et_de_lui_seul(
     # fait remonter les événements que le chauffeur efface, et il est déclaré
     # dans deux dictionnaires de paramètres, donc oubliable dans un seul.
     assert envoyes["showDeleted"] == "true"
-    assert await jeton_memorise(sessions_independantes, chauffeur_id) == "sync-2"
+    assert relecture.prochain_jeton == "sync-2"
 
 
 @respx.mock
@@ -472,7 +476,7 @@ async def test_un_jeton_perime_fait_reprendre_par_un_balayage_complet(
     assert relecture.balayage_complet is True
     assert routes.call_count == 2
     assert "timeMin" in dict(routes.calls.last.request.url.params)
-    assert await jeton_memorise(sessions_independantes, chauffeur_id) == "sync-neuf"
+    assert relecture.prochain_jeton == "sync-neuf"
 
 
 @respx.mock
@@ -511,7 +515,7 @@ async def test_la_pagination_est_suivie_jusqu_au_jeton(
     assert routes.call_count == 2
     assert dict(routes.calls.last.request.url.params)["pageToken"] == "page-2"
     assert len(relecture.modifications) == 1
-    assert await jeton_memorise(sessions_independantes, chauffeur_id) == "sync-2"
+    assert relecture.prochain_jeton == "sync-2"
 
 
 @respx.mock
@@ -529,8 +533,11 @@ async def test_un_balayage_sans_jeton_rendu_ne_memorise_rien(
     poser_un_jeton(chauffeur_id, reglage)
     simuler_la_liste(page(jeton=None))
 
-    await pull.relire_un_agenda(sessions_independantes, chauffeur_id, settings=reglage)
+    relecture = await pull.relire_un_agenda(
+        sessions_independantes, chauffeur_id, settings=reglage
+    )
 
+    assert relecture.prochain_jeton is None
     assert await jeton_memorise(sessions_independantes, chauffeur_id) == "sync-1"
 
 
@@ -595,7 +602,7 @@ async def test_l_echec_d_un_agenda_n_arrete_pas_les_autres(
     relectures = await pull.relire_les_agendas(sessions_independantes, settings=reglage)
 
     assert [relecture.chauffeur_id for relecture in relectures] == [sonia]
-    assert await jeton_memorise(sessions_independantes, sonia) == "sync-2"
+    assert relectures[0].prochain_jeton == "sync-2"
 
 
 @respx.mock
@@ -633,7 +640,7 @@ async def test_un_agenda_supprime_n_arrete_pas_la_relecture_des_autres(
 
     assert [relecture.chauffeur_id for relecture in relectures] == [karim, sonia]
     assert relectures[0].modifications == []
-    assert await jeton_memorise(sessions_independantes, sonia) == "sync-2"
+    assert relectures[1].prochain_jeton == "sync-2"
 
 
 @respx.mock
@@ -668,70 +675,9 @@ async def test_un_agenda_supprime_ne_perd_pas_son_jeton(
     assert routes.call_count == 1
 
 
-# --- La relecture périodique ---------------------------------------------------
-
-
-@respx.mock
-async def test_la_boucle_ne_demarre_pas_sans_configuration_google(
-    sessions_independantes: async_sessionmaker[AsyncSession], tmp_path: Path
-) -> None:
-    """Le backend tourne sans Google, ce que la story 6.5 exige."""
-    pull.demarrer_la_boucle(sessions_independantes, settings=None)
-    pull.demarrer_la_boucle(
-        sessions_independantes, settings=reglages(tmp_path, google_client_id="")
-    )
-
-    assert pull._BOUCLE is None
-
-
-@respx.mock
-async def test_la_boucle_relit_puis_s_arrete_proprement(
-    sessions_independantes: async_sessionmaker[AsyncSession], tmp_path: Path
-) -> None:
-    """La relecture périodique, éprouvée sur un tour.
-
-    Un intervalle d'une seconde, le plancher que la configuration accepte :
-    c'est ce qui rend ce test lent, et c'est le prix de la seule preuve qu'une
-    passe part vraiment toute seule. La boucle attend **avant** de relire, donc
-    aucun appel ne part si l'on n'attend pas.
-    """
-    reglage = reglages(tmp_path, google_sync_interval_s=1)
-    chauffeur_id = await un_chauffeur(sessions_independantes)
-    poser_un_jeton(chauffeur_id, reglage)
-    relu = asyncio.Event()
-
-    def repondre(_requete: httpx.Request) -> httpx.Response:
-        relu.set()
-        return httpx.Response(200, json=page(jeton="sync-2"))
-
-    respx.get(url__startswith=URL_EVENEMENTS).mock(side_effect=repondre)
-
-    pull.demarrer_la_boucle(sessions_independantes, settings=reglage)
-    try:
-        assert not relu.is_set()
-        await asyncio.wait_for(relu.wait(), timeout=5)
-        # L'événement dit que la **requête** est partie, pas que la passe est
-        # finie : le jeton s'écrit après le classement. Arrêter la boucle ici
-        # annulait la tâche entre les deux, et le test échouait sur un jeton
-        # absent — ce qui n'était pas un défaut du pont mais du test. On attend
-        # donc l'effet observable, borné : la mémorisation.
-        await asyncio.wait_for(_jusqu_au_jeton(sessions_independantes, chauffeur_id), 5)
-    finally:
-        await pull.arreter_la_boucle()
-
-    assert pull._BOUCLE is None
-    assert await jeton_memorise(sessions_independantes, chauffeur_id) == "sync-2"
-
-
-async def test_aucune_boucle_ne_survit_a_un_test(
-    sessions_independantes: async_sessionmaker[AsyncSession],
-) -> None:
-    """Montage : une boucle oubliée relirait pendant les tests suivants.
-
-    Elle partirait sur des routes qu'ils n'ont pas déclarées, et l'échec se
-    lirait à un endroit sans rapport avec sa cause.
-    """
-    assert pull._BOUCLE is None
+# La boucle périodique a quitté ce fichier avec le code : elle vit dans
+# `synchronisation.py` depuis la story 6.4, où elle enchaîne relecture et
+# arbitrage. Ses tests sont dans `test_google_synchronisation.py`.
 
 
 def test_l_identifiant_calcule_se_relit_dans_les_deux_sens() -> None:
