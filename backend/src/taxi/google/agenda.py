@@ -180,6 +180,14 @@ async def agenda_existe(
     remonte — répondre « absent » sur une coupure réseau ferait créer un second
     agenda à chaque incident.
 
+    La poussée, elle, ne sait pas encore dire cela : un agenda supprimé y
+    ressort en indisponibilité de service, parce que la **création** d'un
+    événement ne tolère pas le 404 — et elle a raison de ne pas le tolérer, un
+    404 sur une création voulant dire tout autre chose. Le journal annonce donc
+    une panne de Google là où il n'y a qu'un agenda rangé. À reprendre avec le
+    rejeu de la story 6.5, qui devra de toute façon séparer ce qui se réessaie
+    de ce qui ne se réessaiera jamais.
+
     **L'identifiant est encodé avant d'entrer dans l'URL.** Google le demande —
     un identifiant d'agenda secondaire ressemble à
     `…@group.calendar.google.com` — et c'est aussi ce qui empêche une valeur

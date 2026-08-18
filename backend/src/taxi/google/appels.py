@@ -33,6 +33,18 @@ DELAI_REPONSE_S = 10.0
 class RessourceAbsenteError(Exception):
     """Détail interne du pont : Google dit que cet objet n'existe pas (ou plus).
 
+    **Elle porte le code HTTP**, parce que deux situations très différentes se
+    présentent sous la même forme : 404, l'objet demandé n'existe pas — un
+    agenda que le chauffeur a supprimé —, et 410, ce qui existait a disparu,
+    ce que la relecture reçoit quand son jeton de synchronisation est trop
+    vieux. Les confondre faisait tenter un balayage complet sur un agenda
+    absent, donc une requête vouée à l'échec toutes les quarante-cinq
+    secondes, précédée d'un avertissement qui annonçait un jeton périmé alors
+    que le jeton n'était pour rien dans l'affaire.
+
+    Les appelants qui n'ont pas à faire la différence — la poussée, la
+    vérification d'un agenda — l'attrapent sans regarder ce code.
+
     Volontairement hors de la famille `GoogleError`, et jamais rendue à un
     appelant du pont : l'absence n'est pas un échec. Un agenda supprimé depuis
     le compte du chauffeur se recrée, un événement qu'il a effacé se repose. Ce
@@ -44,6 +56,10 @@ class RessourceAbsenteError(Exception):
     n'existe pas », il dit que la requête est partie quelque part où l'on ne
     comprend pas ce qu'elle demande.
     """
+
+    def __init__(self, code: int) -> None:
+        super().__init__(f"Google : ressource absente (HTTP {code})")
+        self.code = code
 
 
 class RessourceExistanteError(Exception):
@@ -170,7 +186,7 @@ def _lever_pour(
     code = reponse.status_code
     _journal.warning("Google : réponse %s pour %s %s", code, methode, url)
     if tolerances.absence and code in (httpx.codes.NOT_FOUND, httpx.codes.GONE):
-        raise RessourceAbsenteError
+        raise RessourceAbsenteError(code)
     if tolerances.conflit and code == httpx.codes.CONFLICT:
         raise RessourceExistanteError
     if code == httpx.codes.UNAUTHORIZED:

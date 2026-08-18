@@ -45,9 +45,17 @@ _journal = logging.getLogger(__name__)
 
 # Ce que le balayage complet regarde, faute de jeton de synchronisation. Vers
 # l'arrière parce qu'une course commencée il y a une heure peut encore être
-# déplacée ; vers l'avant, l'horizon de réservation suffit — au-delà, il n'y a
-# rien à trouver.
+# déplacée par son chauffeur.
 FENETRE_ARRIERE = timedelta(hours=2)
+
+# Vers l'avant, **bien au-delà de l'horizon de réservation**, et non aligné sur
+# lui : `HORIZON_RESERVATION_JOURS` est un réglage commercial, qui peut être
+# réduit un jour où des courses sont déjà posées plus loin. Une borne calquée
+# dessus les rendrait alors invisibles à la relecture — le chauffeur les
+# déplacerait sans que le planning en sache rien, ce qui est exactement le
+# silence que ce module existe pour supprimer. Trente jours coûtent quelques
+# événements de plus dans une réponse qu'on ne demande qu'au premier passage.
+FENETRE_AVANT = timedelta(days=30)
 
 # Google plafonne à 2500 ; 250 tient largement le planning d'une semaine pour
 # trois chauffeurs, et garde les réponses petites.
@@ -172,9 +180,28 @@ async def relire_un_agenda(
         )
         return Relecture(chauffeur_id=chauffeur_id)
 
-    evenements, prochain_jeton, complet = await _balayer(
-        agenda_id, jeton_sync, jeton_acces=jeton, client=client
-    )
+    try:
+        evenements, prochain_jeton, complet = await _balayer(
+            agenda_id, jeton_sync, jeton_acces=jeton, client=client
+        )
+    except RessourceAbsenteError:
+        # **L'agenda n'existe plus** : le chauffeur l'a supprimé de son compte.
+        # Une réponse, pas une panne — la story 6.1 le recrée à la prochaine
+        # autorisation. Rien n'est noté, ni jeton ni modification : il n'y avait
+        # rien à lire, et le jeton qu'on garde resservira si l'agenda revient.
+        #
+        # La garde est **ici** parce que `RessourceAbsenteError` n'est pas de la
+        # famille `GoogleError` : laissée sortir, elle échappait au filet de
+        # `relire_les_agendas` et arrêtait la relecture de tous les chauffeurs
+        # suivants, à cette passe comme aux suivantes. Un chauffeur qui range
+        # son agenda privait les deux autres de leur synchronisation, sans autre
+        # trace qu'un « passe de relecture en échec » qui ne nomme personne.
+        _journal.warning(
+            "Google : agenda %r du chauffeur %s introuvable, rien à relire",
+            agenda_id,
+            chauffeur_id,
+        )
+        return Relecture(chauffeur_id=chauffeur_id)
     relecture = await _classer(fabrique, chauffeur_id, evenements)
     relecture.balayage_complet = complet
 
@@ -198,9 +225,16 @@ async def relire_un_agenda(
             chauffeur_id,
         )
     _journal.info(
-        "Google : agenda du chauffeur %s relu — %d modification(s), %d écho(s), "
-        "%d événement(s) étranger(s)",
+        "Google : agenda du chauffeur %s relu (%s) — %d modification(s), "
+        "%d écho(s), %d événement(s) étranger(s)",
         chauffeur_id,
+        # Dit dans le journal, et pas seulement rendu à l'appelant : un
+        # balayage complet qui revient à chaque passe est le symptôme d'un
+        # jeton qu'on ne mémorise plus, et il ne se voit nulle part ailleurs —
+        # la relecture continue de fonctionner, simplement elle repaie tout, à
+        # chaque fois. Sans cette mention, le champ n'était lu que par les
+        # tests.
+        "balayage complet" if relecture.balayage_complet else "incrémental",
         len(relecture.modifications),
         relecture.echos,
         relecture.etrangers,
@@ -242,7 +276,17 @@ async def _balayer(
                 agenda_id, _parametres_incrementaux(jeton_sync), jeton_acces, client
             )
             return evenements, prochain, False
-        except RessourceAbsenteError:
+        except RessourceAbsenteError as absence:
+            # **410 seulement.** C'est le code par lequel Google déclare un
+            # jeton de synchronisation trop vieux, et le seul qui justifie de
+            # tout relire. Un 404 dit autre chose — l'agenda lui-même n'est
+            # plus là — et retomber sur le balayage complet lui coûtait une
+            # seconde requête vouée au même refus, toutes les quarante-cinq
+            # secondes, précédée d'un avertissement qui accusait le jeton. On
+            # le laisse remonter à la garde de `relire_un_agenda`, qui sait
+            # qu'un agenda absent n'est pas une panne.
+            if absence.code != httpx.codes.GONE:
+                raise
             _journal.warning(
                 "Google : jeton de synchronisation périmé pour %r, balayage complet",
                 agenda_id,
@@ -276,7 +320,7 @@ def _parametres_complets() -> dict[str, Any]:
     instant = maintenant()
     return {
         "timeMin": (instant - FENETRE_ARRIERE).isoformat(),
-        "timeMax": (instant + timedelta(days=30)).isoformat(),
+        "timeMax": (instant + FENETRE_AVANT).isoformat(),
         "showDeleted": "true",
         "singleEvents": "true",
         "maxResults": EVENEMENTS_PAR_PAGE,
@@ -384,7 +428,17 @@ def _course_nommee(evenement_id: str) -> int | None:
     if not evenement_id.startswith(push.PREFIXE_EVENEMENT):
         return None
     reste = evenement_id[len(push.PREFIXE_EVENEMENT) :]
-    return int(reste) if reste.isdigit() else None
+    # `isascii()` avec `isdigit()`, et ce n'est pas une ceinture de plus :
+    # `"²".isdigit()` vaut True quand `int("²")` lève. La `ValueError` sortirait
+    # d'ici, traverserait le classement et tuerait la passe entière — pour un
+    # caractère que Google ne produit pas, mais que rien n'empêche de trouver
+    # dans un identifiant écrit à la main.
+    #
+    # L'autre façon de faire lever `int()` est une chaîne de plus de 4 300
+    # chiffres (`sys.get_int_max_str_digits`, mesuré). Elle n'est pas
+    # atteignable ici : Google borne un identifiant d'événement à 1 024
+    # caractères, et `events.list` ne rend que ce qu'il a accepté.
+    return int(reste) if reste.isascii() and reste.isdigit() else None
 
 
 def _ranger(

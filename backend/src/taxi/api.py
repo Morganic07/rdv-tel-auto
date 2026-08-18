@@ -1066,9 +1066,12 @@ def creer_app(
                     try:
                         yield
                     finally:
-                        # Arrêtée avant les poussées : elle peut en déclencher
-                        # une, et l'attente qui suit doit voir cette poussée-là
-                        # plutôt que de se terminer juste avant qu'elle naisse.
+                        # Arrêtée en premier : elle ne pousse rien aujourd'hui
+                        # — la story 6.3 se contente de détecter —, mais la 6.4
+                        # lui fera déclencher des écritures, et l'attente qui
+                        # suit devra les voir plutôt que de se terminer juste
+                        # avant qu'elles naissent. L'ordre est déjà le bon ; il
+                        # le restera.
                         await pull.arreter_la_boucle()
                         # Les poussées vers Google partent en tâche de fond et
                         # se servent de ce client-ci. Sortir d'abord le

@@ -270,6 +270,10 @@ async def test_un_deplacement_du_chauffeur_est_detecte(
     assert len(relecture.modifications) == 1
     modification = relecture.modifications[0]
     assert modification.course_id == course_id
+    # Le chauffeur est rapporté avec la course : la story 6.4 en aura besoin
+    # pour rejouer la règle de conflit sans relire la ligne, et sans lui le
+    # champ n'était renseigné que pour les tests.
+    assert modification.chauffeur_id == chauffeur_id
     assert modification.genre is pull.Genre.DEPLACEE
     assert modification.ancien_debut == DEBUT
     assert modification.debut == decale
@@ -434,6 +438,10 @@ async def test_la_relecture_suivante_repart_du_jeton_et_de_lui_seul(
     assert envoyes["syncToken"] == "sync-1"
     assert "timeMin" not in envoyes
     assert "timeMax" not in envoyes
+    # `showDeleted` doit survivre au passage à l'incrémental : c'est lui qui
+    # fait remonter les événements que le chauffeur efface, et il est déclaré
+    # dans deux dictionnaires de paramètres, donc oubliable dans un seul.
+    assert envoyes["showDeleted"] == "true"
     assert await jeton_memorise(sessions_independantes, chauffeur_id) == "sync-2"
 
 
@@ -590,6 +598,76 @@ async def test_l_echec_d_un_agenda_n_arrete_pas_les_autres(
     assert await jeton_memorise(sessions_independantes, sonia) == "sync-2"
 
 
+@respx.mock
+async def test_un_agenda_supprime_n_arrete_pas_la_relecture_des_autres(
+    sessions_independantes: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """Le chauffeur a supprimé l'agenda dédié depuis son compte Google.
+
+    Google rend alors 404 sur `events.list`, et l'absence est tolérée à
+    l'appel — donc traduite en exception interne du pont, qui n'appartient pas
+    à la famille `GoogleError`. Elle traversait `relire_un_agenda` sans être
+    vue, échappait au filet de `relire_les_agendas`, et arrêtait la boucle sur
+    le premier chauffeur : **les autres n'étaient plus jamais relus**, à cette
+    passe comme à toutes les suivantes. Seule une ligne « passe de relecture en
+    échec » en témoignait.
+
+    L'agenda absent est une réponse, pas une panne : on le journalise, on rend
+    une relecture vide, et on passe au suivant.
+    """
+    autre = "c_autre@group.calendar.google.com"
+    reglage = reglages(tmp_path)
+    karim = await un_chauffeur(sessions_independantes, "Karim", calendrier=AGENDA_ID)
+    sonia = await un_chauffeur(sessions_independantes, "Sonia", calendrier=autre)
+    poser_un_jeton(karim, reglage)
+    poser_un_jeton(sonia, reglage)
+    respx.get(url__startswith=URL_EVENEMENTS).mock(
+        return_value=httpx.Response(404, json={})
+    )
+    simuler_la_liste(
+        page(jeton="sync-2"),
+        url=f"{agenda.URL_CALENDRIERS}/{autre.replace('@', '%40')}/events",
+    )
+
+    relectures = await pull.relire_les_agendas(sessions_independantes, settings=reglage)
+
+    assert [relecture.chauffeur_id for relecture in relectures] == [karim, sonia]
+    assert relectures[0].modifications == []
+    assert await jeton_memorise(sessions_independantes, sonia) == "sync-2"
+
+
+@respx.mock
+async def test_un_agenda_supprime_ne_perd_pas_son_jeton(
+    sessions_independantes: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """Rien n'a été lu : rien ne doit être noté comme vu.
+
+    Écraser le jeton ferait repartir la relecture d'un balayage complet le jour
+    où le chauffeur réautorise, et surtout ferait passer pour « déjà traitées »
+    des modifications que personne n'a lues.
+    """
+    reglage = reglages(tmp_path)
+    chauffeur_id = await un_chauffeur(sessions_independantes, jeton_sync="sync-1")
+    poser_un_jeton(chauffeur_id, reglage)
+    routes = respx.get(url__startswith=URL_EVENEMENTS).mock(
+        return_value=httpx.Response(404, json={})
+    )
+
+    relecture = await pull.relire_un_agenda(
+        sessions_independantes, chauffeur_id, settings=reglage
+    )
+
+    assert relecture.modifications == []
+    assert relecture.echos == 0
+    assert await jeton_memorise(sessions_independantes, chauffeur_id) == "sync-1"
+    # **Une seule requête.** 404 et 410 arrivaient sous la même exception, si
+    # bien qu'un agenda supprimé faisait tenter un balayage complet — une
+    # seconde requête vouée au même refus, toutes les quarante-cinq secondes,
+    # et un avertissement qui accusait le jeton de synchronisation alors que
+    # le jeton n'y était pour rien.
+    assert routes.call_count == 1
+
+
 # --- La relecture périodique ---------------------------------------------------
 
 
@@ -667,3 +745,13 @@ def test_l_identifiant_calcule_se_relit_dans_les_deux_sens() -> None:
     assert pull._course_nommee("dentiste-du-mardi") is None
     assert pull._course_nommee("taxi") is None
     assert pull._course_nommee("taxi12ab") is None
+    # **Quatre caractères, puis des chiffres**, et c'est le seul cas qui éprouve
+    # le contrôle du préfixe. Mesuré en le retirant : les trois lignes
+    # ci-dessus restaient vertes, parce que le reste ne ressemble à un nombre
+    # dans aucune d'elles. Celle-ci tombe — « resa2026 » deviendrait la course
+    # 2026, et le pont adopterait dans le planning un événement posé par un
+    # autre outil.
+    assert pull._course_nommee("resa2026") is None
+    # `"²".isdigit()` vaut True et `int("²")` lève : sans le contrôle d'ASCII,
+    # cette ligne remonterait une `ValueError` qui tuerait la passe entière.
+    assert pull._course_nommee("taxi²") is None

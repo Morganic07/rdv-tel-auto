@@ -459,7 +459,7 @@ avant que le précédent soit entièrement coché.
 - [x] **6.2 Poussée vers Google**
       Une course créée apparaît dans l'agenda du bon chauffeur en moins de dix
       secondes, avec adresse et client ; l'écriture est hors du temps de parole.
-- [ ] **6.3 Relecture incrémentale et filtrage de l'écho**
+- [x] **6.3 Relecture incrémentale et filtrage de l'écho**
       La relecture par `syncToken` détecte les modifications du chauffeur et **ignore
       les écritures du backend lui-même**. Test explicite : une poussée suivie d'une
       relecture ne déclenche aucune action. Sans ce test, la story n'est pas finie.
