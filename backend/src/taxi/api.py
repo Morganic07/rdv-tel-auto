@@ -78,6 +78,7 @@ from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
 from taxi.dependances import ClientHttp, Reglages, Sessions, reglages_de
 from taxi.erreurs import DicibleError, FauteAppelantError
+from taxi.google import push
 from taxi.google.auth import CHEMIN_RETOUR
 from taxi.google.routes import routeur as routeur_google
 from taxi.models import (
@@ -1055,7 +1056,17 @@ def creer_app(
                 # Monté dans une application hôte, le SDK désactive son propre
                 # cycle de vie : sans ce `run()`, toute requête MCP échoue.
                 async with serveur_mcp.session_manager.run():
-                    yield
+                    try:
+                        yield
+                    finally:
+                        # Les poussées vers Google partent en tâche de fond et
+                        # se servent de ce client-ci. Sortir d'abord le
+                        # fermerait sous leurs pieds : la course resterait
+                        # absente de l'agenda du chauffeur, et la trace ne
+                        # dirait qu'un client fermé, sans rapport apparent avec
+                        # l'arrêt du processus. On les attend, elles durent le
+                        # temps d'un aller-retour.
+                        await push.attendre_les_poussees()
         finally:
             # Retiré à l'arrêt, sinon une requête tardive atteindrait un
             # transport dont le gestionnaire de sessions est déjà fermé, et
@@ -1331,6 +1342,7 @@ def creer_app(
         demande: DemandeAnnulation,
         reglages: Reglages,
         sessions: Sessions,
+        client_http: ClientHttp,
     ) -> CourseAnnulee:
         async with _tracer(
             sessions, "annuler", demande.model_dump(mode="json")
@@ -1339,6 +1351,12 @@ def creer_app(
                 sessions,
                 demande.course_id,
                 telephone=demande.telephone,
+                # L'annulation ne parle à aucun service : ces deux-là ne
+                # servent qu'au miroir Google, qui doit retirer l'événement de
+                # l'agenda du chauffeur. Sans eux, la course disparaît du
+                # planning et reste affichée sur son téléphone.
+                settings=reglages,
+                client=client_http,
                 cle_idempotence=demande.cle_idempotence,
             )
             rendu = CourseAnnulee.depuis(annulation, reglages)

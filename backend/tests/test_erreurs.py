@@ -26,7 +26,7 @@ from taxi.adresses import (
 )
 from taxi.config import ConfigurationError
 from taxi.erreurs import DicibleError, FauteAppelantError
-from taxi.google.agenda import AgendaAbsentError
+from taxi.google.appels import RessourceAbsenteError, RessourceExistanteError
 from taxi.google.erreurs import (
     AutorisationIncompleteError,
     AutorisationRefuseeError,
@@ -121,13 +121,16 @@ INDICIBLES = {
     # pas : c'est exactement ce que `FauteAppelantError` désigne.
     ChauffeurInconnuError: "faute de l'appelant, remonte à lui et non au client",
     EtatInvalideError: "faute de l'appelant, remonte à lui et non au client",
-    # Détail interne d'`agenda.py`, et volontairement hors de `GoogleError` :
-    # elle ne sort pas du module, où elle sert à distinguer « l'agenda n'est
-    # plus là » — une réponse — d'un échec. Elle est classée ici parce que ce
-    # test découvre les exceptions par le disque, et qu'une classe hors des deux
-    # listes ferait échouer la suite : ce qu'il faut, une exception interne
-    # devant être vue et rangée comme les autres.
-    AgendaAbsentError: "détail interne d'agenda.py, ne traverse pas le module",
+    # Détail interne du pont, et volontairement hors de `GoogleError` : elle ne
+    # sort pas des modules qui l'attrapent, où elle sert à distinguer « cet
+    # objet n'est plus là » — une réponse — d'un échec. Elle est classée ici
+    # parce que ce test découvre les exceptions par le disque, et qu'une classe
+    # hors des deux listes ferait échouer la suite : ce qu'il faut, une
+    # exception interne devant être vue et rangée comme les autres.
+    RessourceAbsenteError: "détail interne du pont, ne traverse pas ses modules",
+    # Même famille, symétrique : Google dit que l'objet existe déjà. Elle sert à
+    # basculer une création en mise à jour, et ne sort pas non plus du pont.
+    RessourceExistanteError: "détail interne du pont, ne traverse pas ses modules",
 }
 
 

@@ -103,7 +103,9 @@ avant que le précédent soit entièrement coché.
       panneau de test et tient une conversation d'accueil.
 - [x] **4.2 Identification de l'appelant**
       L'agent obtient le numéro : automatiquement au téléphone, en le demandant et le
-      faisant confirmer chiffre par chiffre en navigateur.
+      faisant confirmer en navigateur. La relecture était chiffre par chiffre à la
+      validation de la story ; elle se fait **par paires** depuis le 17 août —
+      `agent/prompts/identification-appelant.md` porte le motif du changement.
 - [x] **4.3 Branche « nouvelle course »** *(situation 1)*
       Une conversation complète pose une course réelle en base. Chaque adresse est
       validée par la BAN et relue à voix haute pour confirmation ; sous le score
