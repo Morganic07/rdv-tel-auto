@@ -179,6 +179,34 @@ qu'on ne traite jamais. Les deux constats de couverture rendus par la même revu
 eux, sont retenus et vivent en 7.7 ; la story 7.6 vient d'ailleurs, du lancement réel
 de la story 2.1.
 
+### D11 — Le pont Google parle `httpx`, et non `google-api-python-client`
+
+Décidé à la story 6.1, contre ce que le tableau ci-dessous annonçait depuis le
+cadrage. Trois raisons, dans l'ordre de leur poids.
+
+**Les bibliothèques de Google sont synchrones.** Tout ce qui touche au réseau
+ici est asynchrone, et les employer imposerait de porter chaque appel dans un
+fil d'exécution — pour un besoin qui se réduit à quatre requêtes REST : deux sur
+le point d'entrée des jetons, deux sur celui des calendriers.
+
+**Elles échappent à `respx`.** Leurs requêtes partent par `requests`, que les
+tests du dépôt n'interceptent pas : le pont serait le seul service externe dont
+aucune requête ne serait éprouvée, au moment précis où le risque n° 3 — l'écho
+de synchronisation — demande le contraire, et où la story 6.3 exige un test qui
+reproduise réellement une poussée suivie d'une relecture.
+
+**Ce qu'elles apportent ici est mince.** L'échange d'un code, le
+rafraîchissement d'un jeton et deux appels de calendrier tiennent dans ce que
+`adresses.py` fait déjà pour la BAN. La partie délicate d'OAuth — validation de
+jeton d'identité, PKCE — ne concerne pas un client confidentiel qui garde son
+secret sur son serveur.
+
+Ce que la décision coûte, et qui est réel : le rafraîchissement, la lecture des
+codes d'erreur et l'expiration sont écrits ici plutôt que reçus. Ils sont
+couverts par `test_google_auth.py`, et la ligne du tableau ci-dessous est
+corrigée en conséquence — un plan qui annonce une dépendance absente est pire
+qu'un plan muet.
+
 ## Stack
 
 | Couche | Choix |
@@ -189,7 +217,7 @@ de la story 2.1.
 | Base | SQLite (WAL) via SQLAlchemy 2 asynchrone |
 | Façade MCP | SDK Python MCP, transport Streamable HTTP |
 | Appels sortants | `httpx` asynchrone |
-| Google | `google-api-python-client`, `google-auth-oauthlib` |
+| Google | `httpx` asynchrone, comme la BAN et OSRM (décision D11) |
 | Tests | `pytest`, `pytest-asyncio`, `respx` pour simuler BAN et OSRM |
 | Qualité | `ruff` (format et lint), `mypy` |
 | Agent vocal | Dograh auto-hébergé (Docker Compose) |
