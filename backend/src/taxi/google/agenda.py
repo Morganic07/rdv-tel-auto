@@ -180,13 +180,11 @@ async def agenda_existe(
     remonte — répondre « absent » sur une coupure réseau ferait créer un second
     agenda à chaque incident.
 
-    La poussée, elle, ne sait pas encore dire cela : un agenda supprimé y
-    ressort en indisponibilité de service, parce que la **création** d'un
-    événement ne tolère pas le 404 — et elle a raison de ne pas le tolérer, un
-    404 sur une création voulant dire tout autre chose. Le journal annonce donc
-    une panne de Google là où il n'y a qu'un agenda rangé. À reprendre avec le
-    rejeu de la story 6.5, qui devra de toute façon séparer ce qui se réessaie
-    de ce qui ne se réessaiera jamais.
+    La poussée sait le dire depuis la story 6.5, sous une autre forme :
+    `AgendaIntrouvableError`, et non un booléen. Il lui fallait bien, son rejeu
+    ayant à séparer ce qui se réessaie de ce qui ne se réessaiera jamais — un
+    agenda supprimé qui ressortait en indisponibilité de service faisait
+    suspendre le rejeu de tous les chauffeurs à cause d'un seul.
 
     **L'identifiant est encodé avant d'entrer dans l'URL.** Google le demande —
     un identifiant d'agenda secondaire ressemble à

@@ -1,13 +1,37 @@
 """La boucle qui tient les agendas et le planning d'accord.
 
-Un cycle, toutes les `GOOGLE_SYNC_INTERVAL_S` secondes : relire les agendas
-(`pull`), puis arbitrer ce qu'on y a trouvé (`arbitrage`). Rien d'autre.
+Un cycle, toutes les `GOOGLE_SYNC_INTERVAL_S` secondes : rejouer ce que Google
+n'a pas reçu (`rattrapage`), relire les agendas (`pull`), puis arbitrer ce qu'on
+y a trouvé (`arbitrage`). Rien d'autre.
 
-**Ce module existe pour que les deux autres ne se connaissent pas.** La
-relecture ne décide rien — c'est écrit en tête de `pull.py` —, et l'arbitrage a
-besoin de ce qu'elle rend. Faire appeler l'un par l'autre aurait donné soit une
-relecture qui décide, soit un cycle d'imports ; la boucle est le seul endroit
-d'où les deux se voient sans se mélanger.
+**Le rejeu vient en premier**, et l'ordre n'est pas indifférent — mais pas pour
+la raison qui vient à l'esprit. Les deux ordres convergent en une passe : sur un
+agenda que le chauffeur n'a pas touché, la version périmée porte l'empreinte de
+la dernière poussée réussie, donc elle passe pour notre écho quel que soit le
+moment où on la lit.
+
+Ce qui les sépare est le cas à trois : la base a bougé sans que Google le
+reçoive, **et** le chauffeur a déplacé l'événement de son côté. Il l'a alors
+déplacé depuis une version que la base a déjà remplacée — il a vu 10 h, il a
+posé 12 h, et la course est passée à 11 h entre-temps. Relire d'abord ferait
+arbitrer ce 12 h comme une modification recevable, et le client s'entendrait
+proposer une heure que personne ne lui a promise. Rejouer d'abord remet l'agenda
+à 11 h, et la lecture qui suit n'y voit plus que notre écho : c'est la base qui
+décide, ce que la décision D2 du PLAN dit depuis le début.
+
+**Le prix en est dit ici** : ce déplacement-là est écarté sans un mot. La story
+6.4 journalise les rejets qu'elle prononce ; celui-ci n'est pas prononcé, il est
+recouvert — le rejeu n'a pas lu l'agenda et ne sait donc pas qu'il écrase
+quelque chose. Le savoir coûterait une lecture par course en retard. C'est un
+manque, pas un accident, et il ne se voit que dans la fenêtre étroite où une
+poussée a échoué et où le chauffeur a touché la même course avant la passe
+suivante.
+
+**Ce module existe pour que les autres ne se connaissent pas.** La relecture ne
+décide rien — c'est écrit en tête de `pull.py` —, et l'arbitrage a besoin de ce
+qu'elle rend. Faire appeler l'un par l'autre aurait donné soit une relecture qui
+décide, soit un cycle d'imports ; la boucle est le seul endroit d'où ils se
+voient sans se mélanger.
 
 Elle vivait dans `pull.py` à la story 6.3, tant qu'il n'y avait rien à arbitrer.
 """
@@ -15,12 +39,13 @@ Elle vivait dans `pull.py` à la story 6.3, tant qu'il n'y avait rien à arbitre
 import asyncio
 import logging
 from contextlib import suppress
+from dataclasses import dataclass
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from taxi.config import Settings
-from taxi.google import arbitrage, pull
+from taxi.google import arbitrage, pull, rattrapage
 
 _journal = logging.getLogger(__name__)
 
@@ -28,6 +53,21 @@ _journal = logging.getLogger(__name__)
 # deux boucles sur le même agenda consommeraient le même jeton de
 # synchronisation et se voleraient leurs modifications.
 _BOUCLE: asyncio.Task[None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Passe:
+    """Ce qu'un cycle a fait, des deux côtés du pont.
+
+    Les deux moitiés voyagent ensemble plutôt que séparément parce qu'une passe
+    ne se juge pas sur une seule : un rejeu interrompu et zéro arbitrage se lit
+    « Google est en panne », alors que zéro rejeu et zéro arbitrage se lit
+    « tout est d'accord ». Rendre les arbitrages seuls, comme avant la story
+    6.5, laissait ces deux situations impossibles à distinguer.
+    """
+
+    rejeu: rattrapage.Rattrapage
+    arbitrages: list[arbitrage.Arbitrage]
 
 
 def demarrer_la_boucle(
@@ -79,12 +119,21 @@ async def une_passe(
     *,
     settings: Settings,
     client: httpx.AsyncClient | None = None,
-) -> list[arbitrage.Arbitrage]:
-    """Un cycle complet : relire, puis arbitrer ce qui a été trouvé.
+) -> Passe:
+    """Un cycle complet : rejouer, relire, puis arbitrer ce qui a été trouvé.
 
     Publique, et pas seulement appelée par la boucle : c'est par elle qu'un
     exploitant — ou un test — déclenche une synchronisation sans attendre le
     prochain intervalle.
+
+    **Le rejeu ne peut pas empêcher la relecture.** Ses trois issues — repoussé,
+    en échec, reporté — sont déjà des conclusions : aucun échec du pont n'en
+    sort, pas même quand Google est injoignable, et la relecture qui suit
+    échouera alors d'elle-même sur la même panne. Lier les deux ferait qu'un
+    agenda supprimé chez un chauffeur empêcherait de lire ceux des autres. Ce
+    qui peut en sortir — une base indisponible — arrêterait de toute façon la
+    relecture deux lignes plus bas ; l'attraper ici n'avancerait à rien et
+    masquerait un vrai défaut.
 
     **C'est ici que le jeton de synchronisation s'écrit**, et seulement quand
     tout ce que la relecture a trouvé a été arbitré. Le poser plus tôt — à la
@@ -100,6 +149,7 @@ async def une_passe(
     notée par la poussée. Le seul travail refait est celui qu'on avait laissé
     inachevé.
     """
+    rejeu = await rattrapage.rattraper(fabrique, settings=settings, client=client)
     arbitrages: list[arbitrage.Arbitrage] = []
     for relecture in await pull.relire_les_agendas(
         fabrique, settings=settings, client=client
@@ -112,7 +162,7 @@ async def une_passe(
             await pull.noter_le_jeton(
                 fabrique, relecture.chauffeur_id, relecture.prochain_jeton
             )
-    return arbitrages
+    return Passe(rejeu=rejeu, arbitrages=arbitrages)
 
 
 def _tout_est_conclu(

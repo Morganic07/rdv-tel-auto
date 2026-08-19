@@ -28,6 +28,7 @@ from taxi.config import ConfigurationError
 from taxi.erreurs import DicibleError, FauteAppelantError
 from taxi.google.appels import RessourceAbsenteError, RessourceExistanteError
 from taxi.google.erreurs import (
+    AgendaIntrouvableError,
     AutorisationIncompleteError,
     AutorisationRefuseeError,
     ChauffeurInconnuError,
@@ -115,6 +116,7 @@ INDICIBLES = {
     AutorisationRefuseeError: "s'adresse à l'exploitant, qui renverra un lien",
     AutorisationIncompleteError: "défaut du flux d'autorisation, pas du client",
     JetonAbsentError: "état d'exploitation : ce chauffeur n'a pas encore autorisé",
+    AgendaIntrouvableError: "état d'exploitation : le chauffeur a supprimé son agenda",
     # Les deux fautes de l'appelant du pont — l'exploitant qui nomme un
     # chauffeur inexistant, un retour d'autorisation qui ne correspond à rien.
     # Le client n'y est pour rien, et un 500 annoncerait une panne qui n'existe

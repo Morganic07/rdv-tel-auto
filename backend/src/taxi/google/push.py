@@ -39,7 +39,7 @@ from taxi.google.appels import (
     RessourceExistanteError,
     appeler,
 )
-from taxi.google.erreurs import GoogleError, JetonAbsentError
+from taxi.google.erreurs import AgendaIntrouvableError, GoogleError, JetonAbsentError
 from taxi.models import Course, StatutCourse
 
 _journal = logging.getLogger(__name__)
@@ -377,6 +377,13 @@ async def _creer(
     base l'ignore — une écriture interrompue entre les deux. La conduite est
     alors la mise à jour, et surtout pas un second essai, qui échouerait à
     l'identique pour toujours.
+
+    L'absence non plus n'est pas une panne, et c'est la story 6.5 qui l'a rendu
+    nécessaire. L'URL visée ne nomme qu'une chose — l'agenda —, si bien qu'un
+    404 y désigne l'agenda et rien d'autre : le chauffeur l'a supprimé de son
+    compte. Traduite en indisponibilité de service, comme avant, cette réponse
+    faisait suspendre le rejeu pour tous les chauffeurs à cause d'un seul, et
+    toutes les quarante-cinq secondes, sur une panne qui n'existait pas.
     """
     try:
         await appeler(
@@ -386,7 +393,14 @@ async def _creer(
             client=client,
             json={**corps, "id": evenement_id},
             conflit_tolere=True,
+            absence_toleree=True,
         )
+    except RessourceAbsenteError as absente:
+        raise AgendaIntrouvableError(
+            f"L'agenda {a_pousser.agenda_id!r} du chauffeur "
+            f"{a_pousser.chauffeur_id} n'existe plus (HTTP {absente.code}) : "
+            f"le chauffeur doit repasser par le lien d'autorisation."
+        ) from absente
     except RessourceExistanteError:
         _journal.warning(
             "Google : événement %r déjà chez Google, il est mis à jour",
