@@ -772,6 +772,156 @@ async def test_l_agenda_est_a_jour_bien_avant_dix_secondes(
     assert evenement == f"taxi{course_id}"
 
 
+# --- Story 6.5 : Google en panne n'empêche aucune opération ------------------
+#
+# Le premier membre du critère, et il se prouve par la façade : ce qui compte
+# est ce que l'agent vocal reçoit, pas ce que la base contient. Une opération
+# qui écrirait correctement en base et rendrait 500 laisserait l'agent dire au
+# client que sa course n'a pas pu être posée, alors qu'elle l'est.
+#
+# Les trois routes sont éprouvées séparément parce que les trois déclenchements
+# sont indépendants — mesuré à la story 6.2, où retirer la ligne de `deplacer`
+# laissait toute la suite verte.
+
+
+def simuler_google_en_panne() -> respx.Route:
+    """Tout le point d'entrée Calendar en 503, quel que soit le verbe.
+
+    Une seule route attrape-tout plutôt que les trois verbes : ce qui est décrit
+    ici est une panne du service, et une panne ne choisit pas ses méthodes. Elle
+    est rendue pour que le test puisse vérifier qu'elle a **bien été appelée** —
+    sans quoi il passerait au vert sur un chemin qui ne parle jamais à Google,
+    et ne prouverait rien du tout.
+    """
+    return respx.route(url__startswith=agenda.URL_CALENDRIERS).mock(
+        return_value=httpx.Response(503, json={})
+    )
+
+
+async def etat_en_base(
+    sessions: async_sessionmaker[AsyncSession], course_id: int
+) -> tuple[StatutCourse, datetime]:
+    async with sessions() as session:
+        course = await session.get(Course, course_id)
+        assert course is not None
+        return course.statut, course.debut
+
+
+@respx.mock
+async def test_google_en_panne_n_empeche_pas_de_reserver(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    horloge_figee: None,
+) -> None:
+    panne = simuler_google_en_panne()
+    simuler_les_services()
+    reglage = reglages(tmp_path)
+    chauffeur_id = await un_chauffeur(sessions_independantes)
+    poser_un_jeton(chauffeur_id, reglage)
+
+    async with ouvrir_api(sessions_independantes, tmp_path) as appelant:
+        reponse = await appelant.post(
+            "/courses",
+            json={
+                "telephone": "+33600000001",
+                "prenom": "Sonia",
+                "depart": "12 rue du faubourg saint antoine paris",
+                "destination": "place louis armand paris",
+                "creneau": {
+                    "debut": "2026-06-03T18:00:00+02:00",
+                    "chauffeur_id": chauffeur_id,
+                    "chauffeur_nom": "Karim",
+                },
+            },
+        )
+        assert reponse.status_code == 201, reponse.text
+        course_id = reponse.json()["course_id"]
+        await push.attendre_les_poussees()
+
+    # Exactement un, et pas « au moins un » : la poussée ne réessaie pas dans le
+    # temps de parole, c'est le rejeu de `rattrapage.py` qui s'en charge plus
+    # tard. Un compteur lâche laisserait passer une boucle de reprise ici, où
+    # elle tiendrait la tâche de fond ouverte pendant tout l'incident.
+    assert panne.call_count == 1
+    statut, _ = await etat_en_base(sessions_independantes, course_id)
+    assert statut is StatutCourse.PREVUE
+    # L'agenda n'a rien reçu, et la course ne le cache pas : c'est ce défaut
+    # d'empreinte que le rejeu de `rattrapage.py` lit pour la repousser.
+    assert await relire(sessions_independantes, course_id) == (None, None)
+
+
+@respx.mock
+async def test_google_en_panne_n_empeche_pas_de_deplacer(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    horloge_figee: None,
+) -> None:
+    panne = simuler_google_en_panne()
+    simuler_les_services()
+    reglage = reglages(tmp_path)
+    chauffeur_id = await un_chauffeur(sessions_independantes)
+    poser_un_jeton(chauffeur_id, reglage)
+    course_id = await une_course(
+        sessions_independantes, chauffeur_id, evenement="taxi1"
+    )
+
+    async with ouvrir_api(sessions_independantes, tmp_path) as appelant:
+        reponse = await appelant.post(
+            "/courses/deplacement",
+            json={
+                "course_id": course_id,
+                "telephone": "+33600000001",
+                "nouvelle_heure": "2026-06-03T19:00:00+02:00",
+            },
+        )
+        assert reponse.status_code == 200, reponse.text
+        await push.attendre_les_poussees()
+
+    # Exactement un, et pas « au moins un » : la poussée ne réessaie pas dans le
+    # temps de parole, c'est le rejeu de `rattrapage.py` qui s'en charge plus
+    # tard. Un compteur lâche laisserait passer une boucle de reprise ici, où
+    # elle tiendrait la tâche de fond ouverte pendant tout l'incident.
+    assert panne.call_count == 1
+    _, debut = await etat_en_base(sessions_independantes, course_id)
+    assert debut == datetime(2026, 6, 3, 17, 0, tzinfo=UTC)
+
+
+@respx.mock
+async def test_google_en_panne_n_empeche_pas_d_annuler(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    horloge_figee: None,
+) -> None:
+    panne = simuler_google_en_panne()
+    simuler_les_services()
+    reglage = reglages(tmp_path)
+    chauffeur_id = await un_chauffeur(sessions_independantes)
+    poser_un_jeton(chauffeur_id, reglage)
+    course_id = await une_course(
+        sessions_independantes, chauffeur_id, evenement="taxi1"
+    )
+
+    async with ouvrir_api(sessions_independantes, tmp_path) as appelant:
+        reponse = await appelant.post(
+            "/courses/annulation",
+            json={"course_id": course_id, "telephone": "+33600000001"},
+        )
+        assert reponse.status_code == 200, reponse.text
+        await push.attendre_les_poussees()
+
+    # Exactement un, et pas « au moins un » : la poussée ne réessaie pas dans le
+    # temps de parole, c'est le rejeu de `rattrapage.py` qui s'en charge plus
+    # tard. Un compteur lâche laisserait passer une boucle de reprise ici, où
+    # elle tiendrait la tâche de fond ouverte pendant tout l'incident.
+    assert panne.call_count == 1
+    statut, _ = await etat_en_base(sessions_independantes, course_id)
+    assert statut is StatutCourse.ANNULEE
+    # L'événement n'a pas pu être retiré, donc il n'est pas oublié : le garder
+    # est ce qui permettra au rejeu de savoir qu'il reste à effacer.
+    evenement, _ = await relire(sessions_independantes, course_id)
+    assert evenement == "taxi1"
+
+
 async def test_aucune_poussee_ne_survit_a_la_fin_d_un_test(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:

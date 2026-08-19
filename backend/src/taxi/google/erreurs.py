@@ -50,6 +50,25 @@ class ServiceGoogleIndisponibleError(GoogleError):
     """
 
 
+class AgendaIntrouvableError(GoogleError):
+    """L'agenda dédié du chauffeur n'existe plus du côté de Google.
+
+    Le chauffeur a le droit de le supprimer depuis son compte, et le pont écrit
+    alors dans le vide. Une classe à elle parce que **le rejeu de la story 6.5
+    doit savoir ne pas réessayer** : jusqu'ici cette situation ressortait en
+    `ServiceGoogleIndisponibleError` — la création d'un événement ne tolérant
+    pas le 404 —, et le journal annonçait une panne de Google là où il n'y avait
+    qu'un agenda rangé. Le rejeu l'aurait prise pour une coupure et aurait
+    suspendu la passe entière, pour tous les chauffeurs, à cause d'un seul.
+
+    Rien ne la répare tout seul, et c'est voulu : recréer un agenda depuis une
+    tâche de fond donnerait au chauffeur un second calendrier qu'il n'a pas
+    demandé et qu'il ne verra pas apparaître. C'est le lien d'autorisation qui
+    remet les choses en place — `assurer_un_agenda` le recrée et le rattache —,
+    et le journal nomme le chauffeur à qui le renvoyer.
+    """
+
+
 class AutorisationRefuseeError(GoogleError):
     """L'accès à l'agenda n'est pas accordé : il faut le redemander au chauffeur.
 

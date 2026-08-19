@@ -9,6 +9,7 @@ Ce qui se vérifie ici est le **cycle**, pas ses deux moitiés :
 """
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -88,9 +89,25 @@ async def une_course(
     chauffeur_id: int,
     *,
     debut: datetime = DEBUT,
-    evenement: str = "taxi1",
+    evenement: str | None = "taxi1",
     telephone: str = "+33600000001",
+    a_jour: bool = True,
+    empreinte: str | None = None,
+    maj_le: datetime | None = None,
 ) -> int:
+    """Une course posée à la main, en règle avec l'agenda par défaut.
+
+    Les trois derniers paramètres n'existent que pour le rejeu de la story 6.5 :
+    il lit l'empreinte pour savoir ce que Google n'a pas reçu, et `maj_le` pour
+    laisser à la poussée ordinaire le temps de finir. Les laisser tels quels
+    garde toutes les courses de ce fichier hors de son champ, ce qui est voulu :
+    ce qui se vérifie ici est l'enchaînement du cycle, pas ses moitiés.
+
+    `empreinte` prime sur `a_jour` et décrit une **autre** version que celle en
+    base — celle que Google a reçue en dernier. Elle ne peut pas s'écrire après
+    coup : toute mise à jour de la course repousse `maj_le`, ce qui la sortirait
+    du champ du rejeu au moment même où on la lui destine.
+    """
     async with sessions() as session:
         client = Client(telephone=telephone, prenom="Sonia")
         session.add(client)
@@ -108,9 +125,14 @@ async def une_course(
             duree_trajet_s=DUREE_S,
             statut=StatutCourse.PREVUE,
             evenement_google=evenement,
-            empreinte_google=push.empreinte_de(
-                debut, debut + timedelta(seconds=DUREE_S)
+            empreinte_google=(
+                empreinte
+                if empreinte is not None
+                else push.empreinte_de(debut, debut + timedelta(seconds=DUREE_S))
+                if a_jour
+                else None
             ),
+            **({"maj_le": maj_le} if maj_le is not None else {}),
         )
         session.add(course)
         await session.commit()
@@ -202,9 +224,9 @@ async def test_une_passe_relit_puis_arbitre(
     poser_un_jeton(chauffeur_id, reglage)
     course_id = await une_course(sessions_independantes, chauffeur_id)
 
-    rendus = await synchronisation.une_passe(sessions_independantes, settings=reglage)
+    passe = await synchronisation.une_passe(sessions_independantes, settings=reglage)
 
-    assert [rendu.issue for rendu in rendus] == [arbitrage.Issue.ADOPTEE]
+    assert [rendu.issue for rendu in passe.arbitrages] == [arbitrage.Issue.ADOPTEE]
     assert await debut_en_base(sessions_independantes, course_id) == vers
     assert mise_a_jour.call_count == 1
 
@@ -230,9 +252,9 @@ async def test_une_passe_sur_un_agenda_conforme_ne_fait_rien(
     poser_un_jeton(chauffeur_id, reglage)
     course_id = await une_course(sessions_independantes, chauffeur_id)
 
-    rendus = await synchronisation.une_passe(sessions_independantes, settings=reglage)
+    passe = await synchronisation.une_passe(sessions_independantes, settings=reglage)
 
-    assert rendus == []
+    assert passe.arbitrages == []
     assert ecritures.call_count == 0
     assert await debut_en_base(sessions_independantes, course_id) == DEBUT
 
@@ -295,9 +317,9 @@ async def test_un_report_retient_le_jeton_de_synchronisation(
     course_id = await une_course(sessions_independantes, chauffeur_id)
     await une_voisine(sessions_independantes, chauffeur_id)
 
-    rendus = await synchronisation.une_passe(sessions_independantes, settings=reglage)
+    passe = await synchronisation.une_passe(sessions_independantes, settings=reglage)
 
-    assert [rendu.issue for rendu in rendus] == [arbitrage.Issue.REPORTEE]
+    assert [rendu.issue for rendu in passe.arbitrages] == [arbitrage.Issue.REPORTEE]
     assert await jeton_memorise(sessions_independantes, chauffeur_id) is None
     assert await debut_en_base(sessions_independantes, course_id) == DEBUT
 
@@ -328,9 +350,9 @@ async def test_une_modification_qui_echoue_retient_aussi_le_jeton(
     poser_un_jeton(chauffeur_id, reglage)
     await une_course(sessions_independantes, chauffeur_id)
 
-    rendus = await synchronisation.une_passe(sessions_independantes, settings=reglage)
+    passe = await synchronisation.une_passe(sessions_independantes, settings=reglage)
 
-    assert rendus == []
+    assert passe.arbitrages == []
     assert await jeton_memorise(sessions_independantes, chauffeur_id) is None
 
 
@@ -369,17 +391,170 @@ async def test_une_poussee_ratee_est_rattrapee_a_la_passe_suivante(
 
     premiere = await synchronisation.une_passe(sessions_independantes, settings=reglage)
 
-    assert premiere == []
+    assert premiere.arbitrages == []
     assert await debut_en_base(sessions_independantes, course_id) == vers
     assert await jeton_memorise(sessions_independantes, chauffeur_id) is None
 
     seconde = await synchronisation.une_passe(sessions_independantes, settings=reglage)
 
-    assert [rendu.issue for rendu in seconde] == [arbitrage.Issue.REJETEE]
-    assert seconde[0].motif == "l'agenda et le planning disent déjà la même heure"
+    rendus = seconde.arbitrages
+    assert [rendu.issue for rendu in rendus] == [arbitrage.Issue.REJETEE]
+    assert rendus[0].motif == "l'agenda et le planning disent déjà la même heure"
     assert await debut_en_base(sessions_independantes, course_id) == vers
     assert await jeton_memorise(sessions_independantes, chauffeur_id) == "sync-2"
     assert mise_a_jour.call_count == 2
+
+
+# --- Le rejeu dans le cycle (story 6.5) ---------------------------------------
+
+
+@respx.mock
+async def test_une_passe_rejoue_avant_de_relire(
+    sessions_independantes: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """La séquence du cycle, telle quelle. Ce qu'elle protège est plus bas.
+
+    Ce test ne dit que l'ordre des deux appels ; c'est
+    `test_un_deplacement_fait_sur_une_version_perimee_ne_l_emporte_pas` qui dit
+    pourquoi il compte. Les deux sont nécessaires : sans le premier, l'ordre
+    n'est constaté qu'indirectement, et un jour où le second changerait de forme
+    plus rien ne le retiendrait.
+
+    La course est datée du présent réel, et non de `DEBUT` : la fenêtre du rejeu
+    se mesure à l'horloge de la machine, que ce fichier ne fige pas.
+    """
+    ordre: list[str] = []
+
+    def noter(nom: str, reponse: httpx.Response) -> Any:
+        def repondre(requete: httpx.Request) -> httpx.Response:
+            ordre.append(nom)
+            return reponse
+
+        return repondre
+
+    respx.post(url__startswith=URL_EVENEMENTS).mock(
+        side_effect=noter("poussee", httpx.Response(200, json={"id": "taxi9"}))
+    )
+    respx.get(url__startswith=URL_EVENEMENTS).mock(
+        side_effect=noter("relecture", httpx.Response(200, json=page()))
+    )
+    reglage = reglages(tmp_path)
+    chauffeur_id = await un_chauffeur(sessions_independantes)
+    poser_un_jeton(chauffeur_id, reglage)
+    instant = datetime.now(UTC)
+    course_id = await une_course(
+        sessions_independantes,
+        chauffeur_id,
+        debut=instant + timedelta(hours=4),
+        evenement=None,
+        a_jour=False,
+        maj_le=instant - timedelta(minutes=10),
+    )
+
+    passe = await synchronisation.une_passe(sessions_independantes, settings=reglage)
+
+    assert ordre == ["poussee", "relecture"]
+    assert passe.rejeu.rejouees == [course_id]
+    assert passe.arbitrages == []
+    assert await jeton_memorise(sessions_independantes, chauffeur_id) == "sync-2"
+
+
+@respx.mock
+async def test_un_deplacement_fait_sur_une_version_perimee_ne_l_emporte_pas(
+    sessions_independantes: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """Le cas à trois, et la seule raison qui rende l'ordre du cycle nécessaire.
+
+    La base a bougé — 16 h devient 17 h — sans que Google le reçoive, et le
+    chauffeur a déplacé l'événement à 18 h **depuis l'affichage à 16 h**. Son
+    geste porte sur une version que la base a déjà remplacée. Relire d'abord le
+    ferait arbitrer comme une modification recevable, et le client s'entendrait
+    proposer 18 h, une heure que personne ne lui a promise.
+
+    Google est simulé avec sa mémoire, contrairement au reste du fichier : un
+    double qui rendrait toujours 18 h, y compris après avoir accepté notre
+    écriture, décrirait un service qui n'existe pas — et c'est justement l'effet
+    de notre écriture sur la lecture suivante qui est en jeu ici.
+    """
+    simuler_osrm()
+    instant = datetime.now(UTC)
+    vu_par_le_chauffeur = instant + timedelta(hours=4)
+    tenu_par_la_base = vu_par_le_chauffeur + timedelta(hours=1)
+    pose_par_le_chauffeur = vu_par_le_chauffeur + timedelta(hours=2)
+    chez_google = {"debut": pose_par_le_chauffeur}
+
+    def ecrire(requete: httpx.Request) -> httpx.Response:
+        corps = json.loads(requete.content)
+        chez_google["debut"] = datetime.fromisoformat(corps["start"]["dateTime"])
+        return httpx.Response(200, json={"id": "taxi1"})
+
+    ecritures = respx.patch(url__startswith=f"{URL_EVENEMENTS}/").mock(
+        side_effect=ecrire
+    )
+    respx.get(url__startswith=URL_EVENEMENTS).mock(
+        side_effect=lambda requete: httpx.Response(
+            200, json=page(evenement_deplace(chez_google["debut"]))
+        )
+    )
+    reglage = reglages(tmp_path)
+    chauffeur_id = await un_chauffeur(sessions_independantes)
+    poser_un_jeton(chauffeur_id, reglage)
+    course_id = await une_course(
+        sessions_independantes,
+        chauffeur_id,
+        debut=tenu_par_la_base,
+        maj_le=instant - timedelta(minutes=10),
+        # Ce que Google a reçu en dernier : la version d'avant le déplacement du
+        # standard. C'est cet écart avec la base qui rend la course en retard.
+        empreinte=push.empreinte_de(
+            vu_par_le_chauffeur, vu_par_le_chauffeur + timedelta(seconds=DUREE_S)
+        ),
+    )
+
+    passe = await synchronisation.une_passe(sessions_independantes, settings=reglage)
+
+    assert passe.rejeu.rejouees == [course_id]
+    assert passe.arbitrages == []
+    assert await debut_en_base(sessions_independantes, course_id) == tenu_par_la_base
+    assert chez_google["debut"] == tenu_par_la_base
+    assert ecritures.call_count == 1
+
+
+@respx.mock
+async def test_un_rejeu_interrompu_n_empeche_pas_la_relecture(
+    sessions_independantes: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """Le rejeu ne lève rien, et surtout pas de quoi sauter la relecture.
+
+    Un agenda injoignable en écriture peut très bien se relire — Google refuse
+    une création pour une raison qui ne concerne pas la lecture, ou la panne
+    s'est résorbée entre les deux appels. Lier les deux ferait perdre la
+    modification qu'un chauffeur vient de faire, sans que rien ne le dise.
+    """
+    respx.post(url__startswith=URL_EVENEMENTS).mock(
+        return_value=httpx.Response(503, json={})
+    )
+    respx.get(url__startswith=URL_EVENEMENTS).mock(
+        return_value=httpx.Response(200, json=page())
+    )
+    reglage = reglages(tmp_path)
+    chauffeur_id = await un_chauffeur(sessions_independantes)
+    poser_un_jeton(chauffeur_id, reglage)
+    instant = datetime.now(UTC)
+    course_id = await une_course(
+        sessions_independantes,
+        chauffeur_id,
+        debut=instant + timedelta(hours=4),
+        evenement=None,
+        a_jour=False,
+        maj_le=instant - timedelta(minutes=10),
+    )
+
+    passe = await synchronisation.une_passe(sessions_independantes, settings=reglage)
+
+    assert passe.rejeu.interrompu
+    assert passe.rejeu.reportees == [course_id]
+    assert await jeton_memorise(sessions_independantes, chauffeur_id) == "sync-2"
 
 
 # --- La boucle ----------------------------------------------------------------

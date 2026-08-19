@@ -467,7 +467,7 @@ avant que le précédent soit entièrement coché.
       Un déplacement compatible fait par le chauffeur est adopté en base ; un
       déplacement qui crée un conflit est annulé — l'événement retrouve sa place
       d'origine dans Google — et le rejet est journalisé.
-- [ ] **6.5 Reprise après indisponibilité de Google**
+- [x] **6.5 Reprise après indisponibilité de Google**
       Google en panne n'empêche ni la réservation, ni le déplacement, ni l'annulation.
       Les écritures en attente sont rejouées au retour du service.
 
