@@ -63,7 +63,7 @@ from time import monotonic
 from typing import Annotated, Any
 
 import httpx
-from fastapi import Depends, FastAPI, Request, Response, status
+from fastapi import FastAPI, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints, model_validator
@@ -76,7 +76,11 @@ from taxi import operations
 from taxi.adresses import Adresse, rechercher_adresse
 from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
+from taxi.dependances import ClientHttp, Reglages, Sessions, reglages_de
 from taxi.erreurs import DicibleError, FauteAppelantError
+from taxi.google import push, synchronisation
+from taxi.google.auth import CHEMIN_RETOUR
+from taxi.google.routes import routeur as routeur_google
 from taxi.models import (
     LONGUEUR_CLE_IDEMPOTENCE,
     LONGUEUR_LIBELLE,
@@ -144,6 +148,27 @@ REFUS_DICIBLE = status.HTTP_409_CONFLICT
 DEMANDE_ILLISIBLE = status.HTTP_422_UNPROCESSABLE_CONTENT
 NON_AUTHENTIFIE = status.HTTP_401_UNAUTHORIZED
 PANNE = status.HTTP_500_INTERNAL_SERVER_ERROR
+
+
+def _chemin_demande(request: Request) -> str:
+    """Chemin de la requête, tel que les routes le déclarent.
+
+    Le middleware s'exécute avant le routage, donc il ne voit que ce que le
+    serveur ASGI a mis dans le scope. Derrière un proxy inverse qui monte l'API
+    sous un préfixe — `root_path`, prévu pour le déploiement de la story 8.1 —
+    ce chemin peut porter ce préfixe alors que les routes, elles, sont déclarées
+    sans lui. Une comparaison brute exempterait alors `/google/callback` en
+    local et plus du tout en production : le chauffeur consentirait, et le
+    retour de Google se ferait refuser par un 401 que rien n'expliquerait.
+
+    Retirer le préfixe est sans effet quand le serveur l'a déjà retiré : la
+    condition ne s'applique pas, faute de préfixe au début du chemin.
+    """
+    chemin = request.url.path
+    racine = request.scope.get("root_path", "")
+    if racine and chemin.startswith(racine):
+        return chemin[len(racine) :] or "/"
+    return chemin
 
 
 def _jeton_presente(entete: str | None) -> str | None:
@@ -813,25 +838,6 @@ async def _tracer(
     await _consigner(sessions, operation, arguments, trace, debut=debut, echec=None)
 
 
-def _reglages(request: Request) -> Settings:
-    valeur: Settings = request.app.state.reglages
-    return valeur
-
-
-def _fabrique(request: Request) -> async_sessionmaker[AsyncSession]:
-    valeur: async_sessionmaker[AsyncSession] = request.app.state.fabrique
-    return valeur
-
-
-def _client_http(request: Request) -> httpx.AsyncClient:
-    valeur: httpx.AsyncClient = request.app.state.client_http
-    return valeur
-
-
-Reglages = Annotated[Settings, Depends(_reglages)]
-Sessions = Annotated[async_sessionmaker[AsyncSession], Depends(_fabrique)]
-ClientHttp = Annotated[httpx.AsyncClient, Depends(_client_http)]
-
 REPONSES_REFUS: dict[int | str, dict[str, object]] = {
     NON_AUTHENTIFIE: {"model": Refus, "description": "Jeton absent ou invalide"},
     REFUS_DICIBLE: {"model": Refus, "description": "Refus à lire au client"},
@@ -1050,7 +1056,31 @@ def creer_app(
                 # Monté dans une application hôte, le SDK désactive son propre
                 # cycle de vie : sans ce `run()`, toute requête MCP échoue.
                 async with serveur_mcp.session_manager.run():
-                    yield
+                    # La relecture périodique des agendas (story 6.3). Elle
+                    # attend un premier intervalle avant de partir : au
+                    # démarrage il n'y a rien de neuf à lire, et l'application
+                    # finit de se monter.
+                    synchronisation.demarrer_la_boucle(
+                        app.state.fabrique, settings=reglages, client=propre
+                    )
+                    try:
+                        yield
+                    finally:
+                        # Arrêtée en premier : elle ne pousse rien aujourd'hui
+                        # — la story 6.3 se contente de détecter —, mais la 6.4
+                        # lui fera déclencher des écritures, et l'attente qui
+                        # suit devra les voir plutôt que de se terminer juste
+                        # avant qu'elles naissent. L'ordre est déjà le bon ; il
+                        # le restera.
+                        await synchronisation.arreter_la_boucle()
+                        # Les poussées vers Google partent en tâche de fond et
+                        # se servent de ce client-ci. Sortir d'abord le
+                        # fermerait sous leurs pieds : la course resterait
+                        # absente de l'agenda du chauffeur, et la trace ne
+                        # dirait qu'un client fermé, sans rapport apparent avec
+                        # l'arrêt du processus. On les attend, elles durent le
+                        # temps d'un aller-retour.
+                        await push.attendre_les_poussees()
         finally:
             # Retiré à l'arrêt, sinon une requête tardive atteindrait un
             # transport dont le gestionnaire de sessions est déjà fermé, et
@@ -1107,8 +1137,20 @@ def creer_app(
         attendu, ni celui qui est présenté. La ligne d'avertissement nomme le
         chemin, et c'est tout ce dont l'exploitant a besoin pour voir qu'on
         frappe à la porte.
+
+        **Une seule exemption, et elle est nommée** : le retour d'autorisation
+        Google du lot 6. Ce n'est pas l'agent qui frappe alors, mais le
+        navigateur d'un chauffeur renvoyé par Google, qui ne portera jamais le
+        jeton de service — l'y mettre supposerait de le confier au chauffeur,
+        c'est-à-dire de le publier. L'adresse de retour est en outre figée dans
+        la console Google, donc ni devinable ni déplaçable vers une route
+        protégée. Sa garde est ailleurs et n'est pas plus faible : un état tiré
+        au sort, à usage unique, périssable, sans lequel le retour est écarté
+        avant que quoi que ce soit ne soit lu — voir `taxi.google.routes`.
         """
-        attendu = _reglages(request).backend_token.get_secret_value().encode()
+        if _chemin_demande(request) == CHEMIN_RETOUR:
+            return await suite(request)
+        attendu = reglages_de(request).backend_token.get_secret_value().encode()
         presente = _jeton_presente(request.headers.get("authorization"))
         if presente is None or not compare_digest(presente.encode("latin-1"), attendu):
             _journal.warning("Appel sans jeton valable sur %s", request.url.path)
@@ -1314,6 +1356,7 @@ def creer_app(
         demande: DemandeAnnulation,
         reglages: Reglages,
         sessions: Sessions,
+        client_http: ClientHttp,
     ) -> CourseAnnulee:
         async with _tracer(
             sessions, "annuler", demande.model_dump(mode="json")
@@ -1322,12 +1365,24 @@ def creer_app(
                 sessions,
                 demande.course_id,
                 telephone=demande.telephone,
+                # L'annulation ne parle à aucun service : ces deux-là ne
+                # servent qu'au miroir Google, qui doit retirer l'événement de
+                # l'agenda du chauffeur. Sans eux, la course disparaît du
+                # planning et reste affichée sur son téléphone.
+                settings=reglages,
+                client=client_http,
                 cle_idempotence=demande.cle_idempotence,
             )
             rendu = CourseAnnulee.depuis(annulation, reglages)
             trace.reponse = rendu
             trace.course_id = annulation.course_id
             return rendu
+
+    # Les deux routes du pont Google (lot 6) : émettre le lien d'autorisation,
+    # et recueillir le retour du chauffeur. Elles ne portent aucune règle — le
+    # flux entier vit dans `taxi.google.auth`, comme les cinq opérations vivent
+    # dans `operations.py`.
+    app.include_router(routeur_google)
 
     # Monté **après** les routes, comme le SDK le demande : Starlette les essaie
     # dans l'ordre, donc un `Mount` posé plus tôt happerait les chemins déclarés

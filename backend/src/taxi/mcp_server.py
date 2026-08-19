@@ -415,6 +415,13 @@ def creer_serveur(
                     sessions,
                     course_id,
                     telephone=telephone,
+                    # Ni l'un ni l'autre ne sert à annuler : ils servent au
+                    # miroir Google, qui doit retirer l'événement de l'agenda
+                    # du chauffeur. La façade REST les passe pour la même
+                    # raison — c'est le domaine qui décide de pousser, pas
+                    # elles.
+                    settings=reglages,
+                    client=client_http(),
                     cle_idempotence=cle_idempotence,
                 )
                 rendu = CourseAnnulee.depuis(annulation, reglages)

@@ -103,7 +103,9 @@ avant que le précédent soit entièrement coché.
       panneau de test et tient une conversation d'accueil.
 - [x] **4.2 Identification de l'appelant**
       L'agent obtient le numéro : automatiquement au téléphone, en le demandant et le
-      faisant confirmer chiffre par chiffre en navigateur.
+      faisant confirmer en navigateur. La relecture était chiffre par chiffre à la
+      validation de la story ; elle se fait **par paires** depuis le 17 août —
+      `agent/prompts/identification-appelant.md` porte le motif du changement.
 - [x] **4.3 Branche « nouvelle course »** *(situation 1)*
       Une conversation complète pose une course réelle en base. Chaque adresse est
       validée par la BAN et relue à voix haute pour confirmation ; sous le score
@@ -368,21 +370,104 @@ avant que le précédent soit entièrement coché.
 
 `backend/src/taxi/google/`
 
-- [ ] **6.1 OAuth et agendas**
+- [x] **6.1 OAuth et agendas**
       Chaque chauffeur autorise l'accès une fois ; son jeton est stocké hors dépôt ;
       un agenda dédié lui est associé.
-- [ ] **6.2 Poussée vers Google**
+      **Un écart au PLAN, assumé et écrit en décision D11** : le pont parle `httpx`
+      asynchrone, pas `google-api-python-client` ni `google-auth-oauthlib`. Ces
+      bibliothèques sont synchrones — donc à porter dans un fil d'exécution ici — et
+      leurs requêtes partent par `requests`, que `respx` n'intercepte pas : le pont
+      serait le seul service externe du dépôt dont aucune requête ne serait éprouvée,
+      au moment précis où le risque n° 3 du PLAN et la story 6.3 demandent le
+      contraire. Ce qu'elles auraient apporté tient dans quatre requêtes REST. Ce que
+      la décision coûte est réel et écrit là-bas : l'expiration, la rotation du jeton
+      durable et la lecture des codes d'erreur sont écrites ici plutôt que reçues.
+      **Trois écarts au périmètre déclaré du lot** (`backend/src/taxi/google/`), tous
+      imposés par le fait qu'un flux OAuth commence et finit dans une façade HTTP :
+      1. `api.py` monte les deux routes et **exempte** `/google/callback` du jeton.
+         C'est la seule route ouverte du dépôt, contre le « toute route rend 401 » de
+         la story 3.2, et elle ne peut pas ne pas l'être : Google y renvoie le
+         navigateur du chauffeur, à qui il faudrait confier le jeton de service pour
+         qu'il le porte — c'est-à-dire le publier. Sa garde est ailleurs et n'est pas
+         plus faible : un état tiré au sort, à usage unique, périssable en quinze
+         minutes, sans lequel le retour est écarté avant toute lecture. `ROUTES` et
+         `ROUTES_OUVERTES` de `test_api.py` rangent désormais chaque chemin d'un côté
+         ou de l'autre, et le montage les confronte à l'application.
+      2. `dependances.py`, nouveau module, reçoit les trois valeurs d'`app.state` qui
+         vivaient dans `api.py`. Sans lui, `taxi.google.routes` et `taxi.api` devaient
+         chacun être importé avant l'autre. L'import différé — le procédé employé pour
+         `mcp_server` — ne referme le cas que si `taxi.api` est toujours chargé le
+         premier, ce que rien ne garantit.
+      3. `conftest.py` purge les états en attente entre deux tests, comme il purge
+         déjà le cache des durées, et `test_erreurs.py` classe les huit exceptions du
+         pont — toutes indicibles, et pas par arbitrage : **personne n'est au
+         téléphone** quand elles surviennent.
+      **La portée demandée est `calendar.app.created`**, non `calendar`. Elle ne donne
+      accès qu'aux agendas créés par l'application : l'agenda personnel du chauffeur,
+      ses rendez-vous médicaux compris, reste fermé. Un test fige la constante, un
+      élargissement étant par nature silencieux — tout continuerait de fonctionner.
+      *Trouvaille de bord, et c'est celle qui compte le plus.* Depuis FastAPI 0.141,
+      `include_router` n'aplatit plus `app.routes` : il y pose un `_IncludedRouter`
+      sans attribut `path`. `test_aucune_route_n_echappe_a_la_garde` était donc devenu
+      **aveugle aux routes incluses** — il voyait onze chemins et déclarait la
+      couverture complète, pendant que deux routes venaient d'être montées sans qu'une
+      seule ligne ne tombe. C'est exactement la défaillance silencieuse que ce test
+      existe pour empêcher, et il y avait succombé. Corrigé par une descente
+      récursive.
+      *Ce que `/but-for-real` a trouvé*, et qu'aucun test ne voyait : un descripteur
+      de fichier fuité quand `fchmod` échoue ; un `OverflowError` sur `expires_in:
+      "inf"` que `except ValueError` ne couvre pas ; une boucle de plafonnement qui
+      tourne à vide si la constante passe à zéro ; et surtout l'absence de filet sur
+      la route de retour — une panne imprévue y rendait le JSON de la façade, dont le
+      message est rédigé pour être **lu à voix haute à un client au téléphone**, à un
+      chauffeur qui a un navigateur ouvert. Les deux gardes qu'aucun test ne tenait —
+      la relecture sous verrou et ce filet — en ont un désormais.
+      *Éprouvé sans compte Google* : les 41 tests du pont, dont un de concurrence
+      réelle où le concurrent écrit en base **pendant** l'appel réseau, dans la fenêtre
+      exacte que la relecture sous verrou existe pour fermer ; 18 mutations passées sur
+      les gardes de la story, toutes tuées — dont une qui a d'abord survécu parce que
+      le test reprenait `MARGE_EXPIRATION`, donc glissait avec elle. Et un lancement
+      réel : `uvicorn` sur une base jetable, six scénarios joués au `curl`, dont le
+      retour vers le **vrai** `oauth2.googleapis.com`, qui répond `401 invalid_client`
+      sur un identifiant inventé — traduit en « corrige ton déploiement » et non en
+      « relance le chauffeur ». Rien n'est écrit, ni en base ni sur le disque, quand
+      rien n'aboutit.
+      *Non éprouvé, et il faut le dire* : **le consentement lui-même**. Personne n'a
+      encore vu un vrai chauffeur accepter, ni un agenda apparaître dans un vrai
+      compte. C'est l'équivalent de l'essai au micro des stories 4.3 à 4.6, et il
+      demande un projet Google Cloud avec l'API Calendar activée — la story **8.1**
+      est le vrai verdict, comme elle l'est déjà pour `agent/recreer.py`. Trois choses
+      s'y joueront : que `calendar.app.created` autorise bien `calendars.insert`, que
+      l'écran de consentement rende un `refresh_token` avec `access_type=offline` et
+      `prompt=consent`, et que le fuseau posé à la création s'affiche comme prévu.
+      *Trois limites mesurées*, qui ne se corrigent pas ici :
+      - le `code` et le `state` traversent les **journaux d'accès** — vu dans
+        `uvicorn.log` pendant l'essai. Google impose la chaîne de requête pour ce
+        flux ; les deux sont à usage unique et consommés dans la seconde, mais cela
+        contredit la règle que la story 3.2 s'était donnée sur le jeton ;
+      - **qui détient le lien peut y rattacher son propre compte Google.** Le lien
+        part par SMS et rien ne le lie au téléphone du chauffeur ; l'état protège du
+        rejeu, pas de l'interception. Quinze minutes et un usage, c'est tout ce qui
+        borne le cas ;
+      - un rafraîchissement **n'est pas retenté sur un 401** en cours d'appel : un
+        jeton révoqué entre deux usages remonte en « autorisation à redemander ». Sans
+        conséquence ici, où le jeton vient d'être obtenu ; à reprendre en 6.2, où la
+        poussée s'en servira des semaines plus tard.
+      *Contrainte de déploiement* : **un seul processus**. Les liens en attente vivent
+      en mémoire, et le retour de Google doit atteindre celui qui a émis le lien. Sans
+      effet à trois chauffeurs, à ne pas oublier en 8.1.
+- [x] **6.2 Poussée vers Google**
       Une course créée apparaît dans l'agenda du bon chauffeur en moins de dix
       secondes, avec adresse et client ; l'écriture est hors du temps de parole.
-- [ ] **6.3 Relecture incrémentale et filtrage de l'écho**
+- [x] **6.3 Relecture incrémentale et filtrage de l'écho**
       La relecture par `syncToken` détecte les modifications du chauffeur et **ignore
       les écritures du backend lui-même**. Test explicite : une poussée suivie d'une
       relecture ne déclenche aucune action. Sans ce test, la story n'est pas finie.
-- [ ] **6.4 Adoption ou rollback**
+- [x] **6.4 Adoption ou rollback**
       Un déplacement compatible fait par le chauffeur est adopté en base ; un
       déplacement qui crée un conflit est annulé — l'événement retrouve sa place
       d'origine dans Google — et le rejet est journalisé.
-- [ ] **6.5 Reprise après indisponibilité de Google**
+- [x] **6.5 Reprise après indisponibilité de Google**
       Google en panne n'empêche ni la réservation, ni le déplacement, ni l'annulation.
       Les écritures en attente sont rejouées au retour du service.
 

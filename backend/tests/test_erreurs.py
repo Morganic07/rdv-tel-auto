@@ -26,6 +26,18 @@ from taxi.adresses import (
 )
 from taxi.config import ConfigurationError
 from taxi.erreurs import DicibleError, FauteAppelantError
+from taxi.google.appels import RessourceAbsenteError, RessourceExistanteError
+from taxi.google.erreurs import (
+    AgendaIntrouvableError,
+    AutorisationIncompleteError,
+    AutorisationRefuseeError,
+    ChauffeurInconnuError,
+    EtatInvalideError,
+    GoogleError,
+    GoogleNonConfigureError,
+    JetonAbsentError,
+    ServiceGoogleIndisponibleError,
+)
 from taxi.operations import (
     CleReutiliseeError,
     CourseIntrouvableError,
@@ -91,6 +103,36 @@ INDICIBLES = {
     # illisible. Aucun client n'est encore au bout du fil : elle s'adresse à
     # l'exploitant, et le processus ne doit pas démarrer.
     ConfigurationError: "erreur de déploiement, levée avant tout appel",
+    # Le pont Google du lot 6, en entier. Aucune de ces classes ne peut être
+    # dicible, et ce n'est pas un arbitrage : **personne n'est au téléphone**
+    # quand elles surviennent. Le chauffeur autorise son agenda depuis son
+    # navigateur, à froid, et les écritures vers Google partent en tâche de fond
+    # une fois le client raccroché. Le corollaire est le critère de la story
+    # 6.5 : ces erreurs ne doivent jamais faire échouer une opération de
+    # planning, donc jamais atteindre la façade qui parle à l'agent.
+    GoogleError: "famille technique du pont, jamais levée directement",
+    GoogleNonConfigureError: "défaut de déploiement, se corrige dans le .env",
+    ServiceGoogleIndisponibleError: "panne d'un service que le client ignore",
+    AutorisationRefuseeError: "s'adresse à l'exploitant, qui renverra un lien",
+    AutorisationIncompleteError: "défaut du flux d'autorisation, pas du client",
+    JetonAbsentError: "état d'exploitation : ce chauffeur n'a pas encore autorisé",
+    AgendaIntrouvableError: "état d'exploitation : le chauffeur a supprimé son agenda",
+    # Les deux fautes de l'appelant du pont — l'exploitant qui nomme un
+    # chauffeur inexistant, un retour d'autorisation qui ne correspond à rien.
+    # Le client n'y est pour rien, et un 500 annoncerait une panne qui n'existe
+    # pas : c'est exactement ce que `FauteAppelantError` désigne.
+    ChauffeurInconnuError: "faute de l'appelant, remonte à lui et non au client",
+    EtatInvalideError: "faute de l'appelant, remonte à lui et non au client",
+    # Détail interne du pont, et volontairement hors de `GoogleError` : elle ne
+    # sort pas des modules qui l'attrapent, où elle sert à distinguer « cet
+    # objet n'est plus là » — une réponse — d'un échec. Elle est classée ici
+    # parce que ce test découvre les exceptions par le disque, et qu'une classe
+    # hors des deux listes ferait échouer la suite : ce qu'il faut, une
+    # exception interne devant être vue et rangée comme les autres.
+    RessourceAbsenteError: "détail interne du pont, ne traverse pas ses modules",
+    # Même famille, symétrique : Google dit que l'objet existe déjà. Elle sert à
+    # basculer une création en mise à jour, et ne sort pas non plus du pont.
+    RessourceExistanteError: "détail interne du pont, ne traverse pas ses modules",
 }
 
 

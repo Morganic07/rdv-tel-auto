@@ -33,6 +33,7 @@ from taxi.adresses import rechercher_adresse
 from taxi.config import Settings, get_settings
 from taxi.db import transaction_ecriture
 from taxi.erreurs import DicibleError, FauteAppelantError
+from taxi.google import push
 from taxi.models import (
     Chauffeur,
     Client,
@@ -1085,7 +1086,7 @@ async def reserver(
             depart=depart_point,
             destination=destination_point,
         )
-        _verifier_bornes(creneau, instant, reglages)
+        verifier_bornes(creneau, instant, reglages)
         await verifier_creneau(
             lecture, chauffeur, creneau, settings=reglages, client=client
         )
@@ -1211,6 +1212,13 @@ async def reserver(
                 adresse.libelle,
                 adresse.score,
             )
+    # Le miroir Google (lot 6), en tâche de fond. Déclenché ici et non dans les
+    # façades : elles sont deux, la règle serait donc écrite deux fois, et c'est
+    # la définition du bug de conception que les conventions du projet
+    # interdisent. Après la transaction pour la même raison que l'avertissement
+    # ci-dessus — une poussée programmée avant le commit décrirait une course
+    # que `_memoriser` peut encore faire disparaître.
+    push.programmer(fabrique, reservation.course_id, settings=settings, client=client)
     return reservation
 
 
@@ -1357,7 +1365,7 @@ async def deplacer(
     async with fabrique() as lecture:
         course = await _course_deplacable(lecture, course_id, numero, instant)
         creneau = _creneau_de(course, nouvelle_heure)
-        _verifier_bornes(creneau, instant, reglages)
+        verifier_bornes(creneau, instant, reglages)
         chauffeur = await _chauffeur(lecture, course.chauffeur_id)
         await verifier_creneau(
             lecture,
@@ -1389,7 +1397,7 @@ async def deplacer(
             # ORM détaché de sa session dirait l'état d'avant.
             course = await _course_deplacable(ecriture, course_id, numero, instant)
             creneau = _creneau_de(course, nouvelle_heure)
-            _verifier_bornes(creneau, instant, reglages)
+            verifier_bornes(creneau, instant, reglages)
             chauffeur = await _chauffeur(ecriture, course.chauffeur_id)
             await verifier_creneau(
                 ecriture,
@@ -1448,6 +1456,9 @@ async def deplacer(
             erreur.orig,
         )
         raise TropDeDemandesError(MESSAGE_TROP_DE_DEMANDES) from erreur
+    # Le miroir suit le déplacement, faute de quoi l'agenda du chauffeur
+    # annoncerait l'ancienne heure — et c'est sur son agenda qu'il se règle.
+    push.programmer(fabrique, deplacement.course_id, settings=settings, client=client)
     return deplacement
 
 
@@ -1456,6 +1467,8 @@ async def annuler(
     course_id: int,
     *,
     telephone: str,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
     instant_reference: datetime | None = None,
     cle_idempotence: str | None = None,
 ) -> Annulation:
@@ -1590,6 +1603,16 @@ async def annuler(
             erreur.orig,
         )
         raise TropDeDemandesError(MESSAGE_TROP_DE_DEMANDES) from erreur
+    # Le miroir retire l'événement. Un créneau libéré en base qui reste affiché
+    # chez le chauffeur est pire qu'un agenda vide : il l'envoie chercher
+    # quelqu'un qui a annulé.
+    #
+    # `settings` et `client` sont arrivés ici pour cette ligne, et pour elle
+    # seule : l'annulation ne parle à aucun service. Les deux restent
+    # facultatifs, si bien qu'un appelant qui n'a pas de réglages — la moitié
+    # des tests du lot 2 — annule sans miroir, ce qui est la bonne conduite
+    # quand il n'y a pas de pont.
+    push.programmer(fabrique, annulation.course_id, settings=settings, client=client)
     return annulation
 
 
@@ -2190,12 +2213,20 @@ def _verifier_bornes_du_depart(
         raise HorizonDepasseError(_message_horizon(reglages.horizon_reservation_jours))
 
 
-def _verifier_bornes(creneau: Creneau, instant: datetime, reglages: Settings) -> None:
+def verifier_bornes(creneau: Creneau, instant: datetime, reglages: Settings) -> None:
     """Les bornes commerciales d'un créneau qu'on s'apprête à écrire.
 
     Communes à `reserver` et à `deplacer`, et tenues à un seul endroit : ce sont
     trois décisions de la compagnie, et les écrire deux fois ferait deux endroits
     à changer le jour où l'une d'elles bouge.
+
+    **Publique depuis la story 6.4**, où l'arbitrage des modifications faites
+    par le chauffeur en a eu besoin. Il ne posait que la règle de conflit, si
+    bien qu'un chauffeur pouvait glisser sa course dans le passé ou au-delà de
+    l'horizon depuis son agenda : le planning y voyait un créneau libre, faute
+    de voisine à cette heure-là, et acceptait un horaire que le téléphone
+    refuse. Deux vérités pour un seul planning — exactement ce que cette
+    fonction existe pour empêcher, à un appelant près.
 
     Le retard toléré couvre un départ un peu en retard — le temps que le client
     dise oui —, jamais une course entièrement derrière. Mesuré : une course de
