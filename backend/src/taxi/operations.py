@@ -18,6 +18,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
 from typing import Any, get_type_hints
@@ -153,6 +154,36 @@ class OperationError(DicibleError):
 
     Même frontière que dans `planning.py` : ce qui dérive d'ici se dit au
     téléphone, une `ValueError` se corrige et ne doit jamais y parvenir.
+    """
+
+
+# Ce que la façade sait de son appelant, réduit à la seule question qui intéresse
+# le domaine : est-il encore là ? Une fonction plutôt qu'un booléen, parce que la
+# réponse change pendant l'opération — c'est tout l'intérêt — et qu'elle se lit
+# au dernier moment utile.
+Raccroche = Callable[[], Awaitable[bool]]
+
+
+class AppelRaccrocheError(RuntimeError):
+    """L'appelant a disparu avant l'écriture : l'appel refusé n'a rien écrit.
+
+    « L'appel refusé », et non « rien n'est écrit » : sur un rejeu concurrent, un
+    appel précédent de même clé a très bien pu poser la course entre-temps. Cette
+    classe ne dit que ce dont elle est sûre — voir la fenêtre nommée dans
+    `_refuser_si_raccroche`.
+
+    **Ni dicible, ni faute de l'appelant, ni panne** — une quatrième situation,
+    et la seule où il n'y a personne pour entendre la réponse. C'est ce qui la
+    distingue de tout le reste du dépôt : le message ne s'adresse qu'à
+    l'exploitant, dans un journal.
+
+    Elle existe parce que le raccroché est **invisible** au backend. Mesuré sur
+    ce dépôt, uvicorn 0.52 et Starlette 1.5 : douze `POST /courses` dont la
+    connexion est coupée en cours de route ont posé douze courses, sans une
+    ligne de journal d'accès et sans la moindre annulation de tâche. Le corps de
+    la requête va au bout et écrit dans une prise fermée. Le client, lui, a
+    raccroché en croyant n'avoir rien réservé — et un chauffeur part le lendemain
+    pour personne. C'est la course fantôme de la story 7.1.
     """
 
 
@@ -835,6 +866,7 @@ async def reserver(
     client: httpx.AsyncClient | None = None,
     instant_reference: datetime | None = None,
     cle_idempotence: str | None = None,
+    raccroche: Raccroche | None = None,
 ) -> Reservation:
     """Pose la course d'une proposition, ou refuse si le créneau vient d'être pris.
 
@@ -917,6 +949,14 @@ async def reserver(
     reconnaître un rejeu ne doit pas coûter le réseau qu'on cherchait à ne pas
     repayer. Elle est relue sous le verrou, où l'unicité de la table tranche
     entre deux rejeux simultanés.
+
+    **`raccroche` referme la course fantôme de la story 7.1**, sauf sur la
+    poignée de millisecondes que `_refuser_si_raccroche` nomme. La façade y met
+    ce qu'elle sait de son appelant ; le domaine s'en sert juste avant d'écrire.
+    Sans elle, une connexion coupée pendant l'appel laisse la course posée sans
+    que personne l'apprenne — mesuré, douze fois sur douze. Elle est facultative,
+    et l'omettre rend l'ancien comportement : une façade qui n'a pas ce
+    renseignement ne doit pas être obligée d'en inventer un.
     """
     reglages = settings or get_settings()
     cle_idempotence = _cle_valide(cle_idempotence)
@@ -1091,6 +1131,10 @@ async def reserver(
             lecture, chauffeur, creneau, settings=reglages, client=client
         )
 
+    # Dernier instant utile : tout ce qui précède est lecture et mesure, tout ce
+    # qui suit est écriture. Voir `_refuser_si_raccroche`.
+    await _refuser_si_raccroche(raccroche, "reserver")
+
     # Passe 2 : le verrou est pris dès l'ouverture, la vérification est
     # rejouée dessous, et l'écriture suit sans rien relâcher.
     #
@@ -1232,6 +1276,7 @@ async def deplacer(
     client: httpx.AsyncClient | None = None,
     instant_reference: datetime | None = None,
     cle_idempotence: str | None = None,
+    raccroche: Raccroche | None = None,
 ) -> Deplacement:
     """Décale une course déjà posée, ou refuse en disant ce qui l'en empêche.
 
@@ -1376,6 +1421,9 @@ async def deplacer(
             course_ignoree=course.id,
         )
 
+    # Voir `reserver` : dernier instant où renoncer ne coûte rien.
+    await _refuser_si_raccroche(raccroche, "deplacer")
+
     # Passe 2 : le verrou est pris dès l'ouverture, tout est rejoué dessous, et
     # l'écriture suit sans rien relâcher. Le `try` couvre le verrou lui-même,
     # comme dans `reserver` et pour le même cas étroit — une voisine apparue
@@ -1471,6 +1519,7 @@ async def annuler(
     client: httpx.AsyncClient | None = None,
     instant_reference: datetime | None = None,
     cle_idempotence: str | None = None,
+    raccroche: Raccroche | None = None,
 ) -> Annulation:
     """Retire une course du planning et libère son créneau sur-le-champ.
 
@@ -1555,6 +1604,19 @@ async def annuler(
     # la même clé avec un autre numéro rendrait l'annulation d'autrui.
     empreinte = _empreinte({"course_id": course_id, "telephone": numero})
 
+    # **Sans clé, on refuse avant de demander le verrou.** Il n'y a alors aucun
+    # rejeu à reconnaître, donc aucune raison d'attendre la lecture qui vit sous
+    # le verrou — et une bonne raison de ne pas attendre : entrer dans
+    # `transaction_ecriture` demande le verrou exclusif, que `busy_timeout` fait
+    # attendre jusqu'à cinq secondes. Un appelant qu'on s'apprête à refuser
+    # tiendrait ce temps-là sur les appelants encore en ligne, et ressortirait
+    # sur `TropDeDemandesError` plutôt que sur le raccroché — un motif faux, et
+    # pas une ligne au journal pour dire que le client avait raccroché.
+    #
+    # C'est le cas courant : l'agent vocal n'envoie aucune clé aujourd'hui.
+    if cle_idempotence is None:
+        await _refuser_si_raccroche(raccroche, "annuler")
+
     try:
         async with fabrique() as ecriture, transaction_ecriture(ecriture):
             # Sous le verrou, et pas avant : annuler ne parle à personne, il n'y a
@@ -1567,6 +1629,19 @@ async def annuler(
                 )
                 if connu is not None:
                     return connu
+            # Le second emplacement, pour le seul chemin où la garde ne pouvait
+            # pas tomber plus tôt : avec une clé, c'est ici — et nulle part avant
+            # — qu'un rejeu se reconnaît. Placée en amont, la garde refusait ce
+            # rejeu, qui n'écrit rien et rend le résultat mémorisé ; le journal
+            # annonçait un appel perdu à propos d'une course annulée depuis le
+            # premier appel.
+            #
+            # Rien de lent n'entre ainsi dans le verrou : la sonde lit un canal
+            # déjà rempli et ne suspend jamais — c'est même sa propriété
+            # essentielle, `Request.is_disconnected` l'interrogeant dans un
+            # `CancelScope` annulé d'avance.
+            if cle_idempotence is not None:
+                await _refuser_si_raccroche(raccroche, "annuler")
             course = await _course(ecriture, course_id, numero)
             # Avant la garde sur l'heure, et non après : une course annulée le
             # reste quoi qu'il arrive, et le client qui rappelle le lendemain
@@ -1803,6 +1878,84 @@ async def _course_deplacable(
     if course.statut is StatutCourse.TERMINEE or course.fin <= instant:
         raise CourseNonDeplacableError(MESSAGE_COURSE_TERMINEE_DEPLACEMENT)
     return course
+
+
+async def _refuser_si_raccroche(raccroche: Raccroche | None, operation: str) -> None:
+    """Interdit d'écrire quand l'appelant n'est plus là pour l'apprendre.
+
+    **La règle en une phrase : le backend n'applique pas une écriture dont il ne
+    peut plus remettre la réponse.** L'état de la base reste alors exactement
+    celui que le client connaît — ni une course qu'il ignore, ni un déplacement
+    dont il n'a pas entendu parler.
+
+    **Après la reconnaissance d'un rejeu, et pas avant** — un second appel
+    portant la même clé n'écrit rien, il rend le résultat mémorisé, et le refuser
+    serait refuser une lecture. C'est ce qui décide de l'emplacement, différent
+    d'une opération à l'autre : `reserver` et `deplacer` lisent leur clé hors
+    transaction, la garde y suit cette lecture ; `annuler` la lit sous le verrou,
+    la garde l'y suit aussi — mais seulement quand il y a une clé. Sans clé, elle
+    y refuse **avant** d'entrer dans la transaction, faute de quoi un appelant
+    déjà parti attendrait le verrou d'écriture jusqu'à cinq secondes pour
+    ressortir sur `TropDeDemandesError`, sans qu'une seule ligne dise qu'il avait
+    raccroché.
+
+    **Une fenêtre y échappe, et elle n'est pas fermée.** `reserver` et `deplacer`
+    relisent leur clé une seconde fois sous le verrou — c'est ce qui départage
+    deux rejeux simultanés —, et la garde ne précède que cette relecture-là. Deux
+    appels de même clé menés de front, dont le premier écrit pendant que le
+    second attend, et un raccroché entre les deux : le second est refusé alors
+    que sa course est posée depuis le premier. Rien de faux n'est écrit — c'est
+    une ligne de journal de trop, pas une course de trop. La refermer
+    demanderait de descendre la garde sous le verrou, donc de faire attendre le
+    verrou d'écriture à un appelant qu'on s'apprête à refuser : cinq secondes de
+    `busy_timeout` prises sur les appelants encore en ligne, pour corriger le
+    motif d'un refus. Le marché n'en vaut pas la peine, et le taire serait pire
+    que la fenêtre elle-même.
+
+    Appelée au plus tard juste avant l'écriture, et pas plus tôt : c'est le
+    dernier instant où renoncer ne coûte rien. Tout ce qui précède — la BAN,
+    OSRM, la vérification du créneau — n'écrit rien, et c'est aussi ce qui dure :
+    mesuré à 250 ms pour une réservation, contre quelques millisecondes de SQL
+    ensuite. La garde ne ferme donc pas la fenêtre, elle la réduit à la seule
+    transaction, dont `db.transaction_ecriture` garantit par ailleurs qu'elle ne
+    contient aucun appel réseau. Un raccroché tombant à l'intérieur de ces
+    quelques millisecondes pose encore une course fantôme ; c'est le résidu
+    assumé, et il n'est pas refermable sans une écriture en deux temps.
+
+    **Elle laisse passer plutôt que de refuser quand la sonde échoue.** Une sonde
+    en panne dit qu'on ne sait pas, pas que l'appelant est parti : refuser sur ce
+    doute annulerait des réservations que le client attend, ce qui est le
+    contraire du but. L'échec part au journal, jamais en silence.
+
+    `annuler` en est traitée comme les deux autres, et cela se discute : ne pas
+    annuler laisse un chauffeur partir pour un client qui voulait décommander.
+    L'invariant tranche quand même — après l'appel, le client sait toujours
+    exactement où en est sa course, et il peut rappeler. Une annulation appliquée
+    sans témoin lui laisserait, elle, un doute que rien ne lève.
+    """
+    if raccroche is None:
+        return
+    try:
+        parti = await raccroche()
+    except Exception:
+        _journal.exception(
+            "Sonde de raccroché en échec avant %s : l'écriture suit malgré tout",
+            operation,
+        )
+        return
+    if parti:
+        # « cet appel n'a rien écrit », et non « rien n'est posé » : sur un rejeu
+        # concurrent, un appel précédent de même clé a très bien pu poser la
+        # course entre-temps. La ligne ne parle donc que de l'appel qu'elle
+        # refuse, seule chose dont elle soit sûre.
+        _journal.warning(
+            "Appel raccroché avant l'écriture de %s : cet appel n'a rien écrit",
+            operation,
+        )
+        raise AppelRaccrocheError(
+            f"L'appelant a raccroché avant l'écriture : cet appel de {operation} "
+            "n'a rien écrit."
+        )
 
 
 def _cle_valide(cle_idempotence: str | None) -> str | None:

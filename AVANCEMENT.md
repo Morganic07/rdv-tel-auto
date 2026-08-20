@@ -475,7 +475,7 @@ avant que le précédent soit entièrement coché.
 
 `backend/src/taxi/`, `agent/prompts/`
 
-- [ ] **7.1 Raccroché en cours de conversation**
+- [x] **7.1 Raccroché en cours de conversation**
       Un appel interrompu avant confirmation ne laisse aucune course fantôme en base.
 - [ ] **7.2 Adresse incompréhensible**
       Après trois tentatives infructueuses, l'agent bascule vers un repli — point de
