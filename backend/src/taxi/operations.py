@@ -30,7 +30,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
-from taxi.adresses import rechercher_adresse
+from taxi.adresses import resoudre_les_deux_bouts
 from taxi.config import Settings, get_settings
 from taxi.db import transaction_ecriture
 from taxi.erreurs import DicibleError, FauteAppelantError
@@ -1076,11 +1076,12 @@ async def reserver(
         # suit, et l'écrivain n'a rien attendu. Les sortir du bloc obligerait à
         # relire `chauffeur` dans une seconde session — le porter détaché n'étant
         # pas une option — pour ne rendre qu'une connexion sur quinze.
-        depart_adresse = await rechercher_adresse(
-            depart_dit, prise_en_charge=True, settings=reglages, client=client
-        )
-        destination_adresse = await rechercher_adresse(
-            destination_dit, settings=reglages, client=client
+        # En parallèle depuis la story 7.3 : à la file, les deux adresses
+        # s'attendaient, et le client patiente ici pendant qu'on lui pose sa
+        # course. Le gain mesuré est un délai de garde — quatre secondes sur les
+        # seize que prenait une recherche à cache froid, service dégradé.
+        depart_adresse, destination_adresse = await resoudre_les_deux_bouts(
+            depart_dit, destination_dit, settings=reglages, client=client
         )
         # Les bornes de `Point` valent validation des coordonnées. Elles portaient
         # sur ce que l'appelant fournissait ; elles portent maintenant sur ce que

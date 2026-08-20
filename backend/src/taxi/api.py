@@ -72,7 +72,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from taxi import operations
-from taxi.adresses import Adresse, MotifDuDoute, rechercher_adresse
+from taxi.adresses import Adresse, MotifDuDoute, resoudre_les_deux_bouts
 from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
 from taxi.dependances import ClientHttp, Reglages, Sessions, reglages_de
@@ -1284,14 +1284,18 @@ def creer_app(
         async with _tracer(
             sessions, "chercher_disponibilite", demande.model_dump(mode="json")
         ) as trace:
-            depart = await rechercher_adresse(
+            # En parallèle, et c'est la story 7.3 : à la file, une BAN
+            # ralentie sous son délai de garde faisait attendre le client deux
+            # fois ce délai. Mesuré sur cette route, cache froid : 16,06 s à la
+            # file contre 12,06 s ensemble — quatre secondes gagnées, soit un
+            # délai de garde ; le reste est le calcul d'itinéraire, qui suit.
+            # Le départ et sa prise en charge sont posés là-bas, une fois pour
+            # les trois appelants.
+            depart, destination = await resoudre_les_deux_bouts(
                 demande.depart,
-                prise_en_charge=True,
+                demande.destination,
                 settings=reglages,
                 client=client_http,
-            )
-            destination = await rechercher_adresse(
-                demande.destination, settings=reglages, client=client_http
             )
             # La session ressort en transaction ouverte —
             # `chercher_disponibilite` le dit. La refermer est le rôle du bloc,

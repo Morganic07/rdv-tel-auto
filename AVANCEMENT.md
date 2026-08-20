@@ -480,7 +480,7 @@ avant que le précédent soit entièrement coché.
 - [x] **7.2 Adresse incompréhensible**
       Après trois tentatives infructueuses, l'agent bascule vers un repli — point de
       repère, ou promesse de rappel — sans boucler indéfiniment.
-- [ ] **7.3 Backend lent ou indisponible**
+- [x] **7.3 Backend lent ou indisponible**
       L'agent tient la conversation, prévient le client et ne raccroche pas
       brutalement ; il n'invente jamais une confirmation qu'il n'a pas obtenue.
 - [ ] **7.4 Deux appels sur le même créneau, en conditions réelles**

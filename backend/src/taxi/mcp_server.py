@@ -73,7 +73,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 
 from taxi import operations
-from taxi.adresses import rechercher_adresse
+from taxi.adresses import resoudre_les_deux_bouts
 from taxi.api import (
     DUREE_IGNOREE,
     AdresseNormalisee,
@@ -282,17 +282,14 @@ def creer_serveur(
         }
         try:
             async with _tracer(sessions, "chercher_disponibilite", arguments) as trace:
-                # `prise_en_charge=True` sur le départ, et sur lui seul : c'est
-                # là que le taxi attend quelqu'un, et une voie sans numéro n'y
-                # suffit pas. L'omettre désarmerait la garde en silence.
-                adresse_depart = await rechercher_adresse(
-                    depart,
-                    prise_en_charge=True,
-                    settings=reglages,
-                    client=client_http(),
-                )
-                adresse_arrivee = await rechercher_adresse(
-                    destination, settings=reglages, client=client_http()
+                # En parallèle, et la prise en charge du départ posée
+                # là-bas : cette règle-là était recopiée ici, dans `api.py` et
+                # dans `reserver`, ce que les conventions du dépôt appellent un
+                # bug de conception. Voir `resoudre_les_deux_bouts` pour le
+                # reste — dont les quatre secondes que la story 7.3 a gagnées
+                # sur les seize mesurées.
+                adresse_depart, adresse_arrivee = await resoudre_les_deux_bouts(
+                    depart, destination, settings=reglages, client=client_http()
                 )
                 async with sessions() as session:
                     trouvees = await operations.chercher_disponibilite(
