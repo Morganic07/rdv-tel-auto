@@ -72,7 +72,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from taxi import operations
-from taxi.adresses import Adresse, rechercher_adresse
+from taxi.adresses import Adresse, MotifDuDoute, rechercher_adresse
 from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
 from taxi.dependances import ClientHttp, Reglages, Sessions, reglages_de
@@ -253,8 +253,23 @@ class AdresseNormalisee(BaseModel):
     n'ajouterait qu'une donnée à recopier de travers.
 
     `douteuse` est le champ qui compte pour l'agent : sous le score minimum, la
-    story 4.3 lui demande de réclamer le code postal plutôt que de faire répéter
-    la même phrase.
+    story 4.3 lui demandait de réclamer le code postal plutôt que de faire
+    répéter la même phrase.
+
+    `motif_du_doute` dit **laquelle** des trois causes a joué, et la story 7.2
+    en fait la condition de sa borne : sans lui, l'agent pose la question qui lui
+    vient — le numéro — y compris quand la BAN a rendu une voie qui n'a rien à
+    voir avec ce qui a été dicté. La conversation tourne alors en rond sur une
+    question qui ne peut pas aboutir, et les trois tentatives se consomment sans
+    qu'aucune n'ait eu de chance.
+
+    C'est aussi ce qui a **remplacé la question du code postal** dans le prompt,
+    et la 4.3 avait raison sur le principe : ne pas faire répéter. Elle nommait
+    seulement le mauvais remède, faute de savoir de quel doute il s'agissait. Le
+    code postal ne répare que la voie homonyme ; il ne dit rien d'une voie que la
+    BAN a inventée à partir de mots — mesuré, « chez ma soeur » rend un chemin
+    de Haute-Savoie, où aucun code postal parisien n'a rien à corriger. Il reste
+    ce que l'agent **relit** au client, là où il distingue deux arrondissements.
     """
 
     libelle: str
@@ -262,6 +277,7 @@ class AdresseNormalisee(BaseModel):
     ville: str
     score: float
     douteuse: bool
+    motif_du_doute: MotifDuDoute | None = None
 
     @classmethod
     def depuis(cls, adresse: Adresse) -> "AdresseNormalisee":
@@ -271,6 +287,7 @@ class AdresseNormalisee(BaseModel):
             ville=adresse.ville,
             score=adresse.score,
             douteuse=adresse.douteuse,
+            motif_du_doute=adresse.motif_du_doute,
         )
 
 

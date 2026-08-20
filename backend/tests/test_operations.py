@@ -14,6 +14,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from taxi import adresses
 from taxi.adresses import Adresse, rechercher_adresse
 from taxi.config import Settings
 from taxi.erreurs import DicibleError, FauteAppelantError
@@ -825,10 +826,46 @@ GARE_DE_LYON_DITE = "gare de lyon paris"
 def _feature(adresse: Adresse) -> dict[str, Any]:
     """Une correspondance BAN qui, relue par `adresses.py`, rend cette `Adresse`.
 
-    Le `type` est dérivé de `douteuse` plutôt que fixé : c'est la granularité qui
-    porte le doute à score élevé — une commune rendue pour une voie inconnue —, et
-    coder « housenumber » en dur rendrait impossible de simuler ce cas.
+    Le `type` est dérivé du **motif du doute** plutôt que fixé : c'est la
+    granularité qui porte le doute à score élevé — une commune rendue pour une
+    voie inconnue —, et coder « housenumber » en dur rendrait impossible de
+    simuler ce cas.
+
+    Dérivé du motif et non plus du seul booléen `douteuse`, depuis la story 7.2 :
+    les trois motifs ne viennent pas de la même granularité, et un montage qui
+    annonçait `voie_sans_numero` obtenait en retour une commune, donc
+    `commune_seule`. Le montage décrivait alors une réponse que la BAN ne produit
+    pas, sans qu'aucune assertion ne s'en aperçoive.
+
+    `sans_rapport` demande en plus un score sous le seuil : la granularité seule
+    ne suffit pas à le produire, et c'est à l'appelant de le poser. Le
+    `AssertionError` ci-dessous refuse le montage incohérent plutôt que de rendre
+    une correspondance qui dirait autre chose que ce qu'on lui demande. Le seuil
+    comparé est celui d'une **voie** — `ban_score_minimum_voie`, 0,8 — parce que
+    c'est la granularité que la table associe à ce motif ; comparer au seuil
+    commun de 0,6 refuserait un montage à 0,7 que le double produirait très bien.
+
+    **Ce garde ne couvre pas `voie_sans_numero`, et ne le peut pas.** Ce motif-là
+    ne naît pas de la seule réponse : `voie_sans_numero = voie and prise_en_charge`,
+    et le bout de la course dépend de qui interroge, pas de ce qu'on fabrique
+    ici. Un montage qui l'annonce pour une **destination** rend donc une adresse
+    parfaitement sûre, sans motif, en silence — c'est exactement le montage muet
+    que la story 7.2 a retiré du test paramétré. Un montage qui annonce ce motif
+    doit donc porter sur un départ, et le vérifier lui-même : la seule façon de
+    s'en assurer est d'asserter l'égalité avec ce que `rechercher_adresse` rend.
     """
+    if adresse.motif_du_doute == adresses.SANS_RAPPORT:
+        seuil = reglages().ban_score_minimum_voie
+        assert adresse.score < seuil, (
+            f"montage impossible : {adresse.score} ne peut pas être « sans "
+            f"rapport » sur une voie, dont le seuil vaut {seuil}"
+        )
+    granularite = {
+        None: "housenumber",
+        adresses.COMMUNE_SEULE: "municipality",
+        adresses.VOIE_SANS_NUMERO: "street",
+        adresses.SANS_RAPPORT: "street",
+    }[adresse.motif_du_doute]
     return {
         "type": "Feature",
         # La BAN suit GeoJSON : [longitude, latitude].
@@ -841,9 +878,48 @@ def _feature(adresse: Adresse) -> dict[str, Any]:
             "score": adresse.score,
             "postcode": adresse.code_postal,
             "city": adresse.ville,
-            "type": "municipality" if adresse.douteuse else "housenumber",
+            "type": granularite,
         },
     }
+
+
+@respx.mock
+async def test_le_double_refuse_un_montage_que_la_ban_ne_produirait_pas() -> None:
+    """Le garde de `_feature`, et sa borne exacte.
+
+    Il porte une règle — un montage doit décrire une réponse possible — que rien
+    d'autre ne tient : aucun test du dépôt ne place aujourd'hui un score entre
+    les deux seuils, si bien qu'un garde faux passerait inaperçu jusqu'à faire
+    échouer, un jour, un montage parfaitement correct sous le motif « impossible ».
+    Mesuré : remplacer le seuil lu par un 0,6 en dur laissait les 811 tests verts.
+
+    La borne est celle d'une **voie**, 0,8, parce que c'est la granularité que la
+    table associe à `sans_rapport`. Un montage à 0,7 est donc légitime, et la
+    seconde moitié du test le prouve autrement qu'en le décrétant : la
+    correspondance fabriquée, relue par `adresses.py`, rend bien ce motif-là.
+    """
+    sous_le_seuil_des_voies = replace(
+        FAUBOURG, score=0.7, douteuse=True, motif_du_doute=adresses.SANS_RAPPORT
+    )
+    respx.get(url__startswith=RECHERCHE).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "type": "FeatureCollection",
+                "features": [_feature(sous_le_seuil_des_voies)],
+            },
+        )
+    )
+    relue = await rechercher_adresse(
+        FAUBOURG_DIT, prise_en_charge=True, settings=reglages()
+    )
+    assert relue.motif_du_doute == adresses.SANS_RAPPORT
+
+    au_dessus = replace(
+        FAUBOURG, score=0.85, douteuse=True, motif_du_doute=adresses.SANS_RAPPORT
+    )
+    with pytest.raises(AssertionError, match="montage impossible"):
+        _feature(au_dessus)
 
 
 def ban(**rendus: Adresse) -> respx.Route:
@@ -972,10 +1048,21 @@ async def test_une_adresse_douteuse_laisse_un_avertissement_nommant_la_course(
     # Le doute est posé dans le double de la BAN : depuis le lot 3, `reserver`
     # résout lui-même et un appelant ne peut plus lui tendre une adresse.
     if doutee == "départ":
-        attendue = replace(FAUBOURG, douteuse=True)
+        # `commune_seule` et non `voie_sans_numero` : le test fait varier le
+        # bout de la course, et une voie sans numéro n'est douteuse qu'en prise
+        # en charge — la branche « destination » ne douterait alors de rien, et
+        # ce test-ci mesurerait cette absence de doute au lieu de l'avertissement
+        # qu'il annonce. La commune, elle, est douteuse aux deux bouts.
+        attendue = replace(
+            FAUBOURG, douteuse=True, motif_du_doute=adresses.COMMUNE_SEULE
+        )
         ban(faubourg=attendue)
     else:
-        attendue = replace(REPUBLIQUE_ADRESSE, douteuse=True)
+        attendue = replace(
+            REPUBLIQUE_ADRESSE,
+            douteuse=True,
+            motif_du_doute=adresses.COMMUNE_SEULE,
+        )
         ban(republique=attendue)
 
     with caplog.at_level("WARNING", logger="taxi.operations"):
@@ -1067,7 +1154,13 @@ async def test_un_rejeu_ne_resignale_pas_l_adresse_douteuse(
     pas la présence.
     """
     osrm(600.0)
-    ban(faubourg=replace(FAUBOURG, douteuse=True))
+    # `commune_seule` : `FAUBOURG` porte un score de 0,98, qu'aucun seuil de la
+    # configuration ne met « sans rapport ». Le montage le prétendait, et le
+    # double le lui accordait — il décrivait une réponse que la BAN ne produit
+    # pas, sans qu'aucune assertion ne s'en aperçoive.
+    ban(
+        faubourg=replace(FAUBOURG, douteuse=True, motif_du_doute=adresses.COMMUNE_SEULE)
+    )
     karim = (await poser_la_flotte(sessions_independantes))[0]
 
     async def poser() -> None:
@@ -4504,7 +4597,12 @@ async def test_la_course_visee_par_annuler_entre_dans_l_empreinte(
     ("champ", "valeur"),
     [
         ("score", 0.9806390909090907),
-        ("douteuse", True),
+        # Le doute et son motif voyagent ensemble depuis la story 7.2 :
+        # `Adresse` refuse le couple incohérent, et c'est voulu — un doute sans
+        # motif ne dit pas à l'agent quelle question poser. Le motif est
+        # celui que le double produit : il rend `municipality` sur une
+        # adresse douteuse, d'où `commune_seule` et pas un autre.
+        ("doute", (True, adresses.COMMUNE_SEULE)),
         ("code_postal", "75011"),
         ("ville", "PARIS"),
         ("latitude", REPUBLIQUE.latitude + 0.00002),
@@ -4562,7 +4660,12 @@ async def test_le_jugement_de_la_ban_n_entre_pas_dans_l_empreinte(
         )
 
     premier = await poser()
-    revisee = replace(REPUBLIQUE_ADRESSE, **{champ: valeur})
+    revision: dict[str, Any] = (
+        {"douteuse": valeur[0], "motif_du_doute": valeur[1]}
+        if champ == "doute"
+        else {champ: valeur}
+    )
+    revisee = replace(REPUBLIQUE_ADRESSE, **revision)
     assert revisee != REPUBLIQUE_ADRESSE, "le montage doit bien réviser quelque chose"
     ban(republique=revisee)
     assert await rechercher_adresse(REPUBLIQUE_DITE, settings=reglages()) == revisee, (

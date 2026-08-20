@@ -16,7 +16,7 @@ corriger, une panne se dit au client et s'arrête là.
 
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -55,6 +55,35 @@ GRANULARITES_IMPRECISES = frozenset({"municipality", "locality"})
 #     kilomètre.
 GRANULARITE_VOIE = "street"
 
+# **Pourquoi l'adresse est douteuse, et non plus seulement qu'elle l'est.**
+# Les trois causes sont calculées et journalisées séparément depuis la story
+# 4.3, puis réduites à un booléen que l'agent reçoit seul. Or elles n'appellent
+# pas la même question, et poser la mauvaise est ce qui fait tourner en rond la
+# conversation que la story 7.2 doit borner.
+#
+# Mesuré sur la vraie BAN, en prise en charge :
+#   « chez ma soeur »          → « Chemin de Chez la Soeur 74250 Bogève », 0,41
+#   « le tabac de la place »   → « Place Bad Abbach 69260 Charbonnières », 0,32
+#   « rue de la paix paris »   → « Rue de la Paix 75002 Paris », 0,96
+# Les trois sont douteuses. Demander « à quel numéro ? » a un sens pour la
+# troisième et aucun pour les deux premières, où la BAN a simplement accroché
+# des mots. L'agent ne peut pas faire la différence : il voit le score, mais le
+# seuil qui le juge vit dans la configuration, et il diffère selon la
+# granularité. C'est donc ici que la distinction se dit.
+#
+# **Un `Literal` et non un `str`**, parce que trois chaînes exactes portent tout
+# l'aiguillage du prompt : `sans_rapport` fait reprendre par la ville,
+# `commune_seule` fait demander la rue, `voie_sans_numero` le numéro. Un `str`
+# laisserait passer `« sans-rapport »` avec un tiret — ni `mypy`, ni `pydantic`,
+# ni aucun test ne bronchant —, et l'agent ne reconnaîtrait plus aucun des trois
+# cas. Le type publie aussi le domaine dans le schéma OpenAPI et dans celui de
+# l'outil MCP : l'agent lit les valeurs possibles au lieu de les deviner.
+MotifDuDoute = Literal["sans_rapport", "commune_seule", "voie_sans_numero"]
+
+SANS_RAPPORT: MotifDuDoute = "sans_rapport"
+COMMUNE_SEULE: MotifDuDoute = "commune_seule"
+VOIE_SANS_NUMERO: MotifDuDoute = "voie_sans_numero"
+
 # Ces deux phrases sont lues à voix haute au client. Elles sont posées ici parce
 # qu'elles servent chacune à deux endroits : laissées en double, elles finiraient
 # par diverger et le client entendrait deux formulations pour un même incident.
@@ -91,6 +120,26 @@ class Adresse:
     code_postal: str
     ville: str
     douteuse: bool
+    # `None` quand l'adresse ne l'est pas. Nommé plutôt que déduit du couple
+    # (score, granularité) par l'appelant : cette déduction demande les deux
+    # seuils de la configuration, et un agent vocal qui la referait de son côté
+    # en aurait une seconde définition, qui divergerait au premier réglage.
+    motif_du_doute: MotifDuDoute | None = None
+
+    def __post_init__(self) -> None:
+        """Le doute et son motif sont un seul fait, jamais deux champs.
+
+        Une quatrième cause ajoutée un jour à `douteuse` sans motif rendrait à
+        l'agent un doute qu'il ne sait pas traiter : la story 7.2 lui fait
+        choisir sa question sur ce motif, et sans lui il retombe sur la seule
+        qu'il connaisse — le numéro —, celle qui ne peut pas aboutir. La faute
+        est ici bruyante plutôt que découverte au téléphone.
+        """
+        if self.douteuse != (self.motif_du_doute is not None):
+            raise ValueError(
+                f"adresse incohérente : douteuse={self.douteuse} et "
+                f"motif_du_doute={self.motif_du_doute!r}"
+            )
 
 
 async def rechercher_adresse(
@@ -268,6 +317,23 @@ def _lire_reponse(
     # que soit son score : aucun chiffre ne dira où se poster dans une rue.
     voie_sans_numero = voie and prise_en_charge
 
+    # **L'ordre est celui de la question à poser, du plus grossier au plus fin.**
+    # Un score sous le seuil dit que la BAN a répondu autre chose que ce qu'on
+    # lui a dicté : demander le numéro d'une voie qu'elle a inventée n'avance à
+    # rien, il faut repartir de la commune. Une commune rendue seule dit qu'il
+    # manque la voie. Une voie sans numéro dit qu'il manque le numéro. Les trois
+    # causes peuvent tomber ensemble ; c'est la plus grossière qui commande,
+    # parce que corriger le détail d'une réponse qui n'a rien à voir ne mène
+    # nulle part — mesuré sur « chez ma soeur », à la fois hors seuil et voie
+    # sans numéro.
+    motif_du_doute: MotifDuDoute | None = None
+    if sous_le_seuil:
+        motif_du_doute = SANS_RAPPORT
+    elif imprecise:
+        motif_du_doute = COMMUNE_SEULE
+    elif voie_sans_numero:
+        motif_du_doute = VOIE_SANS_NUMERO
+
     douteuse = sous_le_seuil or imprecise or voie_sans_numero
     if sous_le_seuil:
         _journal.info(
@@ -291,4 +357,5 @@ def _lire_reponse(
         code_postal=code_postal,
         ville=ville,
         douteuse=douteuse,
+        motif_du_doute=motif_du_doute,
     )
