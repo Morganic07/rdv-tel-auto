@@ -477,7 +477,7 @@ avant que le précédent soit entièrement coché.
 
 - [x] **7.1 Raccroché en cours de conversation**
       Un appel interrompu avant confirmation ne laisse aucune course fantôme en base.
-- [ ] **7.2 Adresse incompréhensible**
+- [x] **7.2 Adresse incompréhensible**
       Après trois tentatives infructueuses, l'agent bascule vers un repli — point de
       repère, ou promesse de rappel — sans boucler indéfiniment.
 - [ ] **7.3 Backend lent ou indisponible**
