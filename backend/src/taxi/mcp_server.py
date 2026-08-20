@@ -59,16 +59,18 @@ import logging
 from collections.abc import Callable
 from datetime import datetime
 from hmac import compare_digest
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 from mcp.server import MCPServer
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
+from mcp.server.mcpserver import Context
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
+from starlette.requests import Request
 
 from taxi import operations
 from taxi.adresses import rechercher_adresse
@@ -117,6 +119,31 @@ PORTEE = "courses"
 # le jeton identifie la compagnie, jamais un appelant — c'est la même limite que
 # côté REST, et la dette du lot 4 la porte.
 CLIENT_COMPAGNIE = "compagnie"
+
+
+def raccroche_de(contexte: Context[Any, Any]) -> operations.Raccroche | None:
+    """La sonde de raccroché de la story 7.1, vue depuis un outil MCP.
+
+    **Cette façade a besoin de la même garde que la REST, et pour une raison
+    plus forte : c'est celle-ci que l'agent vocal appelle** depuis la story
+    5.2. Un client qui raccroche pendant `reserver_course` laisse une course
+    posée que personne ne lui a confirmée — le défaut mesuré douze fois sur
+    douze, et le critère même de la story.
+
+    Le contexte de requête du SDK porte, dans `request`, l'objet du
+    transport — la requête Starlette de l'appel en cours pour tout transport
+    HTTP, c'est-à-dire exactement celle dont la façade REST tire sa sonde,
+    servie par le même uvicorn. C'est aussi d'elle que le SDK tire
+    `ctx.headers`. Elle est typée par une variable de type, la couche serveur
+    étant indépendante du transport ; d'où le contrôle ici, qui rend `None`
+    sur tout ce qui n'est pas HTTP — un transport stdio, où la question ne
+    veut rien dire, et où inventer une réponse ferait refuser des écritures
+    parfaitement légitimes.
+    """
+    requete = contexte.request_context.request
+    if not isinstance(requete, Request):
+        return None
+    return requete.is_disconnected
 
 
 class Refuse(BaseModel):
@@ -305,6 +332,7 @@ def creer_serveur(
         debut: datetime,
         chauffeur_id: Annotated[int, Field(ge=1)],
         chauffeur_nom: NomChauffeur,
+        contexte: Context[Any, Any],
         cle_idempotence: CleIdempotence | None = None,
     ) -> CourseReservee | Refuse:
         """Pose la course d'un créneau proposé."""
@@ -338,6 +366,9 @@ def creer_serveur(
                     settings=reglages,
                     client=client_http(),
                     cle_idempotence=cle_idempotence,
+                    # Story 7.1, comme les trois routes REST : la sonde du
+                    # transport, consultée par le domaine juste avant d'écrire.
+                    raccroche=raccroche_de(contexte),
                 )
                 rendu = CourseReservee.depuis(reservation, reglages)
                 trace.reponse = rendu
@@ -370,6 +401,7 @@ def creer_serveur(
         course_id: Annotated[int, Field(ge=1)],
         telephone: Telephone,
         nouvelle_heure: datetime,
+        contexte: Context[Any, Any],
         cle_idempotence: CleIdempotence | None = None,
     ) -> CourseDeplacee | Refuse:
         """Décale une course déjà posée."""
@@ -389,6 +421,9 @@ def creer_serveur(
                     settings=reglages,
                     client=client_http(),
                     cle_idempotence=cle_idempotence,
+                    # Story 7.1, comme les trois routes REST : la sonde du
+                    # transport, consultée par le domaine juste avant d'écrire.
+                    raccroche=raccroche_de(contexte),
                 )
                 rendu = CourseDeplacee.depuis(deplacement, reglages)
                 trace.reponse = rendu
@@ -401,6 +436,7 @@ def creer_serveur(
     async def annuler_course(
         course_id: Annotated[int, Field(ge=1)],
         telephone: Telephone,
+        contexte: Context[Any, Any],
         cle_idempotence: CleIdempotence | None = None,
     ) -> CourseAnnulee | Refuse:
         """Retire une course du planning."""
@@ -423,6 +459,9 @@ def creer_serveur(
                     settings=reglages,
                     client=client_http(),
                     cle_idempotence=cle_idempotence,
+                    # Story 7.1, comme les trois routes REST : la sonde du
+                    # transport, consultée par le domaine juste avant d'écrire.
+                    raccroche=raccroche_de(contexte),
                 )
                 rendu = CourseAnnulee.depuis(annulation, reglages)
                 trace.reponse = rendu
