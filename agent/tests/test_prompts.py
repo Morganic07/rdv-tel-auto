@@ -32,6 +32,11 @@ GRAPHE = RACINE / "workflow.json"
 # nom de fichier supposerait une convention de nommage que rien n'impose, et un
 # nœud renommé dans Dograh passerait alors pour un nœud sans prompt.
 NOEUDS = {
+    # Le nœud global est versionné depuis la story 7.3, qui y a mis une règle
+    # valant pour toutes les étapes. Il ne l'était pas — seuls les cinq nœuds
+    # d'étape l'étaient —, si bien qu'une modification faite dans l'interface
+    # Dograh y serait passée sans témoin, et que ce test-ci ne l'aurait pas vue.
+    "global.md": "Global Node",
     "nouvelle-course.md": "Nouvelle course",
     "changement-horaire.md": "Changement d'horaire",
     "annulation.md": "Annulation",

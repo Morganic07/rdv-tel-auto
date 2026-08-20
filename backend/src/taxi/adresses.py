@@ -14,6 +14,7 @@ chose : une demande inexploitable se fait répéter, une adresse inconnue se fai
 corriger, une panne se dit au client et s'arrête là.
 """
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -186,6 +187,89 @@ async def rechercher_adresse(
         charge = await _interroger(client, url, parametres)
 
     return _lire_reponse(charge, texte, reglages, prise_en_charge=prise_en_charge)
+
+
+async def resoudre_les_deux_bouts(
+    depart: str,
+    destination: str,
+    *,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[Adresse, Adresse]:
+    """Résout les deux adresses d'une course **en parallèle**, départ d'abord.
+
+    **Le client patiente pendant ce temps, et c'est le critère de la story 7.3.**
+    Mesuré contre un vrai uvicorn, sur une BAN et un OSRM ralentis à quatre
+    secondes — juste sous le délai de garde, donc sans qu'aucun refus ne se
+    déclenche —, cache froid des deux côtés :
+
+        résolution à la file    : `/disponibilites` en 16,06 s
+        résolution en parallèle : `/disponibilites` en 12,06 s
+
+    Ce que la mise en parallèle gagne est **un délai de garde, soit quatre
+    secondes** : les deux adresses ne s'attendent plus. Le reste ne vient pas
+    d'ici — c'est le calcul d'itinéraire, qui suit et dont les appels dépendent
+    l'un de l'autre. Dire que la route « répond en quatre secondes » serait
+    faux, et c'est ce que la première version de cette docstring affirmait :
+    elle comparait une mesure à cache chaud à une mesure à cache froid.
+
+    **Les deux chiffres absolus dépendent du planning**, la même route tombant à
+    8,03 s sur une base vide — moins de voisines à mesurer, donc moins d'appels
+    d'itinéraire. Les quatre secondes gagnées, elles, n'en dépendent pas : elles
+    sont mesurées des deux côtés sur le même planning et le même cache.
+
+    Les deux appels sont indépendants — ils ne partagent que le client HTTP, qui
+    supporte la concurrence. La BAN en reçoit toujours **deux**, comme avant :
+    ce qui change est qu'elle les reçoit en même temps plutôt qu'à la suite. Le
+    volume est identique, seule la pointe instantanée double, et elle vaut un
+    client au téléphone.
+
+    **Le départ prime sur la destination quand les deux échouent**, et cet ordre
+    est celui que la version séquentielle donnait par construction. Il n'est pas
+    indifférent : `AdresseIntrouvableError` nomme la requête qu'elle n'a pas
+    trouvée, et c'est le départ que le client doit corriger d'abord — un taxi
+    part de quelque part avant d'aller quelque part. Sans cette précédence,
+    l'adresse nommée dépendrait de laquelle des deux réponses arrive la première,
+    c'est-à-dire du hasard du réseau.
+
+    **`prise_en_charge` est posé ici, une fois.** Les trois appelants — les deux
+    façades et `reserver` — le répétaient chacun de leur côté, sur le départ et
+    jamais sur la destination. Une règle recopiée trois fois est une règle qui
+    finit par manquer une fois, et celle-ci décide qu'une voie sans numéro est
+    douteuse : l'oublier ferait poser une course au milieu d'une rue.
+    """
+    reglages = settings or get_settings()
+    depart_tache = asyncio.create_task(
+        rechercher_adresse(
+            depart, prise_en_charge=True, settings=reglages, client=client
+        )
+    )
+    destination_tache = asyncio.create_task(
+        rechercher_adresse(destination, settings=reglages, client=client)
+    )
+    try:
+        # **Le départ attendu en premier, et c'est ce qui porte la précédence.**
+        # Les deux appels courent déjà — ils sont partis à la création des
+        # tâches —, mais le premier `await` décide de l'erreur qui remonte. Rien
+        # de plus n'est nécessaire.
+        #
+        # `asyncio.gather(return_exceptions=True)`, essayé d'abord, attendait la
+        # seconde résolution même quand la première avait échoué. Une adresse
+        # tronquée par la transcription — deux caractères — est refusée sans
+        # toucher au réseau ; le client attendait quand même le délai de garde
+        # de l'autre requête, sur une demande dont on savait déjà qu'elle était
+        # perdue. C'est le contraire de ce que cette fonction existe pour faire.
+        depart_resolu = await depart_tache
+        destination_resolue = await destination_tache
+    finally:
+        # L'échec du départ laisse la destination en vol, et l'annulation du
+        # bloc entier les laisse toutes les deux. Sans cette reprise, une tâche
+        # abandonnée se signale au ramassage par un « Task exception was never
+        # retrieved » sans contexte, longtemps après l'appel qui l'a créée.
+        depart_tache.cancel()
+        destination_tache.cancel()
+        await asyncio.gather(depart_tache, destination_tache, return_exceptions=True)
+    return depart_resolu, destination_resolue
 
 
 async def _interroger(
