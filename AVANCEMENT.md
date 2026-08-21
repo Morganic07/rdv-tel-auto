@@ -486,7 +486,7 @@ avant que le précédent soit entièrement coché.
 - [x] **7.4 Deux appels sur le même créneau, en conditions réelles**
       Deux conversations menées en parallèle sur le même créneau : une réservation
       aboutit, l'autre s'entend proposer autre chose.
-- [ ] **7.5 Recette des quatre situations**
+- [x] **7.5 Recette des quatre situations**
       Un scénario écrit par situation, rejoué de bout en bout, avec le résultat
       attendu en base et dans les agendas.
 - [ ] **7.6 Lieu nommé par son usage**

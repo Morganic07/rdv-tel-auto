@@ -572,6 +572,7 @@ async def test_sans_sonde_le_comportement_d_avant_est_conserve(
 @asynccontextmanager
 async def serveur(
     fabrique: async_sessionmaker[AsyncSession],
+    **surcharges: object,
 ) -> AsyncIterator[int]:
     """Un uvicorn dans la boucle du test, et le port qu'il écoute.
 
@@ -581,9 +582,14 @@ async def serveur(
     Port 0 : c'est le système qui en choisit un libre. Un numéro en dur ferait
     échouer la suite dès qu'une autre exécution tourne en parallèle, et l'échec
     ne dirait pas pourquoi.
+
+    `surcharges` passe aux réglages : `test_agendas_apres_incident` rejoue le
+    même montage avec Google branché, pour regarder ce qu'un raccroché laisse
+    dans l'agenda du chauffeur. Un second serveur recopié là-bas aurait divergé
+    de celui-ci au premier réglage changé.
     """
     configuration = uvicorn.Config(
-        creer_app(fabrique=fabrique, settings=reglages()),
+        creer_app(fabrique=fabrique, settings=reglages(**surcharges)),
         host="127.0.0.1",
         port=0,
         log_level="warning",
