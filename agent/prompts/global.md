@@ -45,14 +45,20 @@ avait toutes les chances de perdre, et le critère de la story aurait reposé su
 un comportement que le prompt interdisait quinze lignes plus haut.
 
 **Ce qui n'a pas pu être vérifié, et il faut le dire.** Le dépôt éprouve ce genre
-de doute par la route de conversation en texte de Dograh — `POST
-/workflow/1/text-chat/sessions`, employée le 12 août pour la story 4.x. Elle
-rend aujourd'hui **500** : la poignée de main MCP contre le backend aboutit
-pourtant (200 puis 202 dans les journaux des deux côtés), et l'échec tombe
-après, dans la création de session côté Dograh. Reste donc non mesuré : que le
-modèle émette bien la phrase **avant** l'appel plutôt qu'après le retour de
-l'outil. La contradiction, elle, est levée dans le texte ; son effet se
-constatera au premier appel réel, ou dès que cette route répondra.
+de doute par la route de conversation en texte de Dograh, employée le 12 août
+pour la story 4.x. Reste non mesuré : que le modèle émette bien la phrase
+**avant** l'appel plutôt qu'après le retour de l'outil. La contradiction, elle,
+est levée dans le texte ; son effet se constatera au premier appel réel.
+
+Cette section a longtemps porté que la route rendait **500** et que le doute
+était donc insoluble. C'était faux, et c'est la story 7.4 qui l'a démonté en
+rejouant l'appel : `POST /api/v1/workflow/1/text-chat/sessions` avec l'en-tête
+`X-API-KEY` rend **200** et ouvre un run — le 500 venait du chemin et de
+l'en-tête, pas de Dograh. Un `Authorization: Bearer` sur la même route rend 401,
+ce qui explique la confusion. La conversation elle-même n'a pas été menée pour
+autant : elle éprouverait la révision déployée dans Dograh, qui n'est pas
+forcément celle d'`agent/workflow.json`. Un obstacle mesuré qu'on ne remesure
+pas devient une excuse ; celui-ci avait tenu deux stories.
 
 ## Prompt
 

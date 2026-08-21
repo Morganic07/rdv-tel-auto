@@ -483,7 +483,7 @@ avant que le précédent soit entièrement coché.
 - [x] **7.3 Backend lent ou indisponible**
       L'agent tient la conversation, prévient le client et ne raccroche pas
       brutalement ; il n'invente jamais une confirmation qu'il n'a pas obtenue.
-- [ ] **7.4 Deux appels sur le même créneau, en conditions réelles**
+- [x] **7.4 Deux appels sur le même créneau, en conditions réelles**
       Deux conversations menées en parallèle sur le même créneau : une réservation
       aboutit, l'autre s'entend proposer autre chose.
 - [ ] **7.5 Recette des quatre situations**
