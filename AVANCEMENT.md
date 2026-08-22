@@ -489,7 +489,7 @@ avant que le précédent soit entièrement coché.
 - [x] **7.5 Recette des quatre situations**
       Un scénario écrit par situation, rejoué de bout en bout, avec le résultat
       attendu en base et dans les agendas.
-- [ ] **7.6 Lieu nommé par son usage**
+- [x] **7.6 Lieu nommé par son usage**
       « gare de lyon paris » rend « Rue de Lyon 75012 Paris », score 0,74, donc
       `douteuse=False` sur une adresse fausse — « gare du nord » (0,45) et « tour
       eiffel » (0,41) sont eux signalés. La relecture de 4.3 est inconditionnelle

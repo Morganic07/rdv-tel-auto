@@ -256,7 +256,7 @@ class AdresseNormalisee(BaseModel):
     story 4.3 lui demandait de réclamer le code postal plutôt que de faire
     répéter la même phrase.
 
-    `motif_du_doute` dit **laquelle** des trois causes a joué, et la story 7.2
+    `motif_du_doute` dit **laquelle** des quatre causes a joué, et la story 7.2
     en fait la condition de sa borne : sans lui, l'agent pose la question qui lui
     vient — le numéro — y compris quand la BAN a rendu une voie qui n'a rien à
     voir avec ce qui a été dicté. La conversation tourne alors en rond sur une

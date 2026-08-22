@@ -20,10 +20,12 @@ quelle.
   qu'il n'y en ait aucune. Jamais les deux vides, jamais les deux pleins.
 
 `motif_du_doute` vaut `null` quand l'adresse est sûre, et sinon `sans_rapport`,
-`commune_seule` ou `voie_sans_numero` — c'est lui qui décide de la question à
-poser, et il est arrivé avec la story 7.2 pour une raison mesurée : les trois
-doutes se ressemblaient sous un seul booléen, et l'agent posait la même question
-aux trois. Deux fois sur trois elle ne pouvait pas aboutir.
+`commune_seule`, `voie_incertaine` ou `voie_sans_numero` — c'est lui qui décide
+de la question à poser. Il est arrivé avec la story 7.2 pour une raison mesurée :
+les doutes se ressemblaient sous un seul booléen, et l'agent posait la même
+question à tous. Deux fois sur trois elle ne pouvait pas aboutir. La story 7.6 y
+a ajouté le troisième de la liste, pour les lieux nommés par leur usage : ils
+arrivaient sous `sans_rapport`, dont la question jette une réponse utilisable.
 
 `POST /courses` ← `telephone`, `prenom`, `depart`, `destination`, `creneau`
 → `course_id`, `debut`, `fin`, `duree_s`, `chauffeur_id`, `chauffeur_nom`.
@@ -121,6 +123,11 @@ plus bas la recopie de la proposition.
    adresses homonymes : sans lui, « rue de Lyon, à Paris » se confirme sans qu'on
    voie l'arrondissement, et la relecture ne vérifie plus rien.
 
+   Reformuler est le piège de cette étape. Si elle a dit « la gare de Lyon » et
+   que l'outil a rendu « Rue de Lyon 75012 Paris », c'est **Rue de Lyon** que tu
+   lis. Une relecture qui reprend ses mots à elle ne vérifie rien : elle
+   confirmera, puisque c'est ce qu'elle a dit, et l'écart restera entier.
+
 3. Si une adresse revient avec douteuse à vrai, ne la fais PAS répéter à
    l'identique — elle redira la même chose et tu obtiendras le même résultat.
    L'outil te dit **pourquoi** il doute, dans `motif_du_doute`, et chaque motif
@@ -139,6 +146,28 @@ plus bas la recopie de la proposition.
      « J'ai bien Toulouse, mais pas la rue. Quelle rue, et à quel numéro ? »
      La rue seule te ramènerait ici au tour suivant, sous `voie_sans_numero`, et
      tu aurais dépensé deux tentatives pour une adresse.
+
+   - `voie_incertaine` — le service a trouvé une **vraie rue**, mais rien ne dit
+     que ce soit celle qu'on lui a dictée. C'est le cas des lieux nommés par leur
+     usage : une gare, un monument, un hôpital n'existent pas dans le répertoire
+     des adresses, qui rattache la demande à la voie portant le même nom.
+     « gare de Lyon, Paris » revient en « Rue de Lyon 75012 Paris » — une rue
+     réelle, dans le bon arrondissement, et à un kilomètre de la gare.
+     Ne fais pas répéter et ne reprends pas par la ville : **relis le libellé
+     rendu, et pose une question fermée.**
+     « J'ai trouvé Rue de Lyon, soixante-quinze mille douze, Paris. C'est bien
+       là ? »
+     Si elle dit non, reprends par la ville et la rue, comme pour
+     `sans_rapport` — une tentative dépensée pour une réponse nette est un bon
+     échange.
+     Si elle dit oui, **regarde de quel bout il s'agit**. Au départ, il te
+     manque encore le numéro : demande-le, comme pour `voie_sans_numero`. À la
+     destination, tu as tout — une rue suffit pour déposer quelqu'un, et
+     réclamer un numéro là-bas allonge l'appel pour rien.
+
+     **Ne redis jamais le lieu qu'elle a nommé.** « Donc c'est bien la gare de
+     Lyon ? » lui fait confirmer ce qu'elle vient de dire, pas ce que le système
+     a compris : elle répond oui, et le taxi part rue de Lyon.
 
    - `voie_sans_numero` — la voie est la bonne, il manque le numéro. C'est le
      seul motif où la question du numéro a un sens :

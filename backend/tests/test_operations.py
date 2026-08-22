@@ -832,18 +832,23 @@ def _feature(adresse: Adresse) -> dict[str, Any]:
     simuler ce cas.
 
     Dérivé du motif et non plus du seul booléen `douteuse`, depuis la story 7.2 :
-    les trois motifs ne viennent pas de la même granularité, et un montage qui
+    les motifs ne viennent pas tous de la même granularité, et un montage qui
     annonçait `voie_sans_numero` obtenait en retour une commune, donc
     `commune_seule`. Le montage décrivait alors une réponse que la BAN ne produit
     pas, sans qu'aucune assertion ne s'en aperçoive.
 
-    `sans_rapport` demande en plus un score sous le seuil : la granularité seule
-    ne suffit pas à le produire, et c'est à l'appelant de le poser. Le
-    `AssertionError` ci-dessous refuse le montage incohérent plutôt que de rendre
-    une correspondance qui dirait autre chose que ce qu'on lui demande. Le seuil
-    comparé est celui d'une **voie** — `ban_score_minimum_voie`, 0,8 — parce que
-    c'est la granularité que la table associe à ce motif ; comparer au seuil
-    commun de 0,6 refuserait un montage à 0,7 que le double produirait très bien.
+    `sans_rapport` et `voie_incertaine` demandent en plus un score dans une
+    plage : la granularité seule ne suffit pas à les produire, et c'est à
+    l'appelant de le poser. Les `AssertionError` ci-dessous refusent le montage
+    incohérent plutôt que de rendre une correspondance qui dirait autre chose que
+    ce qu'on lui demande.
+
+    **Les deux bornes ont changé avec la story 7.6**, qui a coupé en deux
+    l'intervalle sous le seuil des voies. Une voie sous `ban_score_minimum` —
+    0,6 — est `sans_rapport` : la BAN a accroché des mots. Une voie entre 0,6 et
+    `ban_score_minimum_voie` — 0,8 — est `voie_incertaine` : une rue réelle, dont
+    on n'est pas sûr qu'elle soit la bonne. Avant, tout l'intervalle sous 0,8
+    portait le premier motif, et un montage à 0,7 s'annonçait `sans_rapport`.
 
     **Ce garde ne couvre pas `voie_sans_numero`, et ne le peut pas.** Ce motif-là
     ne naît pas de la seule réponse : `voie_sans_numero = voie and prise_en_charge`,
@@ -854,16 +859,23 @@ def _feature(adresse: Adresse) -> dict[str, Any]:
     doit donc porter sur un départ, et le vérifier lui-même : la seule façon de
     s'en assurer est d'asserter l'égalité avec ce que `rechercher_adresse` rend.
     """
+    ordinaire = reglages().ban_score_minimum
+    des_voies = reglages().ban_score_minimum_voie
     if adresse.motif_du_doute == adresses.SANS_RAPPORT:
-        seuil = reglages().ban_score_minimum_voie
-        assert adresse.score < seuil, (
+        assert adresse.score < ordinaire, (
             f"montage impossible : {adresse.score} ne peut pas être « sans "
-            f"rapport » sur une voie, dont le seuil vaut {seuil}"
+            f"rapport », dont le seuil vaut {ordinaire}"
+        )
+    if adresse.motif_du_doute == adresses.VOIE_INCERTAINE:
+        assert ordinaire <= adresse.score < des_voies, (
+            f"montage impossible : {adresse.score} ne peut pas être « voie "
+            f"incertaine », qui vit entre {ordinaire} et {des_voies}"
         )
     granularite = {
         None: "housenumber",
         adresses.COMMUNE_SEULE: "municipality",
         adresses.VOIE_SANS_NUMERO: "street",
+        adresses.VOIE_INCERTAINE: "street",
         adresses.SANS_RAPPORT: "street",
     }[adresse.motif_du_doute]
     return {
@@ -888,26 +900,39 @@ async def test_le_double_refuse_un_montage_que_la_ban_ne_produirait_pas() -> Non
     """Le garde de `_feature`, et sa borne exacte.
 
     Il porte une règle — un montage doit décrire une réponse possible — que rien
-    d'autre ne tient : aucun test du dépôt ne place aujourd'hui un score entre
-    les deux seuils, si bien qu'un garde faux passerait inaperçu jusqu'à faire
-    échouer, un jour, un montage parfaitement correct sous le motif « impossible ».
-    Mesuré : remplacer le seuil lu par un 0,6 en dur laissait les 811 tests verts.
+    d'autre ne tient : un garde faux passerait inaperçu jusqu'à faire échouer, un
+    jour, un montage parfaitement correct sous le motif « impossible ».
 
-    La borne est celle d'une **voie**, 0,8, parce que c'est la granularité que la
-    table associe à `sans_rapport`. Un montage à 0,7 est donc légitime, et la
-    seconde moitié du test le prouve autrement qu'en le décrétant : la
-    correspondance fabriquée, relue par `adresses.py`, rend bien ce motif-là.
+    **Les deux bornes sont éprouvées des deux côtés, et par un aller-retour.**
+    Décréter qu'un score est légitime ne prouve rien ; ce qui le prouve est que
+    la correspondance fabriquée, relue par `adresses.py`, rende le motif annoncé.
+    C'est aussi la seule façon de voir que la coupure de la story 7.6 est
+    effective : avant elle, 0,7 sur une voie rendait `sans_rapport`.
     """
-    sous_le_seuil_des_voies = replace(
-        FAUBOURG, score=0.7, douteuse=True, motif_du_doute=adresses.SANS_RAPPORT
+    entre_les_seuils = replace(
+        FAUBOURG, score=0.7, douteuse=True, motif_du_doute=adresses.VOIE_INCERTAINE
     )
     respx.get(url__startswith=RECHERCHE).mock(
         return_value=httpx.Response(
             200,
             json={
                 "type": "FeatureCollection",
-                "features": [_feature(sous_le_seuil_des_voies)],
+                "features": [_feature(entre_les_seuils)],
             },
+        )
+    )
+    relue = await rechercher_adresse(
+        FAUBOURG_DIT, prise_en_charge=True, settings=reglages()
+    )
+    assert relue.motif_du_doute == adresses.VOIE_INCERTAINE
+
+    tout_en_bas = replace(
+        FAUBOURG, score=0.5, douteuse=True, motif_du_doute=adresses.SANS_RAPPORT
+    )
+    respx.get(url__startswith=RECHERCHE).mock(
+        return_value=httpx.Response(
+            200,
+            json={"type": "FeatureCollection", "features": [_feature(tout_en_bas)]},
         )
     )
     relue = await rechercher_adresse(
@@ -915,11 +940,21 @@ async def test_le_double_refuse_un_montage_que_la_ban_ne_produirait_pas() -> Non
     )
     assert relue.motif_du_doute == adresses.SANS_RAPPORT
 
-    au_dessus = replace(
-        FAUBOURG, score=0.85, douteuse=True, motif_du_doute=adresses.SANS_RAPPORT
-    )
-    with pytest.raises(AssertionError, match="montage impossible"):
-        _feature(au_dessus)
+    # Les trois montages que la BAN ne produirait pas, un par borne franchie.
+    impossibles = [
+        replace(
+            FAUBOURG, score=0.7, douteuse=True, motif_du_doute=adresses.SANS_RAPPORT
+        ),
+        replace(
+            FAUBOURG, score=0.5, douteuse=True, motif_du_doute=adresses.VOIE_INCERTAINE
+        ),
+        replace(
+            FAUBOURG, score=0.85, douteuse=True, motif_du_doute=adresses.VOIE_INCERTAINE
+        ),
+    ]
+    for montage in impossibles:
+        with pytest.raises(AssertionError, match="montage impossible"):
+            _feature(montage)
 
 
 def ban(**rendus: Adresse) -> respx.Route:
