@@ -302,12 +302,13 @@ async def test_les_deux_facades_rendent_le_motif(
     )
 
 
-async def test_le_catalogue_mcp_publie_les_trois_motifs(
+async def test_le_catalogue_mcp_publie_les_quatre_motifs(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:
     """L'agent lit les valeurs possibles, il ne les devine pas.
 
-    Le prompt branche trois questions sur trois chaînes exactes. Déclaré `str`,
+    Le prompt branche quatre questions sur quatre chaînes exactes — la
+    quatrième, `voie_incertaine`, est arrivée avec la story 7.6. Déclaré `str`,
     le champ rendait un schéma sans domaine : l'agent devait connaître les
     valeurs d'avance, et une faute de frappe dans une constante — un tiret au
     lieu d'un tiret bas — passait `mypy`, `pydantic` et toute la suite sans que
@@ -330,6 +331,7 @@ async def test_le_catalogue_mcp_publie_les_trois_motifs(
     for motif in (
         adresses.SANS_RAPPORT,
         adresses.COMMUNE_SEULE,
+        adresses.VOIE_INCERTAINE,
         adresses.VOIE_SANS_NUMERO,
     ):
         assert f'"{motif}"' in publie, (

@@ -57,8 +57,9 @@ GRANULARITES_IMPRECISES = frozenset({"municipality", "locality"})
 GRANULARITE_VOIE = "street"
 
 # **Pourquoi l'adresse est douteuse, et non plus seulement qu'elle l'est.**
-# Les trois causes sont calculées et journalisées séparément depuis la story
-# 4.3, puis réduites à un booléen que l'agent reçoit seul. Or elles n'appellent
+# Les causes sont calculées et journalisées séparément depuis la story 4.3 —
+# trois à l'époque, quatre depuis la 7.6 —, puis réduites à un booléen que
+# l'agent reçoit seul. Or elles n'appellent
 # pas la même question, et poser la mauvaise est ce qui fait tourner en rond la
 # conversation que la story 7.2 doit borner.
 #
@@ -72,17 +73,38 @@ GRANULARITE_VOIE = "street"
 # seuil qui le juge vit dans la configuration, et il diffère selon la
 # granularité. C'est donc ici que la distinction se dit.
 #
-# **Un `Literal` et non un `str`**, parce que trois chaînes exactes portent tout
+# **Le quatrième motif, et pourquoi la story 7.6 l'a rendu nécessaire.** Un lieu
+# nommé par son usage — une gare, un monument — n'existe pas dans la BAN, qui le
+# rattache à la voie qui porte son nom. Mesuré le 21 août 2026, en prise en
+# charge :
+#   « gare de lyon paris »  → « Rue de Lyon 75012 Paris », 0,74
+#   « gare du nord »        → « Rue du Nord 30130 Pont-Saint-Esprit », 0,61
+#   « tour eiffel »         → « Rue de la Tour Eiffel 59390 Lys-lez-Lannoy », 0,51
+# Les trois tombaient sous le seuil des voies, donc toutes en `sans_rapport`,
+# dont la question est « je n'ai pas réussi à situer ça, on reprend par la
+# ville ». C'est vrai de la troisième, à 0,51 : sous le seuil ordinaire, et à
+# Lys-lez-Lannoy. C'est faux des deux premières, qui le passent — la BAN a très
+# bien situé quelque chose, une rue réelle, et pour « gare de lyon » dans le bon
+# arrondissement, simplement pas ce que le client avait en tête. Jeter cette
+# réponse-là coûte une tentative sur trois pour rien, quand une question suffit :
+# « j'ai trouvé Rue de Lyon, c'est bien là ? »
+#
+# **Un `Literal` et non un `str`**, parce que quatre chaînes exactes portent tout
 # l'aiguillage du prompt : `sans_rapport` fait reprendre par la ville,
-# `commune_seule` fait demander la rue, `voie_sans_numero` le numéro. Un `str`
-# laisserait passer `« sans-rapport »` avec un tiret — ni `mypy`, ni `pydantic`,
-# ni aucun test ne bronchant —, et l'agent ne reconnaîtrait plus aucun des trois
-# cas. Le type publie aussi le domaine dans le schéma OpenAPI et dans celui de
-# l'outil MCP : l'agent lit les valeurs possibles au lieu de les deviner.
-MotifDuDoute = Literal["sans_rapport", "commune_seule", "voie_sans_numero"]
+# `commune_seule` fait demander la rue, `voie_incertaine` fait relire le libellé
+# et poser une question fermée, `voie_sans_numero` fait demander le numéro. Un
+# `str` laisserait passer `« sans-rapport »` avec un tiret — ni `mypy`, ni
+# `pydantic`, ni aucun test ne bronchant —, et l'agent ne reconnaîtrait plus
+# aucun des cas. Le type publie aussi le domaine dans le schéma OpenAPI et dans
+# celui de l'outil MCP : l'agent lit les valeurs possibles au lieu de les
+# deviner.
+MotifDuDoute = Literal[
+    "sans_rapport", "commune_seule", "voie_incertaine", "voie_sans_numero"
+]
 
 SANS_RAPPORT: MotifDuDoute = "sans_rapport"
 COMMUNE_SEULE: MotifDuDoute = "commune_seule"
+VOIE_INCERTAINE: MotifDuDoute = "voie_incertaine"
 VOIE_SANS_NUMERO: MotifDuDoute = "voie_sans_numero"
 
 # Ces deux phrases sont lues à voix haute au client. Elles sont posées ici parce
@@ -388,6 +410,25 @@ def _lire_reponse(
     # Strictement inférieur : le seuil est le score le plus bas encore accepté,
     # « en dessous de ce score » dit .env.example.
     sous_le_seuil = score < seuil
+    # Le même écart, coupé en deux, parce qu'il recouvrait deux situations qui
+    # n'appellent pas la même question. Sous le seuil ordinaire, la BAN a
+    # accroché des mots au hasard et sa réponse ne vaut rien. Entre les deux
+    # seuils et sur une voie, elle a rendu une rue réelle qui ne correspond
+    # peut-être pas : c'est le lieu nommé par son usage, et il se tranche par une
+    # question fermée plutôt qu'en repartant de zéro.
+    #
+    # **Les deux dérivent de `sous_le_seuil`, et ce n'est pas une élégance.**
+    # `douteuse` en dérive aussi ; un motif calculé à côté peut sortir de son
+    # ensemble. Rien n'ordonne les deux seuils — ils ne sont bornés qu'à [0, 1],
+    # et `test_adresses.py` en pose déjà un ordinaire à 0,9, au-dessus de celui
+    # des voies. Avec ce réglage, une voie à 0,85 en destination n'est pas
+    # douteuse — 0,85 ≥ 0,8 — et serait pourtant « sans rapport » sur le seul
+    # seuil ordinaire. L'invariant d'`Adresse` lève alors un `ValueError`, qui
+    # n'est pas une `AdresseError` : il traverse `_lire_reponse`, et la façade
+    # rend 500 là où le client attendait une phrase. Reproduit avant d'écrire ce
+    # commentaire.
+    sans_rapport = sous_le_seuil and score < reglages.ban_score_minimum
+    voie_incertaine = voie and sous_le_seuil and not sans_rapport
     # Une commune ou un lieu-dit ne sont pas des adresses : c'est un centre
     # géographique. La BAN les rend avec un score élevé, donc seul le type les
     # trahit. Le type absent ne fait pas douter — la BAN le rend toujours, et
@@ -402,19 +443,24 @@ def _lire_reponse(
     voie_sans_numero = voie and prise_en_charge
 
     # **L'ordre est celui de la question à poser, du plus grossier au plus fin.**
-    # Un score sous le seuil dit que la BAN a répondu autre chose que ce qu'on
-    # lui a dicté : demander le numéro d'une voie qu'elle a inventée n'avance à
-    # rien, il faut repartir de la commune. Une commune rendue seule dit qu'il
-    # manque la voie. Une voie sans numéro dit qu'il manque le numéro. Les trois
-    # causes peuvent tomber ensemble ; c'est la plus grossière qui commande,
-    # parce que corriger le détail d'une réponse qui n'a rien à voir ne mène
-    # nulle part — mesuré sur « chez ma soeur », à la fois hors seuil et voie
-    # sans numéro.
+    # Un score sous le seuil ordinaire dit que la BAN a répondu autre chose que
+    # ce qu'on lui a dicté : demander le numéro d'une voie qu'elle a inventée
+    # n'avance à rien, il faut repartir de la commune. Une commune rendue seule
+    # dit qu'il manque la voie. Une voie entre les deux seuils dit qu'on tient
+    # peut-être la bonne rue et qu'une question fermée suffit à le savoir — elle
+    # passe avant le numéro, parce que demander le numéro d'une rue dont on
+    # n'est pas sûr fait confirmer deux fois la même erreur. Une voie sans
+    # numéro dit qu'il manque le numéro. Les quatre causes peuvent tomber
+    # ensemble ; c'est la plus grossière qui commande, parce que corriger le
+    # détail d'une réponse qui n'a rien à voir ne mène nulle part — mesuré sur
+    # « chez ma soeur », à la fois hors seuil et voie sans numéro.
     motif_du_doute: MotifDuDoute | None = None
-    if sous_le_seuil:
+    if sans_rapport:
         motif_du_doute = SANS_RAPPORT
     elif imprecise:
         motif_du_doute = COMMUNE_SEULE
+    elif voie_incertaine:
+        motif_du_doute = VOIE_INCERTAINE
     elif voie_sans_numero:
         motif_du_doute = VOIE_SANS_NUMERO
 
