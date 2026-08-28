@@ -36,6 +36,13 @@ union que le SDK publie en `anyOf` et livre avec `is_error=False` — le message
 arrive intact. Les pannes, elles, lèvent : le préfixe anglais n'y gêne personne,
 puisque rien de ce qui est indicible ne se lit au client.
 
+**Une exception à cette dernière phrase, et une seule** : `AppelRaccrocheError`.
+Elle est indicible — l'appelant est parti, il n'y a personne à qui parler —, mais
+la laisser lever ferait arriver le préfixe anglais chez un agent qui, si la sonde
+s'était trompée, le lirait à un client toujours en ligne. `_appelant_parti` la
+relaie donc par `Refuse`, avec le message que la façade REST emploie déjà pour le
+même événement.
+
 **La façade est montée dans l'application REST, sur `/mcp`**, et n'écoute donc
 pas sur un port à elle — `uv run uvicorn taxi.api:app` sert les deux. Ce n'était
 pas le premier jet : un second processus sur 8081 a été écrit, puis défait, parce
@@ -76,6 +83,7 @@ from taxi import operations
 from taxi.adresses import resoudre_les_deux_bouts
 from taxi.api import (
     DUREE_IGNOREE,
+    MESSAGE_PANNE,
     AdresseNormalisee,
     CleIdempotence,
     CourseAnnulee,
@@ -139,22 +147,85 @@ def raccroche_de(contexte: Context[Any, Any]) -> operations.Raccroche | None:
     sur tout ce qui n'est pas HTTP — un transport stdio, où la question ne
     veut rien dire, et où inventer une réponse ferait refuser des écritures
     parfaitement légitimes.
+
+    **Ce désarmement se journalise, et c'est le point.** Rendre `None` en silence
+    revient à retirer la garde de la story 7.1 sans que rien ne le dise : le jour
+    où le SDK cesserait d'attacher la requête, ou en attacherait une d'un autre
+    type, les écritures repartiraient comme avant la story et aucun test ne
+    rougirait — le contrôle est ici, pas dans un chemin qu'une suite exerce.
+    L'avertissement nomme ce qui a été reçu, seule chose qui permette de
+    distinguer les deux cas au dépouillement.
+
+    Il se déclenchera aussi sur un transport stdio, où la garde n'a effectivement
+    rien à protéger. C'est assumé : aucun déploiement de ce dépôt n'emploie
+    stdio — la façade est montée dans l'application HTTP —, et une ligne par
+    écriture y coûte moins qu'un garde-fou qui disparaît sans bruit.
     """
     requete = contexte.request_context.request
-    if not isinstance(requete, Request):
-        return None
-    return requete.is_disconnected
+    if isinstance(requete, Request):
+        return requete.is_disconnected
+    _journal.warning(
+        "Sonde de raccroché désarmée : le transport a posé un %s là où la "
+        "requête HTTP est attendue. Les écritures ne seront plus refusées sur "
+        "un appelant parti.",
+        type(requete).__name__,
+    )
+    return None
 
 
 class Refuse(BaseModel):
     """Le planning refuse, et la phrase est faite pour être lue au client.
 
-    Elle sort d'une `DicibleError` — donc d'`operations.py`, jamais d'ici. Ce
-    modèle n'existe que pour lui donner un chemin qui ne passe pas par une
-    exception, seule façon d'éviter le préfixe anglais du SDK.
+    Elle sort d'une `DicibleError` — donc d'`operations.py` — dans tous les cas
+    sauf un. Ce modèle n'existe que pour lui donner un chemin qui ne passe pas
+    par une exception, seule façon d'éviter le préfixe anglais du SDK.
+
+    **Le cas à part est juste en dessous** : `_appelant_parti` construit un
+    `Refuse` ici même, à partir d'une exception qui n'est pas dicible, parce que
+    le préfixe anglais serait pire que le message. Qui remonte une phrase de
+    refus jusqu'à sa source doit donc regarder les deux endroits.
     """
 
     refus: str
+
+
+def _appelant_parti(outil: str, exc: operations.AppelRaccrocheError) -> Refuse:
+    """L'appelant est parti avant l'écriture : personne ne lira cette phrase.
+
+    Le pendant MCP de `_sur_appel_raccroche`, dans `api.py`, et il existe pour
+    la même raison. `AppelRaccrocheError` n'est pas une `DicibleError` : sans ce
+    rattrapage, elle échappe au `except` de l'outil et le SDK l'emballe en
+    « Error executing tool reserver_course: … ». L'agent reçoit alors la phrase
+    française derrière un préfixe anglais, et rien ne la distingue d'une panne —
+    c'est exactement ce que `Refuse` existe pour éviter.
+
+    **Le message est celui de la façade REST**, et non un troisième texte : le
+    jour où l'on jugera que « je ne peux pas traiter votre demande » annonce une
+    panne là où il n'y en a pas, les deux façades se corrigeront ensemble.
+
+    **La phrase est partagée, le canal ne l'est pas**, et cela ne compte que dans
+    un cas. Côté REST le raccroché sort en réponse d'erreur, sous
+    `APPELANT_PARTI` ; ici il emprunte `Refuse`, c'est-à-dire le canal que le
+    prompt traite sous « un refus n'est pas la fin de la conversation ».
+
+    Quand la sonde dit vrai — le chemin nominal, celui que le test de bout en
+    bout mesure —, cela reste sans conséquence : la prise est fermée, aucun octet
+    n'atteint l'agent, et le journal porte exactement une ligne
+    `("reserver", False)`, comme côté REST.
+
+    Quand elle se trompe, en revanche, l'agent lit la phrase et le canal décide
+    de ce qu'il en fait : il peut rejouer la réservation. Sans danger — la garde
+    retient chaque tentative et aucune course fantôme ne passe —, mais le journal
+    peut alors porter plusieurs lignes pour un seul appel, là où REST n'en porte
+    qu'une. Qui compte les raccrochés dans le journal doit connaître cette
+    réserve, et savoir qu'elle ne joue que sur un faux positif.
+
+    Ce qui porte vraiment l'information reste la ligne ci-dessous et la trace que
+    `_tracer` a déjà écrite en base : le corps part vers un appelant qui n'est
+    plus là.
+    """
+    _journal.warning("Appel raccroché sur %s : %s", outil, exc)
+    return Refuse(refus=MESSAGE_PANNE)
 
 
 class JetonDeCompagnie(TokenVerifier):
@@ -371,6 +442,8 @@ def creer_serveur(
                 trace.reponse = rendu
                 trace.course_id = reservation.course_id
                 return rendu
+        except operations.AppelRaccrocheError as parti:
+            return _appelant_parti("reserver_course", parti)
         except DicibleError as refus:
             return Refuse(refus=str(refus))
 
@@ -426,6 +499,8 @@ def creer_serveur(
                 trace.reponse = rendu
                 trace.course_id = deplacement.course_id
                 return rendu
+        except operations.AppelRaccrocheError as parti:
+            return _appelant_parti("deplacer_course", parti)
         except DicibleError as refus:
             return Refuse(refus=str(refus))
 
@@ -464,6 +539,8 @@ def creer_serveur(
                 trace.reponse = rendu
                 trace.course_id = annulation.course_id
                 return rendu
+        except operations.AppelRaccrocheError as parti:
+            return _appelant_parti("annuler_course", parti)
         except DicibleError as refus:
             return Refuse(refus=str(refus))
 

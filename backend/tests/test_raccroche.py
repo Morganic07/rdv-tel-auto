@@ -17,6 +17,7 @@ pas.
 """
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
@@ -36,11 +37,12 @@ from starlette.requests import Request
 # `test_api` : le harnais du client MCP décrit le même environnement, et deux
 # copies divergeraient au premier réglage changé.
 from test_api import simuler_services
-from test_mcp_server import ouvrir_mcp
+from test_mcp_server import ouvrir_mcp, structure
 
 from taxi import api, mcp_server, operations
-from taxi.api import creer_app
+from taxi.api import MESSAGE_PANNE, creer_app
 from taxi.config import Settings
+from taxi.mcp_server import URL_MCP
 from taxi.models import Chauffeur, Client, Course, EntreeJournal, StatutCourse
 from taxi.operations import (
     AppelRaccrocheError,
@@ -572,6 +574,8 @@ async def test_sans_sonde_le_comportement_d_avant_est_conserve(
 @asynccontextmanager
 async def serveur(
     fabrique: async_sessionmaker[AsyncSession],
+    *,
+    port: int = 0,
     **surcharges: object,
 ) -> AsyncIterator[int]:
     """Un uvicorn dans la boucle du test, et le port qu'il écoute.
@@ -579,9 +583,15 @@ async def serveur(
     Dans le même processus, donc `respx` continue de couvrir la BAN et OSRM :
     un serveur séparé les laisserait partir sur le vrai réseau.
 
-    Port 0 : c'est le système qui en choisit un libre. Un numéro en dur ferait
-    échouer la suite dès qu'une autre exécution tourne en parallèle, et l'échec
-    ne dirait pas pourquoi.
+    Port 0 par défaut : c'est le système qui en choisit un libre. Un numéro en
+    dur ferait échouer la suite dès qu'une autre exécution tourne en parallèle,
+    et l'échec ne dirait pas pourquoi.
+
+    **La façade MCP, elle, exige un port connu d'avance.** Son allowlist d'hôtes
+    est construite à partir de `backend_port` : sur un port tiré au sort après
+    coup, l'en-tête `Host` ne correspond plus et le transport rend 421 avant même
+    de lire le jeton — mesuré. Le test qui coupe une prise MCP prend donc un port
+    de la fixture `unused_tcp_port` et le passe **aux deux**, ici et aux réglages.
 
     `surcharges` passe aux réglages : `test_agendas_apres_incident` rejoue le
     même montage avec Google branché, pour regarder ce qu'un raccroché laisse
@@ -591,7 +601,7 @@ async def serveur(
     configuration = uvicorn.Config(
         creer_app(fabrique=fabrique, settings=reglages(**surcharges)),
         host="127.0.0.1",
-        port=0,
+        port=port,
         log_level="warning",
         lifespan="on",
     )
@@ -600,8 +610,7 @@ async def serveur(
     try:
         while not serveur_uvicorn.started:
             await asyncio.sleep(0.01)
-        port = serveur_uvicorn.servers[0].sockets[0].getsockname()[1]
-        yield int(port)
+        yield int(serveur_uvicorn.servers[0].sockets[0].getsockname()[1])
     finally:
         serveur_uvicorn.should_exit = True
         await tache
@@ -909,19 +918,44 @@ async def test_les_trois_outils_mcp_transmettent_la_sonde(
     exiger_des_sondes_vivantes(prises, "MCP")
 
 
-def test_un_transport_sans_requete_http_ne_donne_aucune_sonde() -> None:
+@pytest.mark.parametrize(
+    ("pose", "attendu"),
+    [
+        (None, "NoneType"),
+        (object(), "object"),
+    ],
+    ids=["rien-attaché", "objet-inattendu"],
+)
+def test_un_transport_sans_requete_http_ne_donne_aucune_sonde(
+    pose: object, attendu: str, caplog: pytest.LogCaptureFixture
+) -> None:
     """Un transport stdio n'a pas de connexion à surveiller, et c'est très bien.
 
     La question « l'appelant est-il parti ? » n'y veut rien dire, et y inventer
     une réponse ferait refuser des écritures parfaitement légitimes. Le contrôle
     de type est donc une garde, pas une précaution de style — sans lui, l'objet
     du transport, quel qu'il soit, serait appelé comme une sonde.
+
+    **Mais ce désarmement doit se dire.** Rendre `None` en silence retire la
+    garde de toute la story sans qu'aucun test ne rougisse : c'est ici que le
+    contrôle se fait, pas dans un chemin que la suite exerce. Les deux formes que
+    prend le désarmement sont éprouvées — rien d'attaché, cas documenté du
+    transport stdio, et un objet d'un autre type, celui qu'un changement du SDK
+    produirait —, et l'avertissement doit **nommer ce qu'il a reçu** : c'est la
+    seule chose qui permette de distinguer les deux au dépouillement.
     """
 
     class ContexteSansHttp:
-        request_context = SimpleNamespace(request=object())
+        request_context = SimpleNamespace(request=pose)
+
+    caplog.set_level("WARNING", logger="taxi.mcp_server")
 
     assert mcp_server.raccroche_de(cast(Any, ContexteSansHttp())) is None
+
+    lignes = [e.getMessage() for e in caplog.records if e.name == "taxi.mcp_server"]
+    assert len(lignes) == 1, lignes
+    assert "désarmée" in lignes[0]
+    assert attendu in lignes[0], lignes[0]
 
 
 def test_aucun_middleware_de_starlette_n_aveugle_la_sonde() -> None:
@@ -954,3 +988,289 @@ def test_aucun_middleware_de_starlette_n_aveugle_la_sonde() -> None:
         f"{coupables} dérive(nt) de BaseHTTPMiddleware, qui aveugle "
         "`Request.is_disconnected` et supprime la garde de la story 7.1"
     )
+
+
+# Le nom que `_tracer` inscrit en base pour chaque outil. Écrit ici plutôt que
+# dérivé du nom de l'outil : c'est la correspondance elle-même qu'on veut tenir,
+# et un `outil.removesuffix("_course")` la reconstruirait au lieu de la vérifier.
+OPERATION_TRACEE = {
+    "reserver_course": "reserver",
+    "deplacer_course": "deplacer",
+    "annuler_course": "annuler",
+}
+
+
+@pytest.mark.parametrize(
+    "outil", ["reserver_course", "deplacer_course", "annuler_course"]
+)
+@respx.mock
+async def test_un_raccroche_par_mcp_rend_un_refus_et_non_une_erreur_du_sdk(
+    outil: str,
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    horloge_figee: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Ce que l'agent reçoit quand l'appelant est parti, sur la façade en service.
+
+    `AppelRaccrocheError` n'est pas une `DicibleError` : sans rattrapage propre,
+    elle échappe au `except` de l'outil et le SDK l'emballe en « Error executing
+    tool reserver_course: … ». Le prompt ordonne de lire le motif tel quel — le
+    client entendrait donc une phrase française précédée d'un préfixe anglais,
+    et rien ne la distinguerait d'une panne. C'est précisément ce que le modèle
+    `Refuse` existe pour éviter, et la façade REST avait reçu son gestionnaire
+    dédié quand celle-ci n'avait rien.
+
+    **Les trois outils d'écriture, et pas seulement le premier.** Le rattrapage
+    est posé trois fois. Avant ce paramétrage, n'en éprouver qu'un laissait les
+    deux autres rendre le préfixe anglais sans qu'un test rougisse : retirer
+    celui de `deplacer_course` gardait la suite verte. Depuis, chaque rattrapage
+    tue son seul cas — les trois mutations ont été jouées.
+
+    La sonde est forcée à « parti » plutôt que jouée par une vraie coupure : ce
+    test-ci porte sur **ce que la façade rend** une fois la garde déclenchée. Que
+    la sonde bascule pour de bon sur ce transport est une autre question, et elle
+    n'est pas tenue ici — c'est le point P04 du carnet de revue.
+
+    Ce qu'il vérifie, et la seconde ligne est celle qui le distingue d'un test
+    décoratif : le résultat n'est pas une erreur du SDK ; le refus est **celui de
+    la panne** et non n'importe quelle `DicibleError` ; la course n'a pas bougé,
+    ni en nombre ni en statut ni en heure ; une ligne de journal nomme l'outil ;
+    et la base porte **une** entrée en échec, sans `course_id`, sous le nom
+    d'opération attendu. Les deux dernières ne font pas double emploi : la ligne
+    de journal dépend de la configuration de l'exploitant, la trace en base est
+    le témoin durable.
+    """
+    simuler_services()
+    chauffeur_id = await un_chauffeur(sessions_independantes)
+    course_id = await une_course(sessions_independantes, chauffeur_id)
+    avant = await etat(sessions_independantes, course_id)
+
+    arguments: dict[str, Any] = {
+        "reserver_course": {
+            "telephone": "0639987654",
+            "prenom": "Alice",
+            "depart": "12 rue du Faubourg Saint-Antoine Paris",
+            "destination": "rue Armand Carrel Paris",
+            # Deux heures après la course déjà posée : sans cet écart, le
+            # planning refuserait pour chevauchement et le test lirait ce
+            # refus-là comme celui de la garde.
+            "debut": "2026-06-03T18:00:00",
+            "chauffeur_id": chauffeur_id,
+            "chauffeur_nom": "Karim",
+        },
+        "deplacer_course": {
+            "course_id": course_id,
+            "telephone": "+33600000001",
+            "nouvelle_heure": "2026-06-03T18:00:00",
+        },
+        "annuler_course": {
+            "course_id": course_id,
+            "telephone": "+33600000001",
+        },
+    }[outil]
+
+    async def toujours_parti() -> bool:
+        return True
+
+    monkeypatch.setattr(mcp_server, "raccroche_de", lambda _contexte: toujours_parti)
+    caplog.set_level("WARNING", logger="taxi.mcp_server")
+
+    async with ouvrir_mcp(sessions_independantes) as session_mcp:
+        resultat = await session_mcp.call_tool(outil, arguments)
+
+    assert resultat.is_error is False
+    rendu = structure(resultat)
+    assert "refus" in rendu, rendu
+    assert "Error executing tool" not in rendu["refus"]
+    assert "course_id" not in rendu
+    # **Le contenu du refus, et pas seulement sa présence.** Sans cette ligne, le
+    # test passe sur n'importe quelle `DicibleError` — et il l'a fait : le
+    # premier montage envoyait deux adresses que le double de la BAN rend au
+    # même point, le planning refusait « le départ et la destination sont au
+    # même endroit », la garde ne s'était jamais déclenchée, et les trois
+    # assertions ci-dessus étaient vertes.
+    assert rendu["refus"] == MESSAGE_PANNE, rendu
+
+    # Rien n'a bougé : ni course de plus, ni statut, ni heure. C'est tout l'objet
+    # de la garde, et les trois outils s'y mesurent de la même façon.
+    assert await compter(sessions_independantes, Course) == 1
+    assert await etat(sessions_independantes, course_id) == avant
+
+    lignes = [e.getMessage() for e in caplog.records if e.name == "taxi.mcp_server"]
+    assert any("raccroch" in ligne and outil in ligne for ligne in lignes), lignes
+
+    # **La trace en base, et pas seulement la ligne de journal.** Celle-ci est
+    # éphémère — elle dépend de la configuration du journal chez l'exploitant —,
+    # celle-là est le témoin durable, et c'est elle que la façade REST asserte
+    # sur le même événement. Mesuré avant de l'écrire : un raccroché laisse bien
+    # une entrée, l'opération nommée et `succes` à faux.
+    async with sessions_independantes() as session:
+        traces = list(await session.scalars(select(EntreeJournal)))
+    ecritures = [t for t in traces if not t.succes]
+    assert len(ecritures) == 1, [(t.operation, t.succes) for t in traces]
+    assert ecritures[0].course_id is None
+    # **L'opération est assertée, pas seulement affichée.** Le second argument
+    # d'un `assert` n'est évalué que sur échec : le mettre dans le message de la
+    # ligne ci-dessus ne vérifie rien quand le test passe. Sans cette ligne,
+    # intervertir les noms d'opération entre `deplacer_course` et
+    # `annuler_course` laisse les trois paramétrages verts — mesuré —, et la
+    # trace relue six mois plus tard nomme la mauvaise opération.
+    assert ecritures[0].operation == OPERATION_TRACEE[outil]
+
+
+# --- Le raccroché sur la façade MCP, prise coupée pour de bon ------------------
+
+
+async def poignee_de_main_mcp(port: int) -> str:
+    """Ouvre une session MCP par HTTP et rend son identifiant.
+
+    À la main plutôt qu'avec le client du SDK : celui-ci tient la connexion et ne
+    la lâche pas quand on le lui demande. Or c'est l'instant exact de la coupure
+    que ce test doit choisir — le même motif que côté REST, où aucun client HTTP
+    n'accepte d'abandonner une requête déjà envoyée.
+
+    Deux appels : `initialize`, qui rend l'identifiant de session dans un
+    en-tête, puis `notifications/initialized`, sans lequel le serveur refuse
+    l'appel d'outil qui suit.
+    """
+    base = f"http://127.0.0.1:{port}{URL_MCP}"
+    entetes = {
+        "Authorization": PORTEUR,
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    async with httpx.AsyncClient(timeout=10) as client:
+        ouverte = await client.post(
+            base,
+            headers=entetes,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"},
+                },
+            },
+        )
+        assert ouverte.status_code == 200, ouverte.text
+        session_id = ouverte.headers["mcp-session-id"]
+        await client.post(
+            base,
+            headers={**entetes, "mcp-session-id": session_id},
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+    return session_id
+
+
+def appel_mcp_brut(chauffeur_id: int, port: int, session_id: str) -> bytes:
+    """Un `tools/call` de `reserver_course`, tel qu'il part sur le fil.
+
+    L'heure est calculée sur l'horloge de la machine, comme `corps_de_reservation`
+    et pour la même raison mesurée : une date en dur se fait refuser pour heure
+    passée dès le lendemain de son écriture, et le test lirait ce refus-là comme
+    la garde. Ici l'erreur serait pire — la réponse partirait avant même
+    d'atteindre OSRM, donc avant que la coupure ne puisse être placée.
+    """
+    debut = (datetime.now(UTC) + timedelta(days=2)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    corps = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "reserver_course",
+                "arguments": {
+                    "telephone": "0639987654",
+                    "prenom": "Alice",
+                    "depart": FAUBOURG_DIT,
+                    "destination": REPUBLIQUE_DITE,
+                    "debut": debut.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "chauffeur_id": chauffeur_id,
+                    "chauffeur_nom": "Karim",
+                },
+            },
+        }
+    ).encode()
+    entetes = (
+        f"POST {URL_MCP} HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        f"Authorization: {PORTEUR}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Accept: application/json, text/event-stream\r\n"
+        f"mcp-session-id: {session_id}\r\n"
+        f"Content-Length: {len(corps)}\r\n"
+        f"Connection: close\r\n\r\n"
+    )
+    return entetes.encode() + corps
+
+
+@respx.mock
+async def test_la_facade_mcp_ne_pose_rien_quand_l_appelant_raccroche(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    unused_tcp_port: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """**Le critère de la story, sur la porte que la production emprunte.**
+
+    Le test voisin qui coupe une prise porte sur REST ; celui qui éprouve MCP
+    force la sonde par un `monkeypatch`. Ni l'un ni l'autre ne disait ce qui
+    était pourtant la question : `Request.is_disconnected` bascule-t-elle quand
+    on coupe une prise **sur le transport Streamable HTTP**, qui consomme
+    lui-même le canal ASGI et pourrait très bien ne jamais relayer
+    `http.disconnect` jusqu'à la requête que l'outil tient ?
+
+    La réponse est oui, et elle est mesurée ici. Elle ne se déduisait pas : la
+    story 7.1 a justement découvert qu'un `BaseHTTPMiddleware` suffit à rendre la
+    sonde aveugle sans qu'un seul test rougisse.
+
+    **Le port est connu d'avance**, et il le faut : l'allowlist d'hôtes du
+    transport MCP se construit sur `backend_port`, donc un port tiré au sort
+    après le montage de l'application ferait rendre 421 avant même la lecture du
+    jeton. La fixture `unused_tcp_port` le donne aux deux.
+
+    La coupure est posée par un feu vert et non par une durée : OSRM ne rend la
+    main qu'une fois la prise fermée, donc la requête est forcément encore en vol
+    au moment du raccroché.
+    """
+    atteint = asyncio.Event()
+    feu_vert = asyncio.Event()
+    simuler_les_services(attendre=(atteint, feu_vert))
+    respx.route(host="127.0.0.1").pass_through()
+    chauffeur_id = await un_chauffeur(sessions_independantes)
+    caplog.set_level("WARNING", logger="taxi.mcp_server")
+
+    async with serveur(
+        sessions_independantes, port=unused_tcp_port, backend_port=unused_tcp_port
+    ) as port:
+        session_id = await poignee_de_main_mcp(port)
+        lecteur, ecrivain = await asyncio.open_connection("127.0.0.1", port)
+        ecrivain.write(appel_mcp_brut(chauffeur_id, port, session_id))
+        await ecrivain.drain()
+        # La requête est entrée dans OSRM : plus rien ne peut la faire aboutir
+        # avant que le test le décide.
+        await asyncio.wait_for(atteint.wait(), timeout=10)
+        ecrivain.close()
+        # Le temps que la boucle voie la fin de fil, comme côté REST.
+        await asyncio.sleep(0.2)
+        feu_vert.set()
+        with suppress(Exception):
+            await asyncio.wait_for(lecteur.read(), timeout=10)
+
+    assert await compter(sessions_independantes, Course) == 0
+    assert await compter(sessions_independantes, Client) == 0
+
+    # La réponse part dans une prise fermée : les témoins observables sont la
+    # trace en base et les deux lignes de journal, l'une du domaine, l'autre de
+    # la façade. Aucune ne dépend de ce que le client reçoit.
+    async with sessions_independantes() as session:
+        traces = list(await session.scalars(select(EntreeJournal)))
+    assert [(t.operation, t.succes) for t in traces] == [("reserver", False)]
+    lignes = [e.getMessage() for e in caplog.records if e.name == "taxi.mcp_server"]
+    assert any(
+        "raccroch" in ligne and "reserver_course" in ligne for ligne in lignes
+    ), lignes
