@@ -36,7 +36,7 @@ union que le SDK publie en `anyOf` et livre avec `is_error=False` — le message
 arrive intact. Les pannes, elles, lèvent : le préfixe anglais n'y gêne personne,
 puisque rien de ce qui est indicible ne se lit au client.
 
-**Une exception à cette dernière phrase, et une seule** : `AppelRaccrocheError`.
+**Une exception à cette dernière phrase, et une seule** : `AppelantPartiError`.
 Elle est indicible — l'appelant est parti, il n'y a personne à qui parler —, mais
 la laisser lever ferait arriver le préfixe anglais chez un agent qui, si la sonde
 s'était trompée, le lirait à un client toujours en ligne. `_appelant_parti` la
@@ -103,7 +103,7 @@ from taxi.api import (
 )
 from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
-from taxi.erreurs import DicibleError
+from taxi.erreurs import AppelantPartiError, DicibleError
 from taxi.trajets import Point
 
 _journal = logging.getLogger(__name__)
@@ -189,15 +189,20 @@ class Refuse(BaseModel):
     refus: str
 
 
-def _appelant_parti(outil: str, exc: operations.AppelRaccrocheError) -> Refuse:
+def _appelant_parti(outil: str, exc: AppelantPartiError) -> Refuse:
     """L'appelant est parti avant l'écriture : personne ne lira cette phrase.
 
     Le pendant MCP de `_sur_appel_raccroche`, dans `api.py`, et il existe pour
-    la même raison. `AppelRaccrocheError` n'est pas une `DicibleError` : sans ce
+    la même raison. `AppelantPartiError` n'est pas une `DicibleError` : sans ce
     rattrapage, elle échappe au `except` de l'outil et le SDK l'emballe en
     « Error executing tool reserver_course: … ». L'agent reçoit alors la phrase
     française derrière un préfixe anglais, et rien ne la distingue d'une panne —
     c'est exactement ce que `Refuse` existe pour éviter.
+
+    **Le paramètre est la propriété, pas la classe du domaine.** Les trois
+    `except` l'attrapent par ce nom : cette façade relaie « l'appelant est
+    parti » sans savoir quel module l'a levé, exactement comme elle relaie une
+    `DicibleError` sans énumérer les refus.
 
     **Le message est celui de la façade REST**, et non un troisième texte : le
     jour où l'on jugera que « je ne peux pas traiter votre demande » annonce une
@@ -442,7 +447,7 @@ def creer_serveur(
                 trace.reponse = rendu
                 trace.course_id = reservation.course_id
                 return rendu
-        except operations.AppelRaccrocheError as parti:
+        except AppelantPartiError as parti:
             return _appelant_parti("reserver_course", parti)
         except DicibleError as refus:
             return Refuse(refus=str(refus))
@@ -499,7 +504,7 @@ def creer_serveur(
                 trace.reponse = rendu
                 trace.course_id = deplacement.course_id
                 return rendu
-        except operations.AppelRaccrocheError as parti:
+        except AppelantPartiError as parti:
             return _appelant_parti("deplacer_course", parti)
         except DicibleError as refus:
             return Refuse(refus=str(refus))
@@ -539,7 +544,7 @@ def creer_serveur(
                 trace.reponse = rendu
                 trace.course_id = annulation.course_id
                 return rendu
-        except operations.AppelRaccrocheError as parti:
+        except AppelantPartiError as parti:
             return _appelant_parti("annuler_course", parti)
         except DicibleError as refus:
             return Refuse(refus=str(refus))

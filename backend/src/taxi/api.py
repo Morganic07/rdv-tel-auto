@@ -76,7 +76,7 @@ from taxi.adresses import Adresse, MotifDuDoute, resoudre_les_deux_bouts
 from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
 from taxi.dependances import ClientHttp, Reglages, Sessions, reglages_de
-from taxi.erreurs import DicibleError, FauteAppelantError
+from taxi.erreurs import AppelantPartiError, DicibleError, FauteAppelantError
 from taxi.google import push, synchronisation
 from taxi.google.auth import CHEMIN_RETOUR
 from taxi.google.routes import routeur as routeur_google
@@ -1100,10 +1100,14 @@ async def _sur_appel_raccroche(request: Request, exc: Exception) -> JSONResponse
 
     Elle est construite quand même, parce qu'une route doit rendre quelque chose,
     et elle part dans une prise fermée. **Ce qui compte ici est le code et la
-    ligne de journal**, pas le corps : sans ce gestionnaire, `AppelRaccrocheError`
+    ligne de journal**, pas le corps : sans ce gestionnaire, un appelant parti
     tomberait dans `_sur_panne`, qui écrirait une trace complète en `error` et
     annoncerait un backend en panne à chaque client qui raccroche. L'exploitant
     chercherait un défaut là où il n'y a qu'un appel interrompu.
+
+    Il est enregistré sur `AppelantPartiError`, la propriété, et non sur la
+    classe du domaine qui la porte aujourd'hui : cette façade n'a pas à savoir
+    d'où l'échec vient, seulement ce qu'on en fait.
 
     499 est le code de nginx pour « le client a fermé la connexion ». Il ne
     circule pas, et rien ne le lit : voir `APPELANT_PARTI`. C'est la ligne
@@ -1246,7 +1250,7 @@ def creer_app(
     app.add_exception_handler(RequestValidationError, _sur_demande_illisible)
     app.add_exception_handler(FauteAppelantError, _sur_faute_appelant)
     app.add_exception_handler(StarletteHTTPException, _sur_erreur_http)
-    app.add_exception_handler(operations.AppelRaccrocheError, _sur_appel_raccroche)
+    app.add_exception_handler(AppelantPartiError, _sur_appel_raccroche)
     app.add_exception_handler(Exception, _sur_panne)
 
     @app.get(

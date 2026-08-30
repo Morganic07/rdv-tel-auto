@@ -33,7 +33,7 @@ from sqlalchemy.orm import selectinload
 from taxi.adresses import resoudre_les_deux_bouts
 from taxi.config import Settings, get_settings
 from taxi.db import transaction_ecriture
-from taxi.erreurs import DicibleError, FauteAppelantError
+from taxi.erreurs import AppelantPartiError, DicibleError, FauteAppelantError
 from taxi.google import push
 from taxi.models import (
     Chauffeur,
@@ -164,7 +164,7 @@ class OperationError(DicibleError):
 Raccroche = Callable[[], Awaitable[bool]]
 
 
-class AppelRaccrocheError(RuntimeError):
+class AppelRaccrocheError(AppelantPartiError):
     """L'appelant a disparu avant l'écriture : l'appel refusé n'a rien écrit.
 
     « L'appel refusé », et non « rien n'est écrit » : sur un rejeu concurrent, un
@@ -172,10 +172,11 @@ class AppelRaccrocheError(RuntimeError):
     classe ne dit que ce dont elle est sûre — voir la fenêtre nommée dans
     `_refuser_si_raccroche`.
 
-    **Ni dicible, ni faute de l'appelant, ni panne** — une quatrième situation,
-    et la seule où il n'y a personne pour entendre la réponse. C'est ce qui la
-    distingue de tout le reste du dépôt : le message ne s'adresse qu'à
-    l'exploitant, dans un journal.
+    **Ni dicible, ni faute de l'appelant, ni panne** — la quatrième propriété du
+    dépôt, et la seule où il n'y a personne pour entendre la réponse. Elle porte
+    son nom, `AppelantPartiError`, et c'est par lui que les deux façades
+    l'attrapent : elles n'ont pas à connaître cette classe-ci, qui appartient au
+    domaine. Le message ne s'adresse qu'à l'exploitant, dans un journal.
 
     Elle existe parce que le raccroché est **invisible** au backend. Mesuré sur
     ce dépôt, uvicorn 0.52 et Starlette 1.5 : douze `POST /courses` dont la

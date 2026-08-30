@@ -40,8 +40,9 @@ from test_api import simuler_services
 from test_mcp_server import ouvrir_mcp, structure
 
 from taxi import api, mcp_server, operations
-from taxi.api import MESSAGE_PANNE, creer_app
+from taxi.api import APPELANT_PARTI, MESSAGE_PANNE, creer_app
 from taxi.config import Settings
+from taxi.erreurs import AppelantPartiError
 from taxi.mcp_server import URL_MCP
 from taxi.models import Chauffeur, Client, Course, EntreeJournal, StatutCourse
 from taxi.operations import (
@@ -1274,3 +1275,145 @@ async def test_la_facade_mcp_ne_pose_rien_quand_l_appelant_raccroche(
     assert any(
         "raccroch" in ligne and "reserver_course" in ligne for ligne in lignes
     ), lignes
+
+
+# --- La propriété, et non la classe qui la porte ------------------------------
+
+
+class EchecHorsDuDomaineError(AppelantPartiError):
+    """Un membre d'`AppelantPartiError` qu'aucune façade ne connaît par son nom.
+
+    Elle est déclarée ici, dans un fichier de tests, et c'est tout l'intérêt :
+    aucun module de `taxi` ne peut l'avoir énumérée. Elle tient le rôle du module
+    qui, demain, lèvera « l'appelant est parti » ailleurs que dans `operations`.
+
+    Elle ne fait pas doublon avec les tests d'`AppelRaccrocheError` juste
+    au-dessus : ceux-là éprouvent le comportement de la garde, celui-ci éprouve
+    que les façades l'attrapent par la propriété. Les deux tombent sur des
+    mutations différentes.
+    """
+
+
+# Le message du double, choisi distinct de celui que lève `_refuser_si_raccroche`
+# — « L'appelant a raccroché avant l'écriture : cet appel de … n'a rien écrit. »
+# C'est cette différence que les deux tests assertent, et elle n'est pas
+# décorative : un 499, le message de panne et une ligne « raccroché » sont
+# exactement ce qu'un **vrai** raccroché produit. Le jour où le `monkeypatch` ne
+# prendrait plus — une façade important `reserver` par son nom plutôt que par son
+# module —, les deux tests resteraient verts sans avoir rien éprouvé de la
+# propriété. C'est le mode d'échec de P03, mesuré sur cet epic.
+PARTI_D_AILLEURS = "l'appelant a quitté la ligne"
+
+
+async def _partir_avant_l_ecriture(*_args: Any, **_nommes: Any) -> Any:
+    """Remplace `operations.reserver` : l'appelant s'en va, rien n'est écrit."""
+    raise EchecHorsDuDomaineError(PARTI_D_AILLEURS)
+
+
+@respx.mock
+async def test_la_facade_rest_relaie_la_propriete_et_pas_une_classe(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    horloge_figee: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Un appelant parti levé par un tiers ne devient pas une panne.
+
+    Le gestionnaire était enregistré sur `operations.AppelRaccrocheError`, la
+    classe du domaine. Tout autre membre de la propriété tombait donc dans
+    `_sur_panne` : 500, trace `error`, et l'exploitant qui cherche un défaut là
+    où un client a simplement raccroché.
+
+    Ce que ce test tue, mesuré : ré-enregistrer le gestionnaire sur la classe du
+    domaine fait tomber l'échec dans `_sur_panne`, qui écrit
+    « Échec non dicible sur /courses » en `error` — le contraire exact de ce que
+    la story veut — puis `ServerErrorMiddleware` relève l'exception. Sous
+    `ASGITransport`, elle traverse donc le client de test avant qu'un code
+    d'état soit lu, et c'est par là que le test meurt ; derrière uvicorn, le
+    même chemin rend 500.
+
+    L'assertion sur l'absence de `error` ne fait pas doublon pour autant : elle
+    tient l'autre versant, un gestionnaire qui rendrait bien 499 tout en
+    journalisant comme une panne. Elle ne s'exécute simplement pas sur la
+    mutation ci-dessus, l'exception étant relevée avant.
+    """
+    simuler_les_services()
+    chauffeur_id = await un_chauffeur(sessions_independantes)
+    monkeypatch.setattr(operations, "reserver", _partir_avant_l_ecriture)
+    caplog.set_level("WARNING", logger="taxi.api")
+
+    async with ouvrir_rest(sessions_independantes) as appelant:
+        reponse = await appelant.post(
+            "/courses",
+            json={
+                "telephone": "+33600000021",
+                "prenom": "Lea",
+                "depart": FAUBOURG_DIT,
+                "destination": REPUBLIQUE_DITE,
+                "creneau": {
+                    "debut": "2026-06-03T16:00:00",
+                    "chauffeur_id": chauffeur_id,
+                    "chauffeur_nom": "Karim",
+                },
+            },
+        )
+
+    # Aucun compte de courses ici, à la différence du test de bout en bout : le
+    # double lève avant d'ouvrir une session, donc la base est vide quoi que
+    # fasse la façade. L'assertion aurait été verte sur les deux mutations.
+    assert reponse.status_code == APPELANT_PARTI, reponse.text
+    assert reponse.json()["message"] == MESSAGE_PANNE
+
+    lignes = [e for e in caplog.records if e.name == "taxi.api"]
+    dits = [e.getMessage() for e in lignes]
+    assert not [e for e in lignes if e.levelname == "ERROR"], dits
+    # `PARTI_D_AILLEURS` et non « raccroché » : c'est ce qui distingue l'échec
+    # levé par le double de celui qu'aurait levé la garde du domaine, et donc ce
+    # qui empêche le test de passer sur un montage où le double n'a pas pris.
+    assert any(("/courses" in d and PARTI_D_AILLEURS in d) for d in dits), dits
+
+
+@respx.mock
+async def test_la_facade_mcp_relaie_la_propriete_et_pas_une_classe(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    horloge_figee: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Le même tiers, sur la façade que la production emprunte.
+
+    Ses trois `except` nommaient `operations.AppelRaccrocheError` : un autre
+    membre de la propriété repartait donc emballé par le SDK, « Error executing
+    tool reserver_course: … », que le prompt fait lire tel quel. Le rattrapage
+    par la propriété est ce qui referme les deux façades d'un seul coup.
+
+    La ligne de journal est assertée sur le message du double, pour la raison
+    dite à `PARTI_D_AILLEURS` : le refus rendu, lui, est le même mot pour mot
+    que celui d'un vrai raccroché, et ne prouverait donc rien à lui seul.
+    """
+    simuler_services()
+    chauffeur_id = await un_chauffeur(sessions_independantes)
+    monkeypatch.setattr(operations, "reserver", _partir_avant_l_ecriture)
+    caplog.set_level("WARNING", logger="taxi.mcp_server")
+
+    async with ouvrir_mcp(sessions_independantes) as session_mcp:
+        resultat = await session_mcp.call_tool(
+            "reserver_course",
+            {
+                "telephone": "0639987654",
+                "prenom": "Alice",
+                "depart": "12 rue du Faubourg Saint-Antoine Paris",
+                "destination": "rue Armand Carrel Paris",
+                "debut": "2026-06-03T18:00:00",
+                "chauffeur_id": chauffeur_id,
+                "chauffeur_nom": "Karim",
+            },
+        )
+
+    assert resultat.is_error is False
+    rendu = structure(resultat)
+    assert "Error executing tool" not in str(rendu), rendu
+    assert rendu["refus"] == MESSAGE_PANNE, rendu
+
+    dits = [e.getMessage() for e in caplog.records if e.name == "taxi.mcp_server"]
+    assert any(("reserver_course" in d and PARTI_D_AILLEURS in d) for d in dits), dits
