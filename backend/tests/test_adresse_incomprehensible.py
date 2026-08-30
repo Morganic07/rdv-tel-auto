@@ -186,7 +186,8 @@ async def test_le_motif_dit_quelle_question_poser(
 
     adresse = await rechercher_adresse(dicte, prise_en_charge=True, settings=reglages())
 
-    assert adresse.douteuse is True
+    # Le motif seul : `douteuse` se dérive de `motif_du_doute`, l'asserter en
+    # plus n'ajouterait qu'une ligne vraie par construction.
     assert adresse.motif_du_doute == motif
 
 
@@ -199,7 +200,6 @@ async def test_une_adresse_sure_n_a_pas_de_motif() -> None:
         "12 rue de la paix paris", prise_en_charge=True, settings=reglages()
     )
 
-    assert adresse.douteuse is False
     assert adresse.motif_du_doute is None
 
 
@@ -339,13 +339,24 @@ async def test_le_catalogue_mcp_publie_les_quatre_motifs(
         )
 
 
-def test_un_doute_sans_motif_est_refuse_a_la_construction() -> None:
-    """L'invariant, et pourquoi il est bruyant.
+def test_un_doute_sans_motif_ne_peut_pas_etre_construit() -> None:
+    """Ce que l'invariant refusait, la forme du type ne le laisse plus écrire.
 
     Une quatrième cause ajoutée un jour à `douteuse` sans motif rendrait à
     l'agent un doute qu'il ne sait pas traiter. Il retomberait sur la question du
     numéro — celle qui ne peut pas aboutir — et la boucle se rouvrirait, au
     téléphone, sans qu'un test ait bronché.
+
+    Le couple était refusé par un `__post_init__` levant une `ValueError`. Ce
+    contrôle n'existe plus : `douteuse` se dérive du motif, il n'y a plus deux
+    champs à faire concorder. Le gain n'est pas cosmétique — la `ValueError`
+    n'était pas une `AdresseError`, elle traversait `_lire_reponse` et faisait
+    rendre 500 à la façade, ce qui s'est produit sur deux seuils posés dans le
+    désordre.
+
+    **Ce test tient la porte plutôt que de disparaître avec l'invariant** :
+    réintroduire `douteuse` en champ le fait tomber sur la première ligne, et
+    les deux dernières disent ce que le type garantit désormais à sa place.
     """
     commun: dict[str, Any] = {
         "libelle": "Rue de la Paix 75002 Paris",
@@ -356,7 +367,8 @@ def test_un_doute_sans_motif_est_refuse_a_la_construction() -> None:
         "ville": "Paris",
     }
 
-    with pytest.raises(ValueError, match="incohérente"):
-        Adresse(**commun, douteuse=True, motif_du_doute=None)
-    with pytest.raises(ValueError, match="incohérente"):
-        Adresse(**commun, douteuse=False, motif_du_doute=adresses.SANS_RAPPORT)
+    with pytest.raises(TypeError, match="douteuse"):
+        Adresse(**commun, douteuse=True)
+
+    assert Adresse(**commun).douteuse is False
+    assert Adresse(**commun, motif_du_doute=adresses.SANS_RAPPORT).douteuse is True

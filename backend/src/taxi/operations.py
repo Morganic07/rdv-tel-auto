@@ -2265,8 +2265,8 @@ def _empreinte(charge: dict[str, Any]) -> str:
     elle qui décide si un rejeu est reconnu.
 
     Une adresse y entre par son libellé — celui qu'on relit au client — et non
-    par `asdict`, qui embarquait aussi `score`, `douteuse`, `code_postal` et
-    `ville`. Mesuré en conditions réelles : le score n'est pas « 0,98 » mais
+    par `asdict`, qui embarquait aussi `score`, `motif_du_doute`, `code_postal`
+    et `ville`. Mesuré en conditions réelles : le score n'est pas « 0,98 » mais
     `0.9806390909090908`, un flottant à seize décimales que rien n'oblige à
     rester le même d'une version du service public à l'autre. Les coordonnées
     sont écartées pour la même raison — la BAN peut affiner un géocodage de

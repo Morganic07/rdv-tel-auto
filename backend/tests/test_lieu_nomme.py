@@ -135,7 +135,8 @@ async def test_les_trois_lieux_nommes_sont_signales_avec_leur_motif(
         requete, prise_en_charge=True, settings=reglages()
     )
 
-    assert trouvee.douteuse is True
+    # Le motif seul : `douteuse` en dérive, l'asserter en plus n'ajouterait
+    # qu'une ligne qu'aucune mutation ne peut tuer.
     assert trouvee.motif_du_doute == motif
 
 
@@ -169,7 +170,6 @@ async def test_le_doute_tient_aussi_a_la_destination(
         requete, prise_en_charge=False, settings=reglages()
     )
 
-    assert trouvee.douteuse is True
     assert trouvee.motif_du_doute == motif
 
 
@@ -230,13 +230,17 @@ CLASSIFICATION = [
 async def test_la_classification_entiere_tient_ses_deux_seuils(
     granularite: str, score: float, bout: bool | None, motif: str | None
 ) -> None:
-    """La table complète, et surtout : `douteuse` et le motif ne divergent jamais.
+    """La table complète, ligne à ligne : quel motif pour quelle réponse.
 
     **C'est le garde qui m'a manqué.** La story 7.6 a calculé le motif à côté de
     `douteuse` au lieu d'en dériver, et une voie pouvait porter un motif sans
     être douteuse — l'invariant d'`Adresse` levait alors un `ValueError` qui
     n'est pas dicible, et la façade rendait 500. Les tests d'alors regardaient
     chacun une ligne de cette table ; aucun ne regardait la table.
+
+    Cette divergence-là ne peut plus se former : `douteuse` se dérive du motif.
+    Reste ce que ce test seul éprouve, et qui n'a pas changé — que chaque couple
+    (granularité, score, bout) produise le bon motif, et non un autre.
 
     `bout` à `None` veut dire « les deux » : la ligne est rejouée au départ et à
     la destination, et doit rendre la même chose. Seules les deux dernières
@@ -264,25 +268,33 @@ async def test_la_classification_entiere_tient_ses_deux_seuils(
         assert trouvee.motif_du_doute == motif, (
             f"{granularite} à {score}, prise_en_charge={prise_en_charge}"
         )
-        # L'invariant, asserté ici et pas seulement dans `__post_init__` : ce
-        # dernier lève un `ValueError` que la façade ne sait pas dire.
-        assert trouvee.douteuse is (motif is not None)
+        # Plus d'assertion sur `douteuse` ici : elle se dérive du motif, donc
+        # `douteuse is (motif is not None)` est vrai par construction et ne peut
+        # plus rien tuer. C'est le but — la divergence que cette ligne guettait
+        # n'est plus représentable.
 
 
 @respx.mock
-async def test_deux_seuils_dans_le_desordre_ne_font_pas_tomber_la_facade() -> None:
-    """Le motif ne doit jamais sortir de `douteuse`, quel que soit le réglage.
+async def test_deux_seuils_dans_le_desordre_epargnent_une_adresse_acceptee() -> None:
+    """Une adresse que sa propre règle accepte ne se voit pas coller un motif.
 
     Rien n'ordonne les deux seuils : `Settings` ne les borne qu'à [0, 1], et
     `test_adresses.py` en pose déjà un ordinaire à 0,9, au-dessus de celui des
-    voies. Avec ce réglage, une voie à 0,85 en destination n'est **pas** douteuse
-    — 0,85 dépasse le seuil qui la juge — mais tombe sous le seuil ordinaire.
+    voies. Avec ce réglage, une voie à 0,85 en destination passe le seuil qui la
+    juge — 0,85 ≥ 0,8 — tout en tombant sous le seuil ordinaire.
 
-    Un motif calculé sur ce seul seuil ordinaire l'aurait donc annoncée « sans
-    rapport » sans la déclarer douteuse, et l'invariant d'`Adresse` aurait levé
-    un `ValueError`. Ce n'est pas une `AdresseError` : elle traverse
-    `_lire_reponse` et la façade rend 500 là où le client attendait une phrase.
-    Reproduit avant le correctif, sur ces valeurs exactes.
+    Un motif calculé sur ce seul seuil ordinaire l'annoncerait « sans rapport ».
+    C'est le `and sous_le_seuil` de `sans_rapport` qui l'empêche, et c'est lui
+    que ce test tient : le retirer rend un motif, donc un doute, sur une adresse
+    acceptée.
+
+    **Ce qu'il ne tient plus, et il faut le dire** : à l'écriture de la story
+    7.6, la conséquence était un `ValueError` levé par l'invariant d'`Adresse` —
+    ni dicible, ni rattrapé par `_lire_reponse` — et la façade rendait 500 là où
+    le client attendait une phrase, reproduit sur ces valeurs exactes. `douteuse`
+    dérivant désormais du motif, les deux ne peuvent plus diverger et ce 500 n'a
+    plus lieu d'être. Le motif faux, lui, resterait faux : l'agent poserait une
+    question sur une adresse qui n'a rien de douteux.
 
     La prise en charge est mise à faux exprès : au départ, `voie_sans_numero`
     rattraperait le cas pour une autre raison et le test passerait sans rien
@@ -300,7 +312,6 @@ async def test_deux_seuils_dans_le_desordre_ne_font_pas_tomber_la_facade() -> No
         settings=reglages(ban_score_minimum=0.9, ban_score_minimum_voie=0.8),
     )
 
-    assert trouvee.douteuse is False
     assert trouvee.motif_du_doute is None
 
 
@@ -334,10 +345,8 @@ async def test_sans_le_seuil_des_voies_la_gare_de_lyon_passerait_sans_bruit() ->
         settings=reglages(ban_score_minimum_voie=0.6),
     )
 
-    assert avec.douteuse is True
     assert avec.motif_du_doute == adresses.VOIE_INCERTAINE
-    assert sans.douteuse is False, (
+    assert sans.motif_du_doute is None, (
         "le seuil des voies ne sert plus à rien : la réponse est signalée "
         "même sans lui, et ce test ne montre plus ce qu'il annonce"
     )
-    assert sans.motif_du_doute is None

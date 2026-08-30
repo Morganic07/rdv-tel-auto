@@ -791,7 +791,6 @@ FAUBOURG = Adresse(
     score=0.98,
     code_postal="75012",
     ville="Paris",
-    douteuse=False,
 )
 REPUBLIQUE_ADRESSE = Adresse(
     libelle="Place de la République 75003 Paris",
@@ -800,7 +799,6 @@ REPUBLIQUE_ADRESSE = Adresse(
     score=0.95,
     code_postal="75003",
     ville="Paris",
-    douteuse=False,
 )
 
 
@@ -811,7 +809,6 @@ GARE_DE_LYON_ADRESSE = Adresse(
     score=0.94,
     code_postal="75012",
     ville="Paris",
-    douteuse=False,
 )
 
 
@@ -910,7 +907,7 @@ async def test_le_double_refuse_un_montage_que_la_ban_ne_produirait_pas() -> Non
     effective : avant elle, 0,7 sur une voie rendait `sans_rapport`.
     """
     entre_les_seuils = replace(
-        FAUBOURG, score=0.7, douteuse=True, motif_du_doute=adresses.VOIE_INCERTAINE
+        FAUBOURG, score=0.7, motif_du_doute=adresses.VOIE_INCERTAINE
     )
     respx.get(url__startswith=RECHERCHE).mock(
         return_value=httpx.Response(
@@ -926,9 +923,7 @@ async def test_le_double_refuse_un_montage_que_la_ban_ne_produirait_pas() -> Non
     )
     assert relue.motif_du_doute == adresses.VOIE_INCERTAINE
 
-    tout_en_bas = replace(
-        FAUBOURG, score=0.5, douteuse=True, motif_du_doute=adresses.SANS_RAPPORT
-    )
+    tout_en_bas = replace(FAUBOURG, score=0.5, motif_du_doute=adresses.SANS_RAPPORT)
     respx.get(url__startswith=RECHERCHE).mock(
         return_value=httpx.Response(
             200,
@@ -942,15 +937,9 @@ async def test_le_double_refuse_un_montage_que_la_ban_ne_produirait_pas() -> Non
 
     # Les trois montages que la BAN ne produirait pas, un par borne franchie.
     impossibles = [
-        replace(
-            FAUBOURG, score=0.7, douteuse=True, motif_du_doute=adresses.SANS_RAPPORT
-        ),
-        replace(
-            FAUBOURG, score=0.5, douteuse=True, motif_du_doute=adresses.VOIE_INCERTAINE
-        ),
-        replace(
-            FAUBOURG, score=0.85, douteuse=True, motif_du_doute=adresses.VOIE_INCERTAINE
-        ),
+        replace(FAUBOURG, score=0.7, motif_du_doute=adresses.SANS_RAPPORT),
+        replace(FAUBOURG, score=0.5, motif_du_doute=adresses.VOIE_INCERTAINE),
+        replace(FAUBOURG, score=0.85, motif_du_doute=adresses.VOIE_INCERTAINE),
     ]
     for montage in impossibles:
         with pytest.raises(AssertionError, match="montage impossible"):
@@ -1088,14 +1077,11 @@ async def test_une_adresse_douteuse_laisse_un_avertissement_nommant_la_course(
         # en charge — la branche « destination » ne douterait alors de rien, et
         # ce test-ci mesurerait cette absence de doute au lieu de l'avertissement
         # qu'il annonce. La commune, elle, est douteuse aux deux bouts.
-        attendue = replace(
-            FAUBOURG, douteuse=True, motif_du_doute=adresses.COMMUNE_SEULE
-        )
+        attendue = replace(FAUBOURG, motif_du_doute=adresses.COMMUNE_SEULE)
         ban(faubourg=attendue)
     else:
         attendue = replace(
             REPUBLIQUE_ADRESSE,
-            douteuse=True,
             motif_du_doute=adresses.COMMUNE_SEULE,
         )
         ban(republique=attendue)
@@ -1193,9 +1179,7 @@ async def test_un_rejeu_ne_resignale_pas_l_adresse_douteuse(
     # configuration ne met « sans rapport ». Le montage le prétendait, et le
     # double le lui accordait — il décrivait une réponse que la BAN ne produit
     # pas, sans qu'aucune assertion ne s'en aperçoive.
-    ban(
-        faubourg=replace(FAUBOURG, douteuse=True, motif_du_doute=adresses.COMMUNE_SEULE)
-    )
+    ban(faubourg=replace(FAUBOURG, motif_du_doute=adresses.COMMUNE_SEULE))
     karim = (await poser_la_flotte(sessions_independantes))[0]
 
     async def poser() -> None:
@@ -4632,12 +4616,11 @@ async def test_la_course_visee_par_annuler_entre_dans_l_empreinte(
     ("champ", "valeur"),
     [
         ("score", 0.9806390909090907),
-        # Le doute et son motif voyagent ensemble depuis la story 7.2 :
-        # `Adresse` refuse le couple incohérent, et c'est voulu — un doute sans
-        # motif ne dit pas à l'agent quelle question poser. Le motif est
-        # celui que le double produit : il rend `municipality` sur une
-        # adresse douteuse, d'où `commune_seule` et pas un autre.
-        ("doute", (True, adresses.COMMUNE_SEULE)),
+        # Le doute se lit sur ce seul champ : `douteuse` en dérive. Il n'y a donc
+        # plus de couple à réviser ensemble, ni de cas particulier ici pour le
+        # faire. Le motif est celui que le double produit : il rend
+        # `municipality` sur une adresse douteuse, d'où `commune_seule`.
+        ("motif_du_doute", adresses.COMMUNE_SEULE),
         ("code_postal", "75011"),
         ("ville", "PARIS"),
         ("latitude", REPUBLIQUE.latitude + 0.00002),
@@ -4695,12 +4678,7 @@ async def test_le_jugement_de_la_ban_n_entre_pas_dans_l_empreinte(
         )
 
     premier = await poser()
-    revision: dict[str, Any] = (
-        {"douteuse": valeur[0], "motif_du_doute": valeur[1]}
-        if champ == "doute"
-        else {champ: valeur}
-    )
-    revisee = replace(REPUBLIQUE_ADRESSE, **revision)
+    revisee = replace(REPUBLIQUE_ADRESSE, **{champ: valeur})
     assert revisee != REPUBLIQUE_ADRESSE, "le montage doit bien réviser quelque chose"
     ban(republique=revisee)
     assert await rechercher_adresse(REPUBLIQUE_DITE, settings=reglages()) == revisee, (

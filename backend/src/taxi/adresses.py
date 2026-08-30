@@ -142,27 +142,35 @@ class Adresse:
     score: float
     code_postal: str
     ville: str
-    douteuse: bool
-    # `None` quand l'adresse ne l'est pas. Nommé plutôt que déduit du couple
-    # (score, granularité) par l'appelant : cette déduction demande les deux
-    # seuils de la configuration, et un agent vocal qui la referait de son côté
-    # en aurait une seconde définition, qui divergerait au premier réglage.
+    # `None` quand l'adresse n'est pas douteuse. Nommé plutôt que déduit du
+    # couple (score, granularité) par l'appelant : cette déduction demande les
+    # deux seuils de la configuration, et un agent vocal qui la referait de son
+    # côté en aurait une seconde définition, qui divergerait au premier réglage.
+    #
+    # **Ce champ est le seul à porter le doute**, et c'est ce qui rend l'état
+    # incohérent irreprésentable — voir `douteuse` juste en dessous.
     motif_du_doute: MotifDuDoute | None = None
 
-    def __post_init__(self) -> None:
-        """Le doute et son motif sont un seul fait, jamais deux champs.
+    @property
+    def douteuse(self) -> bool:
+        """Le doute et son motif sont un seul fait ; ce fait est le motif.
 
-        Une quatrième cause ajoutée un jour à `douteuse` sans motif rendrait à
-        l'agent un doute qu'il ne sait pas traiter : la story 7.2 lui fait
-        choisir sa question sur ce motif, et sans lui il retombe sur la seule
-        qu'il connaisse — le numéro —, celle qui ne peut pas aboutir. La faute
-        est ici bruyante plutôt que découverte au téléphone.
+        C'était un champ, et le couple incohérent était refusé à la construction
+        par un `__post_init__`. L'invariant tenait, mais il fallait le contrôler,
+        le tester, et vivre avec son mode de panne : le contrôle levait une
+        `ValueError`, qui n'est pas une `AdresseError` — elle traversait donc
+        `_lire_reponse` et faisait rendre 500 à la façade là où le client
+        attendait une phrase. Reproduit sur deux seuils posés dans le désordre,
+        story 7.6.
+
+        Dériver supprime les quatre d'un coup — l'invariant, son contrôle, son
+        test et sa panne —, et personne n'a plus à se demander lequel des deux
+        champs fait foi. Ce que la story 7.2 exige de l'agent tient toujours : un
+        doute lui arrive avec le motif qui lui dit quelle question poser, faute
+        de quoi il retombe sur la seule qu'il connaisse — le numéro —, celle qui
+        ne peut pas aboutir.
         """
-        if self.douteuse != (self.motif_du_doute is not None):
-            raise ValueError(
-                f"adresse incohérente : douteuse={self.douteuse} et "
-                f"motif_du_doute={self.motif_du_doute!r}"
-            )
+        return self.motif_du_doute is not None
 
 
 async def rechercher_adresse(
@@ -418,15 +426,17 @@ def _lire_reponse(
     # question fermée plutôt qu'en repartant de zéro.
     #
     # **Les deux dérivent de `sous_le_seuil`, et ce n'est pas une élégance.**
-    # `douteuse` en dérive aussi ; un motif calculé à côté peut sortir de son
-    # ensemble. Rien n'ordonne les deux seuils — ils ne sont bornés qu'à [0, 1],
-    # et `test_adresses.py` en pose déjà un ordinaire à 0,9, au-dessus de celui
-    # des voies. Avec ce réglage, une voie à 0,85 en destination n'est pas
-    # douteuse — 0,85 ≥ 0,8 — et serait pourtant « sans rapport » sur le seul
-    # seuil ordinaire. L'invariant d'`Adresse` lève alors un `ValueError`, qui
-    # n'est pas une `AdresseError` : il traverse `_lire_reponse`, et la façade
-    # rend 500 là où le client attendait une phrase. Reproduit avant d'écrire ce
-    # commentaire.
+    # Rien n'ordonne les deux seuils — ils ne sont bornés qu'à [0, 1], et
+    # `test_adresses.py` en pose déjà un ordinaire à 0,9, au-dessus de celui des
+    # voies. Avec ce réglage, une voie à 0,85 en destination a passé le seuil qui
+    # la juge — 0,85 ≥ 0,8 — et serait pourtant « sans rapport » sur le seul
+    # seuil ordinaire : un motif, donc un doute, sur une adresse que sa propre
+    # règle vient d'accepter. Le `and sous_le_seuil` est ce qui l'empêche.
+    #
+    # Ce que la conjonction ne fait plus, c'est éviter un 500 : `douteuse` se
+    # dérivant du motif, la divergence entre les deux ne peut plus se former, et
+    # la `ValueError` qu'elle levait n'existe plus. Le motif faux resterait un
+    # motif faux — c'est bien à lui que cette ligne s'adresse.
     sans_rapport = sous_le_seuil and score < reglages.ban_score_minimum
     voie_incertaine = voie and sous_le_seuil and not sans_rapport
     # Une commune ou un lieu-dit ne sont pas des adresses : c'est un centre
@@ -464,7 +474,10 @@ def _lire_reponse(
     elif voie_sans_numero:
         motif_du_doute = VOIE_SANS_NUMERO
 
-    douteuse = sous_le_seuil or imprecise or voie_sans_numero
+    # Pas de `douteuse` calculée ici : elle se lit sur l'adresse, dérivée du
+    # motif. La disjonction qui vivait à cette ligne — `sous_le_seuil or
+    # imprecise or voie_sans_numero` — reprenait une à une les conditions des
+    # quatre branches ci-dessus, et c'est cette reprise qui pouvait diverger.
     if sous_le_seuil:
         _journal.info(
             "BAN : score %.2f sous le seuil %.2f pour %r", score, seuil, requete
@@ -486,6 +499,5 @@ def _lire_reponse(
         score=score,
         code_postal=code_postal,
         ville=ville,
-        douteuse=douteuse,
         motif_du_doute=motif_du_doute,
     )
