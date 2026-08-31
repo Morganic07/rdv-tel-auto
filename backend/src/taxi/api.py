@@ -63,21 +63,20 @@ from time import monotonic
 from typing import Annotated, Any
 
 import httpx
-from fastapi import FastAPI, Request, Response, status
+from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.middleware.base import RequestResponseEndpoint
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from taxi import operations
-from taxi.adresses import Adresse, rechercher_adresse
+from taxi.adresses import Adresse, MotifDuDoute, resoudre_les_deux_bouts
 from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
 from taxi.dependances import ClientHttp, Reglages, Sessions, reglages_de
-from taxi.erreurs import DicibleError, FauteAppelantError
+from taxi.erreurs import AppelantPartiError, DicibleError, FauteAppelantError
 from taxi.google import push, synchronisation
 from taxi.google.auth import CHEMIN_RETOUR
 from taxi.google.routes import routeur as routeur_google
@@ -148,6 +147,17 @@ REFUS_DICIBLE = status.HTTP_409_CONFLICT
 DEMANDE_ILLISIBLE = status.HTTP_422_UNPROCESSABLE_CONTENT
 NON_AUTHENTIFIE = status.HTTP_401_UNAUTHORIZED
 PANNE = status.HTTP_500_INTERNAL_SERVER_ERROR
+# Story 7.1. Écrit en clair parce que `http.HTTPStatus` ne le connaît pas : 499
+# vient de nginx, pas de la RFC.
+#
+# **Personne ne le lit, et il faut le dire.** La connexion qu'il décrit est
+# fermée : il ne franchit pas le fil, et uvicorn ne le journalise pas non plus —
+# mesuré, les douze requêtes coupées n'ont pas laissé une seule ligne de journal
+# d'accès. Il existe parce qu'un gestionnaire doit rendre un code, et que
+# celui-ci est le moins faux de ceux qui existent : ni 500, qui annoncerait une
+# panne, ni 4xx métier, qui annoncerait un refus. Le témoin réel du raccroché est
+# la ligne de `_sur_appel_raccroche` et la trace en base, pas ce nombre.
+APPELANT_PARTI = 499
 
 
 def _chemin_demande(request: Request) -> str:
@@ -243,8 +253,23 @@ class AdresseNormalisee(BaseModel):
     n'ajouterait qu'une donnée à recopier de travers.
 
     `douteuse` est le champ qui compte pour l'agent : sous le score minimum, la
-    story 4.3 lui demande de réclamer le code postal plutôt que de faire répéter
-    la même phrase.
+    story 4.3 lui demandait de réclamer le code postal plutôt que de faire
+    répéter la même phrase.
+
+    `motif_du_doute` dit **laquelle** des quatre causes a joué, et la story 7.2
+    en fait la condition de sa borne : sans lui, l'agent pose la question qui lui
+    vient — le numéro — y compris quand la BAN a rendu une voie qui n'a rien à
+    voir avec ce qui a été dicté. La conversation tourne alors en rond sur une
+    question qui ne peut pas aboutir, et les trois tentatives se consomment sans
+    qu'aucune n'ait eu de chance.
+
+    C'est aussi ce qui a **remplacé la question du code postal** dans le prompt,
+    et la 4.3 avait raison sur le principe : ne pas faire répéter. Elle nommait
+    seulement le mauvais remède, faute de savoir de quel doute il s'agissait. Le
+    code postal ne répare que la voie homonyme ; il ne dit rien d'une voie que la
+    BAN a inventée à partir de mots — mesuré, « chez ma soeur » rend un chemin
+    de Haute-Savoie, où aucun code postal parisien n'a rien à corriger. Il reste
+    ce que l'agent **relit** au client, là où il distingue deux arrondissements.
     """
 
     libelle: str
@@ -252,6 +277,7 @@ class AdresseNormalisee(BaseModel):
     ville: str
     score: float
     douteuse: bool
+    motif_du_doute: MotifDuDoute | None = None
 
     @classmethod
     def depuis(cls, adresse: Adresse) -> "AdresseNormalisee":
@@ -261,6 +287,7 @@ class AdresseNormalisee(BaseModel):
             ville=adresse.ville,
             score=adresse.score,
             douteuse=adresse.douteuse,
+            motif_du_doute=adresse.motif_du_doute,
         )
 
 
@@ -973,6 +1000,127 @@ async def _sur_erreur_http(request: Request, exc: Exception) -> JSONResponse:
     )
 
 
+class GardeDuJeton:
+    """Aucune requête n'atteint le routage sans le jeton de la compagnie.
+
+    **Un middleware et non une dépendance**, parce que la story dit « toute
+    route ». Une dépendance globale ne couvre que les routes déclarées :
+    `/openapi.json` et `/docs`, que FastAPI monte de son côté, resteraient
+    ouverts et publieraient la surface entière de l'API. Posé ici, le contrôle
+    précède le routage, donc une URL inconnue rend 401 et non 404 — un attaquant
+    sans jeton n'apprend même pas quelles routes existent.
+
+    **Un middleware ASGI et non un `BaseHTTPMiddleware`**, et ce n'est pas un
+    goût de style : celui-ci **aveugle `Request.is_disconnected`**, dont la story
+    7.1 dépend entièrement. Mesuré sur un uvicorn réel, avec une requête coupée
+    en cours de route — sans `BaseHTTPMiddleware`, la sonde bascule à vrai au
+    troisième sondage ; avec un `BaseHTTPMiddleware` qui ne fait *rien d'autre*
+    que relayer, elle répond « toujours là » indéfiniment. Il réenveloppe le
+    canal de réception dans une tâche à lui, et le message `http.disconnect`
+    n'atteint plus la requête que la route tient. La conversion était donc la
+    condition du critère « aucune course fantôme », pas un embellissement.
+
+    **La comparaison est à temps constant.** Un `==` sur des chaînes s'arrête au
+    premier octet qui diffère : la durée de la réponse trahit alors la longueur
+    du préfixe correct, et le jeton se devine caractère par caractère.
+    `compare_digest` est écrit pour ne pas avoir cette fuite.
+
+    **Et elle porte sur des octets, pas sur des chaînes.** `compare_digest` lève
+    `TypeError` dès qu'une chaîne sort de l'ASCII : un `Authorization: Bearer é`
+    rendait alors 500, c'est-à-dire une panne annoncée à quiconque frappe à la
+    porte avec un accent — sans jeton, et sans rien connaître. Encoder d'abord
+    referme ce chemin, et ne change rien au cas nominal.
+
+    **En latin-1, et c'est le seul encodage juste.** Starlette décode les
+    en-têtes en latin-1 : chaque caractère de `presente` est donc un octet reçu
+    sur le fil, et le ré-encoder en latin-1 restitue ces octets à l'identique. En
+    UTF-8 — le défaut de `str.encode` —, un jeton configuré `clé` produisait
+    `b'cl\\xc3\\xa9'` côté attendu et `b'cl\\xc3\\x83\\xc2\\xa9'` côté présenté, à
+    partir des mêmes octets : un client parfaitement correct se voyait refuser
+    pour toujours, et le message étant muet par construction, l'exploitant
+    n'avait rien pour comprendre. Le miroir exact du trou fermé juste au-dessus,
+    du côté du jeton configuré cette fois.
+
+    `presente` venant d'un décodage latin-1, tous ses points de code tiennent sur
+    un octet : ce ré-encodage ne peut pas lever, donc il ne rouvre pas le chemin
+    du 500.
+
+    **Rien de ce qui est journalisé ne contient le jeton** — ni celui qui est
+    attendu, ni celui qui est présenté. La ligne d'avertissement nomme le chemin,
+    et c'est tout ce dont l'exploitant a besoin pour voir qu'on frappe à la
+    porte.
+
+    **Une seule exemption, et elle est nommée** : le retour d'autorisation Google
+    du lot 6. Ce n'est pas l'agent qui frappe alors, mais le navigateur d'un
+    chauffeur renvoyé par Google, qui ne portera jamais le jeton de service —
+    l'y mettre supposerait de le confier au chauffeur, c'est-à-dire de le
+    publier. L'adresse de retour est en outre figée dans la console Google, donc
+    ni devinable ni déplaçable vers une route protégée. Sa garde est ailleurs et
+    n'est pas plus faible : un état tiré au sort, à usage unique, périssable,
+    sans lequel le retour est écarté avant que quoi que ce soit ne soit lu — voir
+    `taxi.google.routes`.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # `lifespan` et d'éventuels `websocket` passent sans contrôle : ils ne
+        # portent pas d'en-tête `Authorization`, et refuser le démarrage de
+        # l'application faute de jeton empêcherait le processus de monter.
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        # Construite sans `receive` : cette garde ne lit que des en-têtes et un
+        # chemin. Lui donner le canal l'exposerait à consommer un message que la
+        # route attend — c'est précisément le défaut du `BaseHTTPMiddleware`
+        # qu'elle remplace.
+        request = Request(scope)
+        if _chemin_demande(request) == CHEMIN_RETOUR:
+            await self.app(scope, receive, send)
+            return
+        attendu = reglages_de(request).backend_token.get_secret_value().encode()
+        presente = _jeton_presente(request.headers.get("authorization"))
+        if presente is None or not compare_digest(presente.encode("latin-1"), attendu):
+            _journal.warning("Appel sans jeton valable sur %s", request.url.path)
+            refus = JSONResponse(
+                status_code=NON_AUTHENTIFIE,
+                content=Refus(message=MESSAGE_NON_AUTHENTIFIE).model_dump(),
+                # Exigé par la RFC 7235 sur tout 401 : il dit au client comment
+                # s'authentifier plutôt que de le laisser deviner.
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await refus(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+async def _sur_appel_raccroche(request: Request, exc: Exception) -> JSONResponse:
+    """L'appelant est parti avant l'écriture : personne ne lira cette réponse.
+
+    Elle est construite quand même, parce qu'une route doit rendre quelque chose,
+    et elle part dans une prise fermée. **Ce qui compte ici est le code et la
+    ligne de journal**, pas le corps : sans ce gestionnaire, un appelant parti
+    tomberait dans `_sur_panne`, qui écrirait une trace complète en `error` et
+    annoncerait un backend en panne à chaque client qui raccroche. L'exploitant
+    chercherait un défaut là où il n'y a qu'un appel interrompu.
+
+    Il est enregistré sur `AppelantPartiError`, la propriété, et non sur la
+    classe du domaine qui la porte aujourd'hui : cette façade n'a pas à savoir
+    d'où l'échec vient, seulement ce qu'on en fait.
+
+    499 est le code de nginx pour « le client a fermé la connexion ». Il ne
+    circule pas, et rien ne le lit : voir `APPELANT_PARTI`. C'est la ligne
+    ci-dessous qui porte l'information, avec la trace en base que `_tracer` écrit
+    juste avant — et c'est sur elles deux, jamais sur le code, que les tests de
+    cette story s'appuient.
+    """
+    _journal.warning("Appel raccroché sur %s : %s", request.url.path, exc)
+    return JSONResponse(
+        status_code=APPELANT_PARTI, content=Refus(message=MESSAGE_PANNE).model_dump()
+    )
+
+
 async def _sur_panne(request: Request, exc: Exception) -> JSONResponse:
     """Journalise la trace et rend une phrase qui n'invente rien.
 
@@ -1095,79 +1243,14 @@ def creer_app(
         lifespan=cycle,
     )
 
-    @app.middleware("http")
-    async def exiger_le_jeton(
-        request: Request, suite: RequestResponseEndpoint
-    ) -> Response:
-        """Aucune requête n'atteint le routage sans le jeton de la compagnie.
-
-        **Un middleware et non une dépendance**, parce que la story dit « toute
-        route ». Une dépendance globale ne couvre que les routes déclarées :
-        `/openapi.json` et `/docs`, que FastAPI monte de son côté, resteraient
-        ouverts et publieraient la surface entière de l'API. Posé ici, le
-        contrôle précède le routage, donc une URL inconnue rend 401 et non 404 —
-        un attaquant sans jeton n'apprend même pas quelles routes existent.
-
-        **La comparaison est à temps constant.** Un `==` sur des chaînes
-        s'arrête au premier octet qui diffère : la durée de la réponse trahit
-        alors la longueur du préfixe correct, et le jeton se devine caractère par
-        caractère. `compare_digest` est écrit pour ne pas avoir cette fuite.
-
-        **Et elle porte sur des octets, pas sur des chaînes.** `compare_digest`
-        lève `TypeError` dès qu'une chaîne sort de l'ASCII : un `Authorization:
-        Bearer é` rendait alors 500, c'est-à-dire une panne annoncée à quiconque
-        frappe à la porte avec un accent — sans jeton, et sans rien connaître.
-        Encoder d'abord referme ce chemin, et ne change rien au cas nominal.
-
-        **En latin-1, et c'est le seul encodage juste.** Starlette décode les
-        en-têtes en latin-1 : chaque caractère de `presente` est donc un octet
-        reçu sur le fil, et le ré-encoder en latin-1 restitue ces octets à
-        l'identique. En UTF-8 — le défaut de `str.encode` —, un jeton configuré
-        `clé` produisait `b'cl\\xc3\\xa9'` côté attendu et `b'cl\\xc3\\x83\\xc2\\xa9'`
-        côté présenté, à partir des mêmes octets : un client parfaitement correct
-        se voyait refuser pour toujours, et le message étant muet par
-        construction, l'exploitant n'avait rien pour comprendre. Le miroir exact
-        du trou fermé juste au-dessus, du côté du jeton configuré cette fois.
-
-        `presente` venant d'un décodage latin-1, tous ses points de code tiennent
-        sur un octet : ce ré-encodage ne peut pas lever, donc il ne rouvre pas le
-        chemin du 500.
-
-        **Rien de ce qui est journalisé ne contient le jeton** — ni celui qui est
-        attendu, ni celui qui est présenté. La ligne d'avertissement nomme le
-        chemin, et c'est tout ce dont l'exploitant a besoin pour voir qu'on
-        frappe à la porte.
-
-        **Une seule exemption, et elle est nommée** : le retour d'autorisation
-        Google du lot 6. Ce n'est pas l'agent qui frappe alors, mais le
-        navigateur d'un chauffeur renvoyé par Google, qui ne portera jamais le
-        jeton de service — l'y mettre supposerait de le confier au chauffeur,
-        c'est-à-dire de le publier. L'adresse de retour est en outre figée dans
-        la console Google, donc ni devinable ni déplaçable vers une route
-        protégée. Sa garde est ailleurs et n'est pas plus faible : un état tiré
-        au sort, à usage unique, périssable, sans lequel le retour est écarté
-        avant que quoi que ce soit ne soit lu — voir `taxi.google.routes`.
-        """
-        if _chemin_demande(request) == CHEMIN_RETOUR:
-            return await suite(request)
-        attendu = reglages_de(request).backend_token.get_secret_value().encode()
-        presente = _jeton_presente(request.headers.get("authorization"))
-        if presente is None or not compare_digest(presente.encode("latin-1"), attendu):
-            _journal.warning("Appel sans jeton valable sur %s", request.url.path)
-            return JSONResponse(
-                status_code=NON_AUTHENTIFIE,
-                content=Refus(message=MESSAGE_NON_AUTHENTIFIE).model_dump(),
-                # Exigé par la RFC 7235 sur tout 401 : il dit au client comment
-                # s'authentifier plutôt que de le laisser deviner.
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        return await suite(request)
+    app.add_middleware(GardeDuJeton)
 
     app.openapi = partial(_declarer_le_jeton, app.openapi)  # type: ignore[method-assign]
     app.add_exception_handler(DicibleError, _sur_refus_dicible)
     app.add_exception_handler(RequestValidationError, _sur_demande_illisible)
     app.add_exception_handler(FauteAppelantError, _sur_faute_appelant)
     app.add_exception_handler(StarletteHTTPException, _sur_erreur_http)
+    app.add_exception_handler(AppelantPartiError, _sur_appel_raccroche)
     app.add_exception_handler(Exception, _sur_panne)
 
     @app.get(
@@ -1205,14 +1288,18 @@ def creer_app(
         async with _tracer(
             sessions, "chercher_disponibilite", demande.model_dump(mode="json")
         ) as trace:
-            depart = await rechercher_adresse(
+            # En parallèle, et c'est la story 7.3 : à la file, une BAN
+            # ralentie sous son délai de garde faisait attendre le client deux
+            # fois ce délai. Mesuré sur cette route, cache froid : 16,06 s à la
+            # file contre 12,06 s ensemble — quatre secondes gagnées, soit un
+            # délai de garde ; le reste est le calcul d'itinéraire, qui suit.
+            # Le départ et sa prise en charge sont posés là-bas, une fois pour
+            # les trois appelants.
+            depart, destination = await resoudre_les_deux_bouts(
                 demande.depart,
-                prise_en_charge=True,
+                demande.destination,
                 settings=reglages,
                 client=client_http,
-            )
-            destination = await rechercher_adresse(
-                demande.destination, settings=reglages, client=client_http
             )
             # La session ressort en transaction ouverte —
             # `chercher_disponibilite` le dit. La refermer est le rôle du bloc,
@@ -1249,6 +1336,7 @@ def creer_app(
     )
     async def reserver(
         demande: DemandeReservation,
+        requete: Request,
         reglages: Reglages,
         sessions: Sessions,
         client_http: ClientHttp,
@@ -1282,6 +1370,13 @@ def creer_app(
                 settings=reglages,
                 client=client_http,
                 cle_idempotence=demande.cle_idempotence,
+                # Story 7.1. Starlette la rend vraie dès que l'ASGI a livré
+                # `http.disconnect` ; le domaine la consulte juste avant
+                # d'écrire. Elle est passée en méthode liée et non appelée ici :
+                # ce qui compte est la réponse au moment de l'écriture, pas au
+                # moment du routage — l'appelant est évidemment encore là quand
+                # la requête entre.
+                raccroche=requete.is_disconnected,
             )
             rendu = CourseReservee.depuis(reservation, reglages)
             trace.reponse = rendu
@@ -1325,6 +1420,7 @@ def creer_app(
     )
     async def deplacer(
         demande: DemandeDeplacement,
+        requete: Request,
         reglages: Reglages,
         sessions: Sessions,
         client_http: ClientHttp,
@@ -1340,6 +1436,8 @@ def creer_app(
                 settings=reglages,
                 client=client_http,
                 cle_idempotence=demande.cle_idempotence,
+                # Voir `reserver` : story 7.1.
+                raccroche=requete.is_disconnected,
             )
             rendu = CourseDeplacee.depuis(deplacement, reglages)
             trace.reponse = rendu
@@ -1354,6 +1452,7 @@ def creer_app(
     )
     async def annuler(
         demande: DemandeAnnulation,
+        requete: Request,
         reglages: Reglages,
         sessions: Sessions,
         client_http: ClientHttp,
@@ -1372,6 +1471,8 @@ def creer_app(
                 settings=reglages,
                 client=client_http,
                 cle_idempotence=demande.cle_idempotence,
+                # Voir `reserver` : story 7.1.
+                raccroche=requete.is_disconnected,
             )
             rendu = CourseAnnulee.depuis(annulation, reglages)
             trace.reponse = rendu

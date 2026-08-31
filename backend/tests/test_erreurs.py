@@ -25,7 +25,7 @@ from taxi.adresses import (
     ServiceAdressesIndisponibleError,
 )
 from taxi.config import ConfigurationError
-from taxi.erreurs import DicibleError, FauteAppelantError
+from taxi.erreurs import AppelantPartiError, DicibleError, FauteAppelantError
 from taxi.google.appels import RessourceAbsenteError, RessourceExistanteError
 from taxi.google.erreurs import (
     AgendaIntrouvableError,
@@ -39,6 +39,7 @@ from taxi.google.erreurs import (
     ServiceGoogleIndisponibleError,
 )
 from taxi.operations import (
+    AppelRaccrocheError,
     CleReutiliseeError,
     CourseIntrouvableError,
     CourseNonAnnulableError,
@@ -133,6 +134,16 @@ INDICIBLES = {
     # Même famille, symétrique : Google dit que l'objet existe déjà. Elle sert à
     # basculer une création en mise à jour, et ne sort pas non plus du pont.
     RessourceExistanteError: "détail interne du pont, ne traverse pas ses modules",
+    # Quatrième propriété : ni dicible, ni faute, ni panne. Elle est le pendant
+    # de `FauteAppelantError` pour le raccroché, et elle existe pour la même
+    # raison — sans elle, les deux façades nommaient la classe du domaine,
+    # chacune de son côté.
+    AppelantPartiError: "personne pour entendre, le message va au journal",
+    # Story 7.1, et le cas le plus littéral de la liste : il n'y a **personne**
+    # au bout du fil. La rendre dicible serait un contresens — le message est
+    # écrit pour un journal d'exploitation, et de toute façon la connexion sur
+    # laquelle il partirait est fermée depuis un instant.
+    AppelRaccrocheError: "l'appelant est parti : plus personne pour entendre",
 }
 
 

@@ -475,28 +475,28 @@ avant que le précédent soit entièrement coché.
 
 `backend/src/taxi/`, `agent/prompts/`
 
-- [ ] **7.1 Raccroché en cours de conversation**
+- [x] **7.1 Raccroché en cours de conversation**
       Un appel interrompu avant confirmation ne laisse aucune course fantôme en base.
-- [ ] **7.2 Adresse incompréhensible**
+- [x] **7.2 Adresse incompréhensible**
       Après trois tentatives infructueuses, l'agent bascule vers un repli — point de
       repère, ou promesse de rappel — sans boucler indéfiniment.
-- [ ] **7.3 Backend lent ou indisponible**
+- [x] **7.3 Backend lent ou indisponible**
       L'agent tient la conversation, prévient le client et ne raccroche pas
       brutalement ; il n'invente jamais une confirmation qu'il n'a pas obtenue.
-- [ ] **7.4 Deux appels sur le même créneau, en conditions réelles**
+- [x] **7.4 Deux appels sur le même créneau, en conditions réelles**
       Deux conversations menées en parallèle sur le même créneau : une réservation
       aboutit, l'autre s'entend proposer autre chose.
-- [ ] **7.5 Recette des quatre situations**
+- [x] **7.5 Recette des quatre situations**
       Un scénario écrit par situation, rejoué de bout en bout, avec le résultat
       attendu en base et dans les agendas.
-- [ ] **7.6 Lieu nommé par son usage**
+- [x] **7.6 Lieu nommé par son usage**
       « gare de lyon paris » rend « Rue de Lyon 75012 Paris », score 0,74, donc
       `douteuse=False` sur une adresse fausse — « gare du nord » (0,45) et « tour
       eiffel » (0,41) sont eux signalés. La relecture de 4.3 est inconditionnelle
       mais ne dit pas ce qu'elle restitue : l'agent relit le libellé de la BAN —
       voie, code postal, commune —, jamais l'adresse dictée, et lève l'ambiguïté
       par une question. Rejoué sur les trois requêtes.
-- [ ] **7.7 Les gardes qu'aucun test ne casse**
+- [x] **7.7 Les gardes qu'aucun test ne casse**
       Le seuil de rattachement n'est éprouvé nulle part entre 2 km et 900 km : le
       porter à 100 km laisse la suite verte, mesuré. Ajouter un test qui refuse
       2 500 m écrits en clair — avec la constante, la valeur glisserait avec la

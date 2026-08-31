@@ -36,6 +36,13 @@ union que le SDK publie en `anyOf` et livre avec `is_error=False` — le message
 arrive intact. Les pannes, elles, lèvent : le préfixe anglais n'y gêne personne,
 puisque rien de ce qui est indicible ne se lit au client.
 
+**Une exception à cette dernière phrase, et une seule** : `AppelantPartiError`.
+Elle est indicible — l'appelant est parti, il n'y a personne à qui parler —, mais
+la laisser lever ferait arriver le préfixe anglais chez un agent qui, si la sonde
+s'était trompée, le lirait à un client toujours en ligne. `_appelant_parti` la
+relaie donc par `Refuse`, avec le message que la façade REST emploie déjà pour le
+même événement.
+
 **La façade est montée dans l'application REST, sur `/mcp`**, et n'écoute donc
 pas sur un port à elle — `uv run uvicorn taxi.api:app` sert les deux. Ce n'était
 pas le premier jet : un second processus sur 8081 a été écrit, puis défait, parce
@@ -59,21 +66,24 @@ import logging
 from collections.abc import Callable
 from datetime import datetime
 from hmac import compare_digest
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 from mcp.server import MCPServer
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
+from mcp.server.mcpserver import Context
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
+from starlette.requests import Request
 
 from taxi import operations
-from taxi.adresses import rechercher_adresse
+from taxi.adresses import resoudre_les_deux_bouts
 from taxi.api import (
     DUREE_IGNOREE,
+    MESSAGE_PANNE,
     AdresseNormalisee,
     CleIdempotence,
     CourseAnnulee,
@@ -93,7 +103,7 @@ from taxi.api import (
 )
 from taxi.config import Settings, get_settings
 from taxi.db import creer_sessionmaker, get_engine
-from taxi.erreurs import DicibleError
+from taxi.erreurs import AppelantPartiError, DicibleError
 from taxi.trajets import Point
 
 _journal = logging.getLogger(__name__)
@@ -119,15 +129,108 @@ PORTEE = "courses"
 CLIENT_COMPAGNIE = "compagnie"
 
 
+def raccroche_de(contexte: Context[Any, Any]) -> operations.Raccroche | None:
+    """La sonde de raccroché de la story 7.1, vue depuis un outil MCP.
+
+    **Cette façade a besoin de la même garde que la REST, et pour une raison
+    plus forte : c'est celle-ci que l'agent vocal appelle** depuis la story
+    5.2. Un client qui raccroche pendant `reserver_course` laisse une course
+    posée que personne ne lui a confirmée — le défaut mesuré douze fois sur
+    douze, et le critère même de la story.
+
+    Le contexte de requête du SDK porte, dans `request`, l'objet du
+    transport — la requête Starlette de l'appel en cours pour tout transport
+    HTTP, c'est-à-dire exactement celle dont la façade REST tire sa sonde,
+    servie par le même uvicorn. C'est aussi d'elle que le SDK tire
+    `ctx.headers`. Elle est typée par une variable de type, la couche serveur
+    étant indépendante du transport ; d'où le contrôle ici, qui rend `None`
+    sur tout ce qui n'est pas HTTP — un transport stdio, où la question ne
+    veut rien dire, et où inventer une réponse ferait refuser des écritures
+    parfaitement légitimes.
+
+    **Ce désarmement se journalise, et c'est le point.** Rendre `None` en silence
+    revient à retirer la garde de la story 7.1 sans que rien ne le dise : le jour
+    où le SDK cesserait d'attacher la requête, ou en attacherait une d'un autre
+    type, les écritures repartiraient comme avant la story et aucun test ne
+    rougirait — le contrôle est ici, pas dans un chemin qu'une suite exerce.
+    L'avertissement nomme ce qui a été reçu, seule chose qui permette de
+    distinguer les deux cas au dépouillement.
+
+    Il se déclenchera aussi sur un transport stdio, où la garde n'a effectivement
+    rien à protéger. C'est assumé : aucun déploiement de ce dépôt n'emploie
+    stdio — la façade est montée dans l'application HTTP —, et une ligne par
+    écriture y coûte moins qu'un garde-fou qui disparaît sans bruit.
+    """
+    requete = contexte.request_context.request
+    if isinstance(requete, Request):
+        return requete.is_disconnected
+    _journal.warning(
+        "Sonde de raccroché désarmée : le transport a posé un %s là où la "
+        "requête HTTP est attendue. Les écritures ne seront plus refusées sur "
+        "un appelant parti.",
+        type(requete).__name__,
+    )
+    return None
+
+
 class Refuse(BaseModel):
     """Le planning refuse, et la phrase est faite pour être lue au client.
 
-    Elle sort d'une `DicibleError` — donc d'`operations.py`, jamais d'ici. Ce
-    modèle n'existe que pour lui donner un chemin qui ne passe pas par une
-    exception, seule façon d'éviter le préfixe anglais du SDK.
+    Elle sort d'une `DicibleError` — donc d'`operations.py` — dans tous les cas
+    sauf un. Ce modèle n'existe que pour lui donner un chemin qui ne passe pas
+    par une exception, seule façon d'éviter le préfixe anglais du SDK.
+
+    **Le cas à part est juste en dessous** : `_appelant_parti` construit un
+    `Refuse` ici même, à partir d'une exception qui n'est pas dicible, parce que
+    le préfixe anglais serait pire que le message. Qui remonte une phrase de
+    refus jusqu'à sa source doit donc regarder les deux endroits.
     """
 
     refus: str
+
+
+def _appelant_parti(outil: str, exc: AppelantPartiError) -> Refuse:
+    """L'appelant est parti avant l'écriture : personne ne lira cette phrase.
+
+    Le pendant MCP de `_sur_appel_raccroche`, dans `api.py`, et il existe pour
+    la même raison. `AppelantPartiError` n'est pas une `DicibleError` : sans ce
+    rattrapage, elle échappe au `except` de l'outil et le SDK l'emballe en
+    « Error executing tool reserver_course: … ». L'agent reçoit alors la phrase
+    française derrière un préfixe anglais, et rien ne la distingue d'une panne —
+    c'est exactement ce que `Refuse` existe pour éviter.
+
+    **Le paramètre est la propriété, pas la classe du domaine.** Les trois
+    `except` l'attrapent par ce nom : cette façade relaie « l'appelant est
+    parti » sans savoir quel module l'a levé, exactement comme elle relaie une
+    `DicibleError` sans énumérer les refus.
+
+    **Le message est celui de la façade REST**, et non un troisième texte : le
+    jour où l'on jugera que « je ne peux pas traiter votre demande » annonce une
+    panne là où il n'y en a pas, les deux façades se corrigeront ensemble.
+
+    **La phrase est partagée, le canal ne l'est pas**, et cela ne compte que dans
+    un cas. Côté REST le raccroché sort en réponse d'erreur, sous
+    `APPELANT_PARTI` ; ici il emprunte `Refuse`, c'est-à-dire le canal que le
+    prompt traite sous « un refus n'est pas la fin de la conversation ».
+
+    Quand la sonde dit vrai — le chemin nominal, celui que le test de bout en
+    bout mesure —, cela reste sans conséquence : la prise est fermée, aucun octet
+    n'atteint l'agent, et le journal porte exactement une ligne
+    `("reserver", False)`, comme côté REST.
+
+    Quand elle se trompe, en revanche, l'agent lit la phrase et le canal décide
+    de ce qu'il en fait : il peut rejouer la réservation. Sans danger — la garde
+    retient chaque tentative et aucune course fantôme ne passe —, mais le journal
+    peut alors porter plusieurs lignes pour un seul appel, là où REST n'en porte
+    qu'une. Qui compte les raccrochés dans le journal doit connaître cette
+    réserve, et savoir qu'elle ne joue que sur un faux positif.
+
+    Ce qui porte vraiment l'information reste la ligne ci-dessous et la trace que
+    `_tracer` a déjà écrite en base : le corps part vers un appelant qui n'est
+    plus là.
+    """
+    _journal.warning("Appel raccroché sur %s : %s", outil, exc)
+    return Refuse(refus=MESSAGE_PANNE)
 
 
 class JetonDeCompagnie(TokenVerifier):
@@ -255,17 +358,14 @@ def creer_serveur(
         }
         try:
             async with _tracer(sessions, "chercher_disponibilite", arguments) as trace:
-                # `prise_en_charge=True` sur le départ, et sur lui seul : c'est
-                # là que le taxi attend quelqu'un, et une voie sans numéro n'y
-                # suffit pas. L'omettre désarmerait la garde en silence.
-                adresse_depart = await rechercher_adresse(
-                    depart,
-                    prise_en_charge=True,
-                    settings=reglages,
-                    client=client_http(),
-                )
-                adresse_arrivee = await rechercher_adresse(
-                    destination, settings=reglages, client=client_http()
+                # En parallèle, et la prise en charge du départ posée
+                # là-bas : cette règle-là était recopiée ici, dans `api.py` et
+                # dans `reserver`, ce que les conventions du dépôt appellent un
+                # bug de conception. Voir `resoudre_les_deux_bouts` pour le
+                # reste — dont les quatre secondes que la story 7.3 a gagnées
+                # sur les seize mesurées.
+                adresse_depart, adresse_arrivee = await resoudre_les_deux_bouts(
+                    depart, destination, settings=reglages, client=client_http()
                 )
                 async with sessions() as session:
                     trouvees = await operations.chercher_disponibilite(
@@ -305,6 +405,7 @@ def creer_serveur(
         debut: datetime,
         chauffeur_id: Annotated[int, Field(ge=1)],
         chauffeur_nom: NomChauffeur,
+        contexte: Context[Any, Any],
         cle_idempotence: CleIdempotence | None = None,
     ) -> CourseReservee | Refuse:
         """Pose la course d'un créneau proposé."""
@@ -338,11 +439,16 @@ def creer_serveur(
                     settings=reglages,
                     client=client_http(),
                     cle_idempotence=cle_idempotence,
+                    # Story 7.1, comme les trois routes REST : la sonde du
+                    # transport, consultée par le domaine juste avant d'écrire.
+                    raccroche=raccroche_de(contexte),
                 )
                 rendu = CourseReservee.depuis(reservation, reglages)
                 trace.reponse = rendu
                 trace.course_id = reservation.course_id
                 return rendu
+        except AppelantPartiError as parti:
+            return _appelant_parti("reserver_course", parti)
         except DicibleError as refus:
             return Refuse(refus=str(refus))
 
@@ -370,6 +476,7 @@ def creer_serveur(
         course_id: Annotated[int, Field(ge=1)],
         telephone: Telephone,
         nouvelle_heure: datetime,
+        contexte: Context[Any, Any],
         cle_idempotence: CleIdempotence | None = None,
     ) -> CourseDeplacee | Refuse:
         """Décale une course déjà posée."""
@@ -389,11 +496,16 @@ def creer_serveur(
                     settings=reglages,
                     client=client_http(),
                     cle_idempotence=cle_idempotence,
+                    # Story 7.1, comme les trois routes REST : la sonde du
+                    # transport, consultée par le domaine juste avant d'écrire.
+                    raccroche=raccroche_de(contexte),
                 )
                 rendu = CourseDeplacee.depuis(deplacement, reglages)
                 trace.reponse = rendu
                 trace.course_id = deplacement.course_id
                 return rendu
+        except AppelantPartiError as parti:
+            return _appelant_parti("deplacer_course", parti)
         except DicibleError as refus:
             return Refuse(refus=str(refus))
 
@@ -401,6 +513,7 @@ def creer_serveur(
     async def annuler_course(
         course_id: Annotated[int, Field(ge=1)],
         telephone: Telephone,
+        contexte: Context[Any, Any],
         cle_idempotence: CleIdempotence | None = None,
     ) -> CourseAnnulee | Refuse:
         """Retire une course du planning."""
@@ -423,11 +536,16 @@ def creer_serveur(
                     settings=reglages,
                     client=client_http(),
                     cle_idempotence=cle_idempotence,
+                    # Story 7.1, comme les trois routes REST : la sonde du
+                    # transport, consultée par le domaine juste avant d'écrire.
+                    raccroche=raccroche_de(contexte),
                 )
                 rendu = CourseAnnulee.depuis(annulation, reglages)
                 trace.reponse = rendu
                 trace.course_id = annulation.course_id
                 return rendu
+        except AppelantPartiError as parti:
+            return _appelant_parti("annuler_course", parti)
         except DicibleError as refus:
             return Refuse(refus=str(refus))
 
