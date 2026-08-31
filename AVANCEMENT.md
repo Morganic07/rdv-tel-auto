@@ -496,7 +496,7 @@ avant que le précédent soit entièrement coché.
       mais ne dit pas ce qu'elle restitue : l'agent relit le libellé de la BAN —
       voie, code postal, commune —, jamais l'adresse dictée, et lève l'ambiguïté
       par une question. Rejoué sur les trois requêtes.
-- [ ] **7.7 Les gardes qu'aucun test ne casse**
+- [x] **7.7 Les gardes qu'aucun test ne casse**
       Le seuil de rattachement n'est éprouvé nulle part entre 2 km et 900 km : le
       porter à 100 km laisse la suite verte, mesuré. Ajouter un test qui refuse
       2 500 m écrits en clair — avec la constante, la valeur glisserait avec la
