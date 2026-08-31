@@ -426,6 +426,77 @@ async def test_un_rejeu_d_une_course_deja_posee_n_est_pas_refuse(
 
 
 @respx.mock
+async def test_un_rejeu_de_deplacement_n_est_pas_refuse_non_plus(
+    sessions_independantes: async_sessionmaker[AsyncSession],
+) -> None:
+    """La troisième écriture, et la seule que ce fichier ne tenait pas.
+
+    `deplacer` a la forme de `reserver` : la clé se lit deux fois — hors
+    transaction, puis sous le verrou — et la garde de raccroché se place
+    **entre** les deux. Remonter cette garde au-dessus de la première lecture
+    ferait refuser un rejeu parfaitement légitime, avec un journal disant « rien
+    n'est posé » d'une course déjà déplacée au premier appel. L'exploitant
+    compterait un appel perdu qui ne l'était pas.
+
+    Rien ne couvrait ce cas : le rejeu était éprouvé sur `reserver` et sur
+    `annuler`, jamais sur `deplacer`. Le trou est le même que celui refermé sur
+    `annuler` pendant la 7.1, et il s'était rouvert d'un cran plus loin —
+    l'emplacement de la garde y diffère justement d'une opération à l'autre,
+    donc rien ne se déduit d'une opération voisine.
+
+    La seconde heure vaut la première : ce qui est rejoué est le **même**
+    déplacement, avec la même clé. Deux heures différentes seraient deux
+    demandes, l'empreinte diffèrerait, et le second appel serait refusé pour
+    réemploi de clé — le test mesurerait ce refus-là au lieu de la garde.
+
+    **`rejeu == premier` distingue une lecture mémorisée d'une écriture
+    rejouée**, et c'est `ancien_debut` qui le permet : il est relevé sur la
+    course *avant* la mise à jour. Le premier appel le fixe à l'heure d'origine ;
+    une écriture rejouée trouverait la course déjà déplacée et rendrait la
+    nouvelle heure. La docstring de `deplacer` nomme déjà cette propriété.
+
+    Aucun compte de courses ici, à la différence du test jumeau sur `reserver` :
+    `deplacer` ne pose jamais de course, le compte vaut 1 quoi qu'il arrive, et
+    une écriture rejouée mettrait de toute façon à jour la même ligne. L'y
+    asserter aurait été une ligne qu'aucune mutation ne peut tuer.
+    """
+    simuler_les_services()
+    chauffeur_id = await un_chauffeur(sessions_independantes)
+    course_id = await une_course(sessions_independantes, chauffeur_id)
+    nouvelle_heure = DEBUT + timedelta(hours=2)
+    commun: dict[str, Any] = {
+        "telephone": "+33600000001",
+        "settings": reglages(),
+        "instant_reference": MAINTENANT,
+        "cle_idempotence": "appel-1789",
+    }
+    premier = await deplacer(
+        sessions_independantes,
+        course_id,
+        nouvelle_heure,
+        raccroche=present,
+        **commun,
+    )
+
+    rejeu = await deplacer(
+        sessions_independantes,
+        course_id,
+        nouvelle_heure,
+        raccroche=parti,
+        **commun,
+    )
+
+    assert rejeu == premier
+    # Le premier appel a bien déplacé la course : sans cette ligne, l'égalité
+    # ci-dessus pourrait comparer deux appels n'ayant rien fait ni l'un ni
+    # l'autre.
+    assert await etat(sessions_independantes, course_id) == (
+        StatutCourse.PREVUE,
+        nouvelle_heure,
+    )
+
+
+@respx.mock
 async def test_un_rejeu_d_annulation_n_est_pas_refuse_non_plus(
     sessions_independantes: async_sessionmaker[AsyncSession],
 ) -> None:
