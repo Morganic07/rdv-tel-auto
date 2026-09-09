@@ -92,7 +92,13 @@ avant que le précédent soit entièrement coché.
       numéro rendrait le résultat mémorisé d'autrui.
       Numérotée 4.0 et non intercalée : renuméroter 4.4 à 4.7 casserait les renvois
       de 5.2 et 7.5 aux « quatre situations ». Elle vient d'une décision datée du
-      lot 3, dont le motif est dans la dette du lot 4.
+      9 août 2026, prise au lot 3 : `annuler` et `deplacer` prenaient un
+      `course_id` nu et `_course` chargeait la ligne par clé primaire, sans
+      prédicat sur `client_id` — le jeton de service authentifie l'agent, pas le
+      client, et les identifiants de course sont des entiers séquentiels. La garde
+      a été rattachée au lot 4 parce que c'est là qu'elle devient nécessaire :
+      dès 4.4 la source contrôlable n'est plus HTTP mais le micro, et un appelant
+      qui dicte un numéro qui n'est pas le sien n'a besoin d'aucun jeton.
       **Seule story du lot à sortir du périmètre déclaré ci-dessus** : elle touche
       `backend/src/taxi/{operations,api}.py`, pas `agent/`. C'est assumé — la règle
       des fichiers disjoints sert à ce qu'un lot se vérifie en clôture sans rouvrir
@@ -595,151 +601,136 @@ avant que le précédent soit entièrement coché.
       nommément. Ne pas écrire de test d'ordre ; ne pas réintroduire le
       commentaire qui l'affirmait.
 
-## Lot 8 — Téléphonie et mise en ligne
+## Lot 8 — Mise en service
 
 `deploy/`
 
-- [ ] **8.1 Déploiement sur VPS**
-      La pile tourne sur un serveur distant en HTTPS, avec les secrets hors dépôt.
-- [ ] **8.2 Numéro français et appels entrants**
+**L'ordre a été inversé le 9 septembre 2026.** Le déploiement passait en premier ;
+il passe en dernier. Motif : les deux verdicts que ce lot doit rendre — le
+consentement Google et un vrai appel — sont **éprouvables en local**, et rien ne
+justifie de déployer avant d'avoir vu marcher. Ce qui a été mesuré :
+`GOOGLE_REDIRECT_URI` vaut déjà `http://localhost:8080/google/callback`, une URI
+que Google accepte pour un client « application Web » — seule exception à
+l'exigence HTTPS ; et la pile porte le service `cloudflared`, profil `tunnel`,
+dont l'en-tête du compose dit qu'il donne l'URL publique servant « aux appels
+entrants, donc à la téléphonie du lot 8 ». Le serveur distant n'est nécessaire à
+aucun des deux.
+
+- [ ] **8.1 Agenda Google réel, en local**
+      Un vrai chauffeur accepte depuis un vrai compte, son agenda apparaît, une
+      course y est poussée. Ferme les trois points que la 6.1 a renvoyés ici : que
+      `calendar.app.created` autorise bien `calendars.insert`, que l'écran de
+      consentement rende un `refresh_token` avec `access_type=offline` **et**
+      `prompt=consent`, et que le fuseau posé à la création s'affiche comme prévu.
+      *Il ne manque que deux valeurs* : `GOOGLE_CLIENT_ID` et
+      `GOOGLE_CLIENT_SECRET` sont les seules lignes vides du `.env` local.
+      *Contrainte héritée de la 6.1* : **un seul processus**. Les liens en attente
+      vivent en mémoire, et le retour de Google doit atteindre celui qui a émis le
+      lien. Aucun `--workers`, jamais.
+      *À mesurer et consigner* : une application OAuth laissée en mode **Test**
+      délivre des `refresh_token` qui expirent au bout de 7 jours. Sans effet ici,
+      le jeton venant d'être obtenu — mais la 6.2 s'en sert des semaines plus tard,
+      et la 6.1 note déjà qu'un rafraîchissement n'est pas retenté sur un 401. Les
+      deux se rencontreront : publier l'application, ou ré-autoriser.
+- [ ] **8.2 Numéro français et appels entrants, en local**
       Un appel vers le numéro déclenche l'agent ; le numéro de l'appelant est
       transmis au backend.
-- [ ] **8.3 Recette téléphonique**
-      Les quatre situations rejouées depuis un vrai téléphone, agendas Google à jour.
-      **La v1 est finie ici.**
+      *Ce que la pile impose* : Dograh reçoit l'audio par **WebSocket**
+      (`TELEPHONY_WS_TOKEN_SECRET`), donc le fournisseur doit joindre la machine
+      depuis Internet. D'où le service `cloudflared`, profil `tunnel`, à reprendre
+      — et lui seul : ni `nginx`, ni `coturn` a priori.
+      *À éclaircir avant tout achat, et non à deviner* : quels fournisseurs de
+      téléphonie Dograh sait piloter. Un numéro géographique français demande en
+      outre des justificatifs réglementaires, avec un délai qui n'est pas
+      technique — à lancer tôt, en parallèle de la 8.1.
+- [ ] **8.3 Recette téléphonique, en local**
+      Les quatre situations rejouées depuis un vrai téléphone, agendas Google à
+      jour. **La v1 est fonctionnellement finie ici** : ce qui suit la met en
+      ligne, sans rien y ajouter.
+- [ ] **8.4 Déploiement sur VPS**
+      La pile tourne sur un serveur distant en HTTPS, avec les secrets hors dépôt,
+      et les quatre situations sont rejouées une fois de plus contre lui.
 
----
+### Ce que le VPS impose — relevé le 9 septembre 2026, pas supposé
 
-## Dette reportée
+`cerveaux.deers.fr`. **Le serveur n'est pas vierge**, et deux points changent la
+conception du déploiement :
 
-Ouverte par les revues de fin du lot 2 : quinze constats — quatorze par la revue de
-qualité, un par le scan de sécurité — qui ne relevaient pas du lot 2, aucun
-atteignable alors, chacun le devenant dans un lot précis. Les stories suivantes y
-versent ce qu'elles reportent à leur tour, en le disant dès le premier mot ; la
-section n'est donc plus close sur ces quinze-là, et son décompte n'a plus à
-retomber juste.
+- [ ] **8.5 Le `nginx` de l'amont ne doit pas être repris**
+      nginx tourne déjà sur l'hôte, tient 80 et 443 et sert une vingtaine de
+      vhosts ; `certbot` gère déjà les certificats. Le service `nginx` du compose
+      se battrait pour les mêmes ports et ne démarrerait pas. La pile reste donc
+      publiée **sur la boucle locale**, comme en développement, et un vhost la
+      proxifie — le patron employé par tous les autres services de la machine.
+      Par ricochet, `dograh-init` ne sert plus qu'au versant coturn, dont la
+      nécessité dépend du chemin média retenu en 8.2.
+- [ ] **8.6 Faire de la place avant de lever la pile**
+      Mesuré : 3,4 Gi de RAM disponibles sur 15, et 27 G de disque libres sur 155
+      (83 % pleins), avec seize conteneurs d'autres projets déjà en service, dont
+      Ollama. La pile en ajoute six. `docker system prune` récupérerait ~8,7 Go,
+      mais jamais à l'aveugle sur cette machine-là. Et **MinIO stocke les
+      enregistrements d'appels**, qui grossissent sans borne : il faut décider
+      d'une rétention, pas la découvrir.
+- [ ] **8.7 Figer les images `dograh-api` et `dograh-ui`**
+      Elles sont suivies en `latest`. Acceptable tant qu'on construit, plus du tout
+      ensuite : un `docker compose pull` changerait l'agent sous les pieds des
+      clients, en pleine conversation.
 
-**Volontairement sans case à cocher** — ce ne sont pas des stories, et les compter
-comme telles ferait mentir l'avancement.
+### Dette à solder ici, et pourquoi elle ne peut plus attendre
 
-Rattachés au lot qui les rend atteignables, à lire au moment d'y entrer.
+Rapatriée de la section « Dette reportée », supprimée le 9 septembre 2026. Le
+critère de tri : **un client réel en subit-il la conséquence, ou un déploiement
+la déclenche-t-il ?** Ce qui ne passait ni l'un ni l'autre a été retiré du fichier
+plutôt que déplacé — c'était du confort de conception, et le garder ici aurait
+fait passer pour bloquant ce qui ne l'est pas.
 
-**Lot 3 — Exposition REST**
+- [ ] **8.8 OSRM tourne sur le serveur de démonstration public**
+      `.env.example` annonce « instance dédiée en production » et la valeur est
+      restée `router.project-osrm.org`. Le backend l'appelle à **chaque**
+      réservation et à chaque vérification de créneau : un service sans SLA, avec
+      limites d'usage, dans le chemin critique d'un appel téléphonique. Héberger
+      une instance, ou l'assumer par écrit — mais pas le découvrir un vendredi
+      soir.
+- [ ] **8.9 Un balayage tronqué est indiscernable d'un planning plein**
+      `Disponibilites` ne porte aucun marqueur, et le motif rendu est la phrase
+      exacte qu'un balayage complet aurait produite. OSRM dégradé, et le client
+      s'entend répondre un « non » définitif sur un créneau peut-être libre. Un
+      champ `balayage_tronque` et un motif distinct. Le lien avec 8.8 est direct :
+      c'est le serveur de démonstration qui rend ce cas probable.
+- [ ] **8.10 `_decoder` reconstruit sans garde ce qu'un déploiement antérieur a écrit**
+      `JSONDecodeError`, `KeyError` sur un champ retiré, `TypeError` sur un champ
+      ajouté. Ces trois erreurs tombent **exclusivement sur le chemin de rejeu** —
+      le client qui rappelle après une ligne coupée, c'est-à-dire la situation que
+      l'idempotence existe pour adoucir. Toute évolution des dataclasses de
+      résultat déclenche le cas, et c'est précisément ce qu'une mise en ligne fait.
+- [ ] **8.11 `_Intervalle` ne tient aucun invariant**
+      Les cinq dataclasses de résultat acceptent une durée négative et un début
+      naïf. C'est l'endroit unique et gratuit où poser « durée ≥ 1 s et début
+      aware », partagé par cinq types — et le seul rempart sur le chemin de
+      `_decoder` ci-dessus.
+- [ ] **8.12 `Creneau` exige un fuseau mais pas UTC**
+      `fin` calcule `debut + duree` : de l'arithmétique en heure murale, soit le
+      bug de changement d'heure que `chercher_disponibilite` documente comme
+      mesuré. L'invariant est tenu par les appelants, pas par le type. Deux fois
+      par an, un chauffeur part à la mauvaise heure.
+- [ ] **8.13 Le couple `(operation, classe de résultat)` passe en deux paramètres libres**
+      `operation` est une chaîne répétée huit fois dans `operations.py`, et rien
+      n'interdit `("annuler", Reservation)`. Une faute de frappe sur un seul des
+      huit littéraux **désactive l'idempotence en silence** — et le client qui
+      rappelle après une ligne coupée réserve deux fois. Un `StrEnum` et un
+      dictionnaire vers la classe ferment les deux ; `StatutCourse` a déjà
+      l'idiome.
+- [ ] **8.14 La table `idempotence` n'est jamais purgée**
+      Ni TTL ni ménage, et `cree_le` n'est lu nulle part. Volume négligeable tant
+      qu'on construit ; sur un serveur qui tourne, c'est une table qui ne
+      décroît jamais.
+- [ ] **8.15 `CleReutiliseeError` porte deux causes de nature opposée**
+      Clé réemployée d'une opération à l'autre — bug de l'appelant — et arguments
+      changés, c'est-à-dire un client qui se ravise en cours d'appel, comportement
+      métier parfaitement ordinaire. Le second n'a aujourd'hui **aucune phrase
+      dicible** : le client qui change d'avis s'entend répondre une panne.
+- [ ] **8.16 `Deplacement` n'a pas d'équivalent à `deja_annulee`**
+      Sans clé d'idempotence, un déplacement rejoué rend `ancien_debut == debut`,
+      et l'agent lit « votre course de 15 heures est décalée à 15 heures » — le
+      seul résultat du module qu'il ne peut pas énoncer.
 
-- `_chauffeur` lève une `ValueError` sur un identifiant inconnu, en se justifiant
-  par la provenance : « la `Proposition` vient de ce module ». Faux dès que
-  `reserver` est exposé en HTTP — elle sera reconstruite depuis du JSON.
-  `CourseIntrouvableError` existe pour exactement ce raisonnement sur `course_id`.
-- `Adresse` n'a pas de `__post_init__` : ses coordonnées ne sont validées nulle
-  part. Une latitude de 999 se construit, puis `Point` lève
-  `DemandeTrajetInvalideError`, qui n'est pas dicible — donc 500 sur une saisie
-  client. Un `__post_init__` sur `Adresse` ferme les deux chemins d'un coup.
-- Téléphone et prénom vides sont des `ValueError`, alors qu'ils viennent d'une
-  transcription vocale — plus « extérieurs » qu'un `course_id`, que le module
-  classe pourtant en refus dicible. Le lot 3 les traduira en 500, et l'agent
-  n'aura rien à dire là où « pouvez-vous répéter votre prénom ? » suffirait.
-- `operation` est une chaîne libre répétée huit fois dans `operations.py`, et le
-  couple `(operation, classe de résultat)` passe en deux paramètres indépendants :
-  rien n'interdit `("annuler", Reservation)`. Une faute de frappe sur un seul des
-  huit littéraux désactive l'idempotence **en silence**. Un `StrEnum` et un
-  dictionnaire vers la classe ferment les deux — `StatutCourse` a déjà l'idiome.
-- `CourseNonDeplacableError` porte deux causes — annulée, terminée — que seule la
-  chaîne du message sépare. `ConflitCreneauError` fait l'inverse et bien, avec
-  `course_id` et `manque` en attributs.
-- `CleReutiliseeError` porte deux causes de nature opposée : clé réemployée d'une
-  opération à l'autre (bug de l'appelant) et arguments changés (client qui se
-  ravise en cours d'appel, comportement métier ordinaire). Le second n'a
-  aujourd'hui aucune phrase dicible.
-
-*(La propriété d'une course était rattachée ici. Le lot 3 a tranché — voir la
-story 4.0 et l'entrée du lot 4 ci-dessous.)*
-
-**Lot 4 — Agent vocal**
-
-- `Deplacement` n'a pas d'équivalent à `deja_annulee`. Sans clé d'idempotence, un
-  déplacement rejoué rend `ancien_debut == debut`, et l'agent lit « votre course
-  de 15 heures est décalée à 15 heures » — le seul résultat du module qu'il ne
-  peut pas énoncer.
-- **Propriété d'une course — tranché le 9 août 2026 : rien au lot 3, la garde est
-  la story 4.0.** `annuler` et `deplacer` prennent un `course_id` nu,
-  `retrouver_courses` un téléphone simplement affirmé, et `_course` charge la ligne
-  par clé primaire sans prédicat sur `client_id`. La story 3.2 ne le couvre pas : un jeton de service authentifie
-  l'agent, pas le client, et les identifiants de course sont des entiers
-  séquentiels — celui qui détient le jeton énumère les courses des autres.
-  *Motif du report au lot 4* : la variante « téléphone **vérifié** par la
-  téléphonie » est inapplicable ici — le dépôt promet un numéro *transmis* (8.2),
-  jamais vérifié, et la 4.2 en navigateur produit un numéro affirmé. Reste
-  « téléphone affirmé », qui touche environ 62 fonctions de test — compté sur les
-  sites d'appel, pas mesuré en le faisant — pour une garde qu'aucune
-  source hostile n'atteint **tant que le lot 3 est le dernier livré** : rien n'est
-  déployé, `agent/` n'existe pas, et le jeton ne sort pas de la machine. Ce n'est
-  pas un renoncement pour la v1, qui court jusqu'à la 8.3 : c'est un déplacement
-  vers le lot où la garde devient nécessaire.
-  *Ce qui périme ce motif*, et il faut le surveiller : la story **5.1** — « un
-  client MCP **quelconque** découvre le catalogue et appelle une opération ». À cet
-  instant l'agent n'est plus le seul appelant. Et dès **4.4**, la source contrôlable
-  n'est plus HTTP mais le micro : un appelant qui dicte un numéro qui n'est pas le
-  sien n'a besoin d'aucun jeton, l'agent le porte pour lui.
-  La story **4.0** porte la case ; cette entrée n'en a pas, comme toutes les dettes.
-- `Adresse.douteuse` **était** calculé par `adresses.py` et lu par personne. Le
-  consommateur prévu est l'agent, qui appelle la BAN avant de chercher un créneau.
-  **Tranché le 9 août 2026 : `reserver` journalise, la garde métier est dans
-  l'agent.** Un avertissement nommant la course et l'adresse est écrit une fois la
-  course commitée — pas au moment de l'écriture, sinon un échec de `_memoriser`
-  annulerait la transaction et la ligne dirait « posée » d'une course inexistante.
-  `douteuse` n'est pas un oracle, la story 7.6 l'a mesuré à `False` sur une adresse
-  fausse et à 0,45 sur une adresse juste, donc refuser dans `operations` écarterait
-  des demandes correctes mal dictées sans branche de rattrapage. La garde métier est
-  le critère ajouté à la story **4.3**.
-  *Ce qui périme ce motif* : la story **5.1**, pour la même raison — le prompt de
-  l'agent cesse d'être le seul garde-fou dès qu'un autre appelant existe.
-
-**Lot 6 — Pont Google**
-
-- `Creneau` exige un fuseau mais pas UTC, et `fin` calcule `debut + duree` — de
-  l'arithmétique en heure murale, soit le bug de changement d'heure que
-  `chercher_disponibilite` documente comme mesuré. L'invariant est tenu par les
-  appelants, pas par le type ; le pont lira des événements datés en Europe/Paris.
-- `_decoder` reconstruit les résultats mémorisés depuis du JSON écrit par un
-  déploiement antérieur, sans garde : `JSONDecodeError`, `KeyError` sur un champ
-  retiré, `TypeError` sur un champ ajouté. Ces trois erreurs tombent
-  exclusivement sur le chemin de rejeu — le client qui rappelle après une ligne
-  coupée, c'est-à-dire la situation que l'idempotence existe pour adoucir.
-  Toute évolution des dataclasses de résultat déclenche le cas.
-
-**Lot 7 — Résistance aux erreurs**
-
-- `except IntegrityError` traduit **toutes** les contraintes de `Course` en « ce
-  créneau vient d'être pris » — six `CheckConstraint` et deux clés étrangères
-  comprises — pendant que le journal annonce une collision d'index jamais
-  constatée. Non atteignable aujourd'hui, les invariants amont fermant le chemin,
-  mais la garantie repose sur trois autres fichiers et aucun test ne la tient.
-  `_verrou_occupe` fait la discrimination symétrique trois lignes plus bas.
-- Un balayage tronqué par le budget est indiscernable d'un planning plein :
-  `Disponibilites` ne porte aucun marqueur, et le motif rendu est la phrase exacte
-  qu'un balayage complet aurait produite. OSRM dégradé, et le client s'entend
-  répondre un « non » définitif sur un créneau peut-être libre. Un champ
-  `balayage_tronque` et un motif distinct.
-- `_Intervalle` ne tient aucun invariant : les cinq dataclasses de résultat
-  acceptent une durée négative et un début naïf. C'est l'endroit unique et gratuit
-  où poser « durée ≥ 1 s et début aware », partagé par cinq types — et le seul
-  rempart sur le chemin de `_decoder`, qui les construit sans validation.
-
-**Lot 8 — Mise en ligne**
-
-- La table `idempotence` n'est jamais purgée : ni TTL ni ménage, et `cree_le`
-  n'est lu nulle part. Volume négligeable en v1, à ne pas oublier au déploiement.
-- **Ce que la story 4.1 a retiré de la pile Dograh, et qu'il faudra reprendre en
-  8.1.** `deploy/docker-compose.yml` ne garde que les cinq services que l'amont
-  démarre sans profil. Quatre en ont été retirés — `dograh-init`, `nginx`,
-  `coturn`, `cloudflared` —, tous gardés par un profil `remote`, `local-turn` ou
-  `tunnel`, donc sans effet en local, mais ce sont précisément ceux dont
-  « la pile tourne sur un serveur distant en HTTPS » a besoin : terminaison TLS,
-  traversée de NAT, joignabilité entrante. Ils se reprennent en amont avec les
-  fichiers qu'ils montent (`./scripts`, `./deploy`, `./certs`), absents ici.
-  Dans le même mouvement : les images `dograh-api` et `dograh-ui` sont suivies
-  en `latest`, ce qui convient tant qu'on construit et plus du tout ensuite —
-  un `docker compose pull` changerait l'agent sous les pieds des clients ;
-  `ENABLE_COTURN` est à `false` ; la télémétrie est coupée et la clé PostHog de
-  l'amont n'est pas reprise ; et les publications de ports sont restreintes à
-  la boucle locale, ce qu'un serveur distant devra rouvrir derrière nginx.
