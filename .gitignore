@@ -18,6 +18,7 @@ security.md
 .env.local
 *.credentials.json
 token.json
+IDENTIFIANTS_*.txt
 
 # Python
 __pycache__/
